@@ -1,0 +1,10 @@
+inspect-ai>=0.3.200
+inspect-evals>=0.30.0
+openai>=1.50.0
+httpx>=0.27.0
+numpy>=1.26.0
+nltk>=3.9.0
+langdetect>=1.0.9
+immutabledict>=4.2.0
+absl-py>=2.1.0
+instruction_following_eval @ git+https://github.com/josejg/instruction_following_eval.git

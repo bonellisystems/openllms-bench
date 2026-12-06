@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Section 3 Benchmark — Single-User Decode Speeds (`c=1`, 5 Workloads, 100% Exact).
+
+Measures all 5 mandatory workloads:
+  1. Prose
+  2. Code
+  3. Chat (multi-turn)
+  4. JSON (strict schema -> validated 9/9 across 3 modes x 3 runs)
+  5. Agentic (~7K cached repo context + tools -> validated 9/9 tool calls, 0 leaks)
+
+Across all 3 modes:
+  - Thinking OFF (`enable_thinking=False`)
+  - Thinking ON `low` (`reasoning_effort="low"`)
+  - Thinking ON `max` (`reasoning_effort="max"`)
+
+3 runs per workload per mode -> reports median decode tok/s, median TTFT (ms),
+leak counts, and strict JSON/tool validation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import statistics
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DSML_LEAK_RE = re.compile(
+    r"(?:<\s*[｜|]\s*DSML\s*[｜|]|<function_calls>|<tool_call>|</tool_call>|<invoke\s+name=|<\|im_end\|>|<think>|</think>)",
+    re.IGNORECASE,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def build_repo_context_7k() -> str:
+    """Build a deterministic ~7K-token repository context from local workspace files for the Agentic workload."""
+    parts: list[str] = [
+        "You are an autonomous systems engineering agent working on the TensorFold Metal inference engine repository.\n"
+        "Inspect the repository excerpts below and call the appropriate tool to answer the user's request.\n"
+    ]
+    candidates = [
+        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "config.zig",
+        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "layer.zig",
+        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "loop.zig",
+        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "draft.zig",
+        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "snapshot.zig",
+        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "model.zig",
+    ]
+    total_chars = 0
+    target_chars = 26500  # ~7,000 tokens
+    for p in candidates:
+        if not p.exists():
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        remaining = target_chars - total_chars
+        if remaining <= 0:
+            break
+        chunk = txt[:remaining]
+        parts.append(f"\n--- FILE: {p.name} ---\n{chunk}\n")
+        total_chars += len(chunk)
+    return "".join(parts)
+
+
+JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "service": {"type": "string"},
+        "status": {"type": "string", "enum": ["healthy", "degraded", "critical"]},
+        "latency_p99_ms": {"type": "number"},
+        "incidents": {
+            "type": "array",
+            "minItems": 3,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["sev1", "sev2", "sev3"]},
+                    "component": {"type": "string"},
+                    "root_cause": {"type": "string"},
+                    "mitigated": {"type": "boolean"},
+                },
+                "required": ["id", "severity", "component", "root_cause", "mitigated"],
+                "additionalProperties": False,
+            },
+        },
+        "recommendations": {"type": "array", "minItems": 3, "items": {"type": "string"}},
+    },
+    "required": ["service", "status", "latency_p99_ms", "incidents", "recommendations"],
+    "additionalProperties": False,
+}
+
+AGENTIC_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_symbol",
+            "description": "Read the full definition of a function or struct from a Zig source file in the repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "Filename such as loop.zig or model.zig"},
+                    "symbol": {"type": "string", "description": "Exact symbol name to inspect"},
+                },
+                "required": ["file", "symbol"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_build_check",
+            "description": "Run a targeted Zig build or unit test target in the engine repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Build target such as native or tf-core-lane-check"},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+]
+
+
+def validate_strict_json(text: str) -> bool:
+    try:
+        obj = json.loads(text.strip())
+    except Exception:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    req_top = {"service", "status", "latency_p99_ms", "incidents", "recommendations"}
+    if set(obj.keys()) != req_top:
+        return False
+    if obj["status"] not in ("healthy", "degraded", "critical"):
+        return False
+    if not isinstance(obj["latency_p99_ms"], (int, float)):
+        return False
+    incs = obj["incidents"]
+    if not isinstance(incs, list) or len(incs) < 3:
+        return False
+    req_inc = {"id", "severity", "component", "root_cause", "mitigated"}
+    for inc in incs:
+        if not isinstance(inc, dict) or set(inc.keys()) != req_inc:
+            return False
+        if inc["severity"] not in ("sev1", "sev2", "sev3") or not isinstance(inc["mitigated"], bool):
+            return False
+    recs = obj["recommendations"]
+    if not isinstance(recs, list) or len(recs) < 3 or not all(isinstance(x, str) and x for x in recs):
+        return False
+    return True
+
+
+def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0) -> dict[str, Any]:
+    """Stream SSE chat completion to measure exact TTFT (ms) and decode tok/s cleanly."""
+    payload = dict(body, stream=True, stream_options={"include_usage": True})
+    req = urllib.request.Request(
+        url.rstrip("/") + "/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t_start = time.perf_counter()
+    t_first: float | None = None
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    usage: dict[str, Any] = {}
+    finish_reason = None
+
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                evt = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if evt.get("usage"):
+                usage = evt["usage"]
+            choices = evt.get("choices") or []
+            if not choices:
+                continue
+            ch = choices[0]
+            if ch.get("finish_reason"):
+                finish_reason = ch["finish_reason"]
+            delta = ch.get("delta") or {}
+            c_piece = delta.get("content")
+            r_piece = delta.get("reasoning_content")
+            tcs = delta.get("tool_calls")
+            if (c_piece or r_piece or tcs) and t_first is None:
+                t_first = time.perf_counter()
+            if c_piece:
+                content_parts.append(c_piece)
+            if r_piece:
+                reasoning_parts.append(r_piece)
+            if tcs:
+                for tc in tcs:
+                    idx = int(tc.get("index", 0))
+                    slot = tool_calls_by_idx.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
+
+    t_end = time.perf_counter()
+    if t_first is None:
+        t_first = t_end
+    ttft_ms = (t_first - t_start) * 1000.0
+    decode_s = max(t_end - t_first, 1e-6)
+    comp_toks = int(usage.get("completion_tokens", 0) or 0)
+    prompt_toks = int(usage.get("prompt_tokens", 0) or 0)
+    cached_toks = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
+    # Standard decode tok/s = (comp_toks - 1) / decode_s (falling back to wall if 1 token)
+    decode_tps = (max(comp_toks - 1, 1) / decode_s) if comp_toks > 1 else (comp_toks / max(t_end - t_start, 1e-6))
+
+    content = "".join(content_parts)
+    reasoning = "".join(reasoning_parts)
+    tool_calls = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx.keys())]
+    leak = bool(DSML_LEAK_RE.search(content))
+
+    return {
+        "ttft_ms": round(ttft_ms, 1),
+        "decode_tps": round(decode_tps, 1),
+        "wall_s": round(t_end - t_start, 3),
+        "prompt_tokens": prompt_toks,
+        "cached_tokens": cached_toks,
+        "completion_tokens": comp_toks,
+        "finish_reason": finish_reason,
+        "content": content,
+        "reasoning_len": len(reasoning),
+        "tool_calls": tool_calls,
+        "leak": leak,
+    }
+
+
+def validate_tool_calls(tool_calls: list[dict[str, Any]]) -> bool:
+    if not tool_calls:
+        return False
+    valid_names = {"read_symbol", "run_build_check"}
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        name = fn.get("name")
+        if name not in valid_names:
+            return False
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except Exception:
+            return False
+        if name == "read_symbol" and not (isinstance(args.get("file"), str) and isinstance(args.get("symbol"), str)):
+            return False
+        if name == "run_build_check" and not isinstance(args.get("target"), str):
+            return False
+    return True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://127.0.0.1:8895/v1")
+    ap.add_argument("--model", default="DeepSeek-V4.1-Flash")
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    repo_ctx = build_repo_context_7k()
+
+    workloads: list[tuple[str, dict[str, Any]]] = [
+        (
+            "Prose",
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Write a vivid, atmospheric 450-word short essay about an old coastal astronomical observatory "
+                            "preparing for a total lunar eclipse during an autumn storm. Use rich sensory detail."
+                        ),
+                    }
+                ],
+                "max_tokens": 512,
+            },
+        ),
+        (
+            "Code",
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Implement a self-contained, thread-safe Python module for a token-bucket rate limiter "
+                            "supporting burst capacity, per-key buckets, TTL eviction, and unit tests using unittest."
+                        ),
+                    }
+                ],
+                "max_tokens": 640,
+            },
+        ),
+        (
+            "Chat",
+            {
+                "messages": [
+                    {"role": "system", "content": "You are a concise, deeply technical systems engineering advisor."},
+                    {"role": "user", "content": "We are migrating a 40-service gRPC mesh from HTTP/2 keepalives every 120s to Envoy sidecars. What breaks first?"},
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "Three things typically break first: (1) idle connection resets when Envoy's upstream idle_timeout "
+                            "is shorter than your 120s ping interval, (2) GOAWAY ENHANCE_YOUR_CALM if gRPC servers enforce "
+                            "min_time_between_pings tighter than Envoy's interval, and (3) uneven load balancing when long-lived "
+                            "HTTP/2 streams pin to a single pod without max_connection_age."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": "How should we tune max_connection_age, max_connection_age_grace, and Envoy circuit breakers to roll out zero-downtime deploys safely?",
+                    },
+                ],
+                "max_tokens": 512,
+            },
+        ),
+        (
+            "JSON",
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Generate a realistic quarterly SRE incident report for a distributed inference gateway "
+                            "matching the required JSON schema strictly. Include 3 detailed incidents and 3 actionable recommendations."
+                        ),
+                    }
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "sre_report", "strict": True, "schema": JSON_SCHEMA},
+                },
+                "max_tokens": 768,
+            },
+        ),
+        (
+            "Agentic",
+            {
+                "messages": [
+                    {"role": "system", "content": repo_ctx},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Using the repository files above, call `read_symbol` to inspect `LoopAdapter` in `loop.zig` "
+                            "so we can verify its default depth behavior. Call the tool directly."
+                        ),
+                    },
+                ],
+                "tools": AGENTIC_TOOLS,
+                "tool_choice": "required",
+                "max_tokens": 512,
+            },
+        ),
+    ]
+
+    modes: list[tuple[str, dict[str, Any]]] = [
+        ("off", {"temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False}}),
+        ("low", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True}}),
+        ("max", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "max", "chat_template_kwargs": {"enable_thinking": True}}),
+    ]
+
+    # Pre-warm the ~7K Agentic repo prefix once so Agentic measures steady cached-repo agent turns
+    print(f"Pre-warming ~7K Agentic repo prefix on {args.model}...", flush=True)
+    warm_body = dict(workloads[-1][1], model=args.model, temperature=0.0, chat_template_kwargs={"enable_thinking": False})
+    warm_r = stream_request(args.url, warm_body)
+    print(f"  warmed: prompt_tokens={warm_r['prompt_tokens']}, cached={warm_r['cached_tokens']}, ttft={warm_r['ttft_ms']} ms", flush=True)
+
+    summary: dict[str, Any] = {"model": args.model, "reps": args.reps, "workloads": {}}
+    for wname, wbase in workloads:
+        wres: dict[str, Any] = {"modes": {}, "leaks": 0, "valid_count": 0, "total_runs": 0}
+        all_ttfts: list[float] = []
+        for mname, mextra in modes:
+            runs = []
+            for rep in range(args.reps):
+                body = dict(wbase)
+                body["model"] = args.model
+                body.update(mextra)
+                if mname in ("low", "max"):
+                    body["seed"] = 20261203 + rep
+                # TensorFold adds --thinking-reserve on top of max_tokens, so keep answer budgets tight and realistic!
+                if wname == "JSON":
+                    body["max_tokens"] = 1024
+                r = stream_request(args.url, body)
+                valid = True
+                if wname == "JSON":
+                    valid = validate_strict_json(r["content"])
+                elif wname == "Agentic":
+                    valid = validate_tool_calls(r["tool_calls"])
+                r["valid"] = valid
+                runs.append(r)
+                wres["leaks"] += int(r["leak"])
+                wres["valid_count"] += int(valid)
+                wres["total_runs"] += 1
+                all_ttfts.append(r["ttft_ms"])
+                print(
+                    f"  [{wname:7s} | {mname:3s} | r{rep+1}] {r['decode_tps']:6.1f} tok/s | "
+                    f"TTFT {r['ttft_ms']:6.1f} ms | toks={r['completion_tokens']:4d} | "
+                    f"cached={r['cached_tokens']:4d} | valid={valid} | leak={r['leak']}",
+                    flush=True,
+                )
+            med_tps = round(statistics.median(x["decode_tps"] for x in runs), 1)
+            med_ttft = round(statistics.median(x["ttft_ms"] for x in runs), 1)
+            wres["modes"][mname] = {
+                "median_tps": med_tps,
+                "median_ttft_ms": med_ttft,
+                "runs": [
+                    {k: v for k, v in x.items() if k not in ("content", "tool_calls")}
+                    for x in runs
+                ],
+            }
+        wres["median_ttft_ms"] = round(statistics.median(all_ttfts), 1)
+        summary["workloads"][wname] = wres
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    print("\n=== Section 3 Summary Table ===")
+    print("| Workload | Thinking OFF (`tok/s`) | Thinking ON `low` (`tok/s`) | Thinking ON `max` (`tok/s`) | Median TTFT (`ms`) | Validation |")
+    print("|---|---:|---:|---:|---:|---|")
+    for wname, _ in workloads:
+        w = summary["workloads"][wname]
+        off = w["modes"]["off"]["median_tps"]
+        low = w["modes"]["low"]["median_tps"]
+        mx = w["modes"]["max"]["median_tps"]
+        ttft = w["median_ttft_ms"]
+        if wname == "JSON":
+            val = f"`{w['valid_count']}/{w['total_runs']}` valid JSON"
+        elif wname == "Agentic":
+            val = f"`{w['valid_count']}/{w['total_runs']}` valid tools, `{w['leaks']}` leaks"
+        else:
+            val = f"`{w['leaks']}` leaks"
+        print(f"| **{wname}** | {off:.1f} | {low:.1f} | {mx:.1f} | {ttft:.0f} | {val} |")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

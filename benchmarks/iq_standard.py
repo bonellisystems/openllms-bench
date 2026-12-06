@@ -1,0 +1,863 @@
+#!/usr/bin/env python3
+"""OpenLLMs Intelligence Index v1 — Portable Multi-Machine IQ Standard Runner.
+
+Powered by UK AISI `inspect_ai` + `inspect_evals` (peer-reviewed community graders,
+zero Docker required, $0 deterministic scoring, runs identically on macOS arm64
+Mac Studio M5 Ultra and Linux aarch64 4x DGX Spark against any OpenAI /v1 server).
+
+Tiers:
+  --tier 0  (~60-90s Kernel Sanity):
+            HumanEval-164 Rush (coding IQ + concurrent phase-switching wall-clock)
+            + BFCL-64 stratified tool-calling & DSML-leak smoke check.
+
+  --tier 1  (~12-18m Wave Gate — OpenLLMs Intelligence Index v1, 1,613 exact items):
+            1. HumanEval (full 164, sandbox=local)   — Coding basics + Rush wall-clock
+            2. APPS Competition (fixed 50, local)    — Hard competitive algorithms
+            3. AIME 2025 + AIME 2026 (full 30 + 30)  — Frontier competition math
+            4. GPQA Diamond (full 198, cot=True)     — Graduate PhD STEM reasoning
+            5. MMLU-Pro (fixed stratified 300)       — 14-subject broad knowledge
+            6. BFCL v3 (fixed stratified 300)        — Tool calling + DSML leak detector
+            7. IFEval (full 541)                     — Strict instruction following
+
+Setup once per machine (Python 3.12+):
+  uv venv --python 3.12 ~/tools/openllms-iq-venv
+  uv pip install --python ~/tools/openllms-iq-venv/bin/python inspect-ai inspect-evals openai \\
+    "instruction_following_eval @ git+https://github.com/josejg/instruction_following_eval.git" \\
+    nltk langdetect immutabledict absl-py
+
+Example run:
+  ~/tools/openllms-iq-venv/bin/python scripts/iq_standard.py \\
+    --url http://127.0.0.1:8895/v1 \\
+    --model DeepSeek-V4.1-Flash \\
+    --machine mac-studio-m5-ultra \\
+    --label ds-efp4-g4s8-h8-wide-w6 \\
+    --pack "efp4-g4s8-h8 (Lossless Wide W6)" \\
+    --engine "TensorFold m5-merge W6" \\
+    --effort low --temperature 1.0 --top-p 1.0 --max-tokens 16384 \\
+    --concurrency 32 --tier 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import re
+import sys
+import tempfile
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# Ensure inspect_ai local sandbox finds `python` from the active venv first.
+_VENV_BIN = str(Path(sys.executable).resolve().parent)
+os.environ["PATH"] = _VENV_BIN + os.pathsep + os.environ.get("PATH", "")
+
+SCHEMA_VERSION = "openllms-iq-standard/1.0"
+FIXED_SEED = 20261202
+
+BFCL_CATEGORIES = [
+    "simple_python",
+    "multiple",
+    "parallel",
+    "parallel_multiple",
+    "live_simple",
+    "live_multiple",
+    "live_parallel",
+    "irrelevance",
+]
+
+DSML_LEAK_RE = re.compile(
+    r"(?:<\s*[｜|]\s*DSML\s*[｜|]|<function_calls>|<tool_call>|</tool_call>|<invoke\s+name=)",
+    re.IGNORECASE,
+)
+
+
+def _ensure_nltk() -> None:
+    try:
+        import nltk
+
+        for pkg, path in (("punkt", "tokenizers/punkt"), ("punkt_tab", "tokenizers/punkt_tab")):
+            try:
+                nltk.data.find(path)
+            except LookupError:
+                nltk.download(pkg, quiet=True)
+    except Exception:
+        pass
+
+
+def _stratified_sample(samples: list[Any], key_fn, target_n: int, seed: int) -> list[Any]:
+    """Deterministic proportional stratified subset with fixed seed."""
+    if len(samples) <= target_n:
+        return list(samples)
+    groups: dict[str, list[Any]] = defaultdict(list)
+    for s in samples:
+        groups[str(key_fn(s))].append(s)
+    rng = random.Random(seed)
+    keys = sorted(groups.keys())
+    for k in keys:
+        groups[k].sort(key=lambda x: str(getattr(x, "id", "")))
+        rng.shuffle(groups[k])
+
+    # Round-robin pick so every group gets fair coverage, deterministic order.
+    picked: list[Any] = []
+    idx = {k: 0 for k in keys}
+    while len(picked) < target_n:
+        progressed = False
+        for k in keys:
+            if len(picked) >= target_n:
+                break
+            if idx[k] < len(groups[k]):
+                picked.append(groups[k][idx[k]])
+                idx[k] += 1
+                progressed = True
+        if not progressed:
+            break
+    return picked
+
+
+def _fixed_subset(samples: list[Any], target_n: int, seed: int) -> list[Any]:
+    if len(samples) <= target_n:
+        return list(samples)
+    ordered = sorted(samples, key=lambda x: str(getattr(x, "id", "")))
+    rng = random.Random(seed)
+    rng.shuffle(ordered)
+    return ordered[:target_n]
+
+
+def _extract_text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            t = getattr(item, "type", None) or (item.get("type") if isinstance(item, dict) else None)
+            if t == "text":
+                txt = getattr(item, "text", None) if not isinstance(item, dict) else item.get("text")
+                if txt:
+                    parts.append(str(txt))
+        return "\n".join(parts)
+    return ""
+
+
+def _sample_is_correct(sample: Any) -> bool:
+    scores = getattr(sample, "scores", None) or {}
+    if not scores:
+        return False
+    first = next(iter(scores.values()))
+    val = getattr(first, "value", None)
+    if isinstance(val, dict):
+        # IFEval uses prompt_level_strict
+        v = val.get("prompt_level_strict")
+        return v in (1, 1.0, "C", True)
+    return val in (1, 1.0, "C", True)
+
+
+def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
+    """Scan all samples in an inspect EvalLog for tokens, leaks, empties, truncations & forensics."""
+    prompt_tok = 0
+    comp_tok = 0
+    reasoning_tok = 0
+    total_tok = 0
+    dsml_leaks = 0
+    empty_replies = 0
+    truncations = 0
+    token_limit_kills = 0
+    sample_errors = 0
+    n_samples = 0
+    non_cut_n = 0
+    non_cut_ok = 0
+    cut_n = 0
+    cut_ok = 0
+    cat_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+
+    if log.stats and getattr(log.stats, "model_usage", None):
+        for usage in log.stats.model_usage.values():
+            prompt_tok += int(getattr(usage, "input_tokens", 0) or 0)
+            comp_tok += int(getattr(usage, "output_tokens", 0) or 0)
+            reasoning_tok += int(getattr(usage, "reasoning_tokens", 0) or 0)
+            total_tok += int(getattr(usage, "total_tokens", 0) or 0)
+
+    for sample in log.samples or []:
+        n_samples += 1
+        if getattr(sample, "error", None):
+            sample_errors += 1
+        out = getattr(sample, "output", None)
+        choices = getattr(out, "choices", None) if out is not None else None
+        sr = getattr(choices[0], "stop_reason", None) if choices else None
+        lim = getattr(sample, "limit", None)
+        is_lim_tok = lim is not None and str(getattr(lim, "type", "")) == "token"
+        is_sr_trunc = sr in ("length", "max_tokens")
+        if is_sr_trunc:
+            truncations += 1
+        if is_lim_tok:
+            token_limit_kills += 1
+
+        ok = _sample_is_correct(sample)
+        if is_sr_trunc or is_lim_tok:
+            cut_n += 1
+            if ok:
+                cut_ok += 1
+        else:
+            non_cut_n += 1
+            if ok:
+                non_cut_ok += 1
+
+        meta = getattr(sample, "metadata", None) or {}
+        cat_key = meta.get("category_name") or meta.get("subject") or meta.get("category")
+        if cat_key:
+            cs = cat_stats[str(cat_key)]
+            cs[0] += 1
+            if ok:
+                cs[1] += 1
+
+        # Check assistant messages for DSML leaks and empty replies
+        for msg in getattr(sample, "messages", None) or []:
+            if getattr(msg, "role", None) != "assistant":
+                continue
+            txt = _extract_text_from_content(getattr(msg, "content", ""))
+            tcs = getattr(msg, "tool_calls", None) or []
+            if DSML_LEAK_RE.search(txt):
+                dsml_leaks += 1
+            if not txt.strip() and not tcs:
+                empty_replies += 1
+
+    if total_tok == 0:
+        total_tok = prompt_tok + comp_tok
+
+    breakdown = {
+        k: {"n": v[0], "correct": v[1], "pct": round(100.0 * v[1] / v[0], 2)}
+        for k, v in sorted(cat_stats.items())
+        if v[0] > 0
+    }
+    forensics = {
+        "non_truncated_n": non_cut_n,
+        "non_truncated_correct": non_cut_ok,
+        "non_truncated_pct": round(100.0 * non_cut_ok / non_cut_n, 2) if non_cut_n > 0 else None,
+        "truncated_n": cut_n,
+        "truncated_correct": cut_ok,
+        "server_truncations": truncations,
+        "harness_token_limit_kills": token_limit_kills,
+    }
+
+    return {
+        "n_samples": n_samples,
+        "sample_errors": sample_errors,
+        "prompt_tokens": prompt_tok,
+        "completion_tokens": comp_tok,
+        "reasoning_tokens": reasoning_tok,
+        "total_tokens": total_tok,
+        "dsml_leaks": dsml_leaks,
+        "empty_replies": empty_replies,
+        "truncations": truncations,
+        "token_limit_kills": token_limit_kills,
+        "forensics": forensics,
+        "breakdown": breakdown,
+    }
+
+
+def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | None, float | None, dict[str, Any]]:
+    """Extract primary accuracy (0-100), stderr (0-100), and raw metric map from EvalLog."""
+    all_metrics: dict[str, float] = {}
+    if log.results and log.results.scores:
+        for sc in log.results.scores:
+            for k, m in (sc.metrics or {}).items():
+                val = getattr(m, "value", None)
+                if isinstance(val, (int, float)):
+                    all_metrics[k] = round(float(val) * 100.0, 2) if val <= 1.0 else round(float(val), 2)
+                    all_metrics[f"{sc.name}.{k}"] = all_metrics[k]
+
+    acc = None
+    for pk in preferred_keys:
+        if pk in all_metrics:
+            acc = all_metrics[pk]
+            break
+    if acc is None and all_metrics:
+        first_k = next(iter(all_metrics))
+        acc = all_metrics[first_k]
+
+    se = None
+    for sk in ("stderr", "final_stderr", "all2", "prompt_strict_stderr"):
+        if sk in all_metrics:
+            se = all_metrics[sk]
+            break
+    return acc, se, all_metrics
+
+
+def _build_tasks(tier: int, args: argparse.Namespace) -> list[dict[str, Any]]:
+    """Construct exact pinned deterministic inspect_evals Task objects."""
+    from inspect_ai import Task
+    from inspect_ai.dataset import MemoryDataset
+    from inspect_ai.util import SandboxEnvironmentSpec
+    from inspect_evals.aime2025 import aime2025
+    from inspect_evals.aime2026 import aime2026
+    from inspect_evals.apps import apps
+    from inspect_evals.bfcl import bfcl
+    from inspect_evals.gpqa import gpqa_diamond
+    from inspect_evals.humaneval import humaneval
+    from inspect_evals.ifeval import ifeval
+    from inspect_evals.mmlu_pro import mmlu_pro
+
+    def slice_task(task: Task, samples: list[Any], name: str) -> Task:
+        return Task(
+            dataset=MemoryDataset(samples=samples, name=name),
+            setup=task.setup,
+            solver=task.solver,
+            cleanup=task.cleanup,
+            scorer=task.scorer,
+            metrics=task.metrics,
+            config=task.config,
+            sandbox=task.sandbox,
+            epochs=task.epochs,
+            approval=task.approval,
+            message_limit=task.message_limit,
+            token_limit=task.token_limit,
+            time_limit=task.time_limit,
+            working_limit=task.working_limit,
+            metadata=task.metadata,
+            version=task.version,
+        )
+
+    specs: list[dict[str, Any]] = []
+
+    # 1. HumanEval-164 Rush (both Tier 0 and Tier 1)
+    he_task = humaneval(sandbox="local")
+    specs.append({
+        "id": "humaneval_rush",
+        "pillar": "Coding + Rush",
+        "name": "HumanEval-164 Rush",
+        "task": he_task,
+        "n_target": len(he_task.dataset),
+        "sandbox": "local",
+        "preferred_metrics": ("accuracy", "pass_at_1", "mean"),
+        "is_rush": True,
+    })
+
+    if tier == 0:
+        bf_full = bfcl(categories=BFCL_CATEGORIES)
+        bf_sub = _stratified_sample(
+            list(bf_full.dataset),
+            key_fn=lambda s: (s.metadata or {}).get("category_name", "unknown"),
+            target_n=64,
+            seed=FIXED_SEED,
+        )
+        specs.append({
+            "id": "bfcl_smoke",
+            "pillar": "Tool Calling",
+            "name": "BFCL v3 Smoke (64 stratified)",
+            "task": slice_task(bf_full, bf_sub, "bfcl_smoke_64"),
+            "n_target": len(bf_sub),
+            "sandbox": None,
+            "preferred_metrics": ("all", "accuracy"),
+            "is_rush": False,
+        })
+        return specs
+
+    # 2. APPS Competition (fixed 30, sandbox=local; high output token_limit so --thinking-reserve answers aren't wiped)
+    apps_full = apps(
+        temperature=args.temperature if args.temperature is not None else 1.0,
+        level="competition",
+        token_limit=args.apps_token_limit,
+    )
+    apps_sub = _fixed_subset(list(apps_full.dataset), target_n=args.apps_n, seed=FIXED_SEED)
+    apps_sliced = slice_task(apps_full, apps_sub, f"apps_comp_{len(apps_sub)}")
+    apps_sliced.sandbox = SandboxEnvironmentSpec("local")
+    specs.append({
+        "id": "apps_competition",
+        "pillar": "Hard Coding",
+        "name": f"APPS Competition ({len(apps_sub)})",
+        "task": apps_sliced,
+        "n_target": len(apps_sub),
+        "sandbox": "local",
+        "preferred_metrics": ("accuracy", "mean"),
+        "is_rush": False,
+    })
+
+    # 3. AIME 2025 + AIME 2026 (full 30 + 30 = 60, combined into one pillar)
+    a25 = aime2025()
+    a26 = aime2026()
+    specs.append({
+        "id": "aime2025",
+        "pillar": "Competition Math",
+        "pillar_group": "aime_25_26",
+        "name": "AIME 2025 (30)",
+        "task": a25,
+        "n_target": len(a25.dataset),
+        "sandbox": None,
+        "preferred_metrics": ("accuracy", "mean"),
+        "is_rush": False,
+    })
+    specs.append({
+        "id": "aime2026",
+        "pillar": "Competition Math",
+        "pillar_group": "aime_25_26",
+        "name": "AIME 2026 (30)",
+        "task": a26,
+        "n_target": len(a26.dataset),
+        "sandbox": None,
+        "preferred_metrics": ("accuracy", "mean"),
+        "is_rush": False,
+    })
+
+    # 4. GPQA Diamond (full 198, fixed shuffle_choices=42)
+    gpqa_t = gpqa_diamond(cot=True, shuffle_choices=42)
+    specs.append({
+        "id": "gpqa_diamond",
+        "pillar": "Graduate STEM",
+        "name": "GPQA Diamond (198)",
+        "task": gpqa_t,
+        "n_target": len(gpqa_t.dataset),
+        "sandbox": None,
+        "preferred_metrics": ("accuracy", "mean"),
+        "is_rush": False,
+    })
+
+    # 5. MMLU-Pro (fixed stratified 200 across all 14 subjects)
+    mp_full = mmlu_pro(shuffle=False)
+    mp_sub = _stratified_sample(
+        list(mp_full.dataset),
+        key_fn=lambda s: (s.metadata or {}).get("subject") or (s.metadata or {}).get("category") or "unknown",
+        target_n=args.mmlu_n,
+        seed=FIXED_SEED,
+    )
+    specs.append({
+        "id": "mmlu_pro",
+        "pillar": "Broad Knowledge",
+        "name": f"MMLU-Pro ({len(mp_sub)} stratified)",
+        "task": slice_task(mp_full, mp_sub, f"mmlu_pro_{len(mp_sub)}"),
+        "n_target": len(mp_sub),
+        "sandbox": None,
+        "preferred_metrics": ("accuracy", "mean"),
+        "is_rush": False,
+    })
+
+    # 6. BFCL v3 (fixed stratified 300 across all 8 tool-calling categories)
+    bf_full = bfcl(categories=BFCL_CATEGORIES)
+    bf_sub = _stratified_sample(
+        list(bf_full.dataset),
+        key_fn=lambda s: (s.metadata or {}).get("category_name", "unknown"),
+        target_n=args.bfcl_n,
+        seed=FIXED_SEED,
+    )
+    specs.append({
+        "id": "bfcl_v3",
+        "pillar": "Tool Calling",
+        "name": f"BFCL v3 ({len(bf_sub)} stratified)",
+        "task": slice_task(bf_full, bf_sub, f"bfcl_v3_{len(bf_sub)}"),
+        "n_target": len(bf_sub),
+        "sandbox": None,
+        "preferred_metrics": ("all", "accuracy"),
+        "is_rush": False,
+    })
+
+    # 7. IFEval (full 541)
+    _ensure_nltk()
+    if_full = ifeval()
+    if args.ifeval_n and args.ifeval_n < len(if_full.dataset):
+        if_sub = _fixed_subset(list(if_full.dataset), target_n=args.ifeval_n, seed=FIXED_SEED)
+        if_task = slice_task(if_full, if_sub, f"ifeval_{len(if_sub)}")
+    else:
+        if_task = if_full
+    specs.append({
+        "id": "ifeval",
+        "pillar": "Instruction Following",
+        "name": f"IFEval ({len(if_task.dataset)})",
+        "task": if_task,
+        "n_target": len(if_task.dataset),
+        "sandbox": None,
+        "preferred_metrics": ("final_acc", "prompt_strict_acc", "accuracy"),
+        "is_rush": False,
+    })
+
+    return specs
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="OpenLLMs Intelligence Index v1 runner (inspect_ai)")
+    ap.add_argument("--url", default="", help="OpenAI-compatible base URL (e.g. http://127.0.0.1:8895/v1)")
+    ap.add_argument("--model", required=True, help="Served model ID (e.g. DeepSeek-V4.1-Flash)")
+    ap.add_argument("--machine", required=True, help="Machine folder ID (e.g. mac-studio-m5-ultra or dgx-spark-4x)")
+    ap.add_argument("--label", required=True, help="Unique run slug (e.g. ds-efp4-g4s8-h8-wide-w6)")
+    ap.add_argument("--pack", default="", help="Human-readable pack / quant label")
+    ap.add_argument("--engine", default="", help="Engine & commit label")
+    ap.add_argument("--effort", default="default", help="Reasoning effort label (e.g. off, low, high, max)")
+    ap.add_argument("--send-effort", action="store_true", help="Send --effort as OpenAI reasoning_effort in GenerateConfig")
+    ap.add_argument("--tier", type=int, choices=(0, 1), default=1, help="0=60s sanity, 1=full 7-pillar IQ index")
+    ap.add_argument("--concurrency", type=int, default=32, help="Max concurrent OpenAI requests")
+    ap.add_argument("--temperature", type=float, default=None, help="Override temperature (None = server card default)")
+    ap.add_argument("--top-p", type=float, default=None, help="Override top_p (None = server card default)")
+    ap.add_argument("--max-tokens", type=int, default=8192, help="Max completion tokens per request")
+    ap.add_argument("--apps-token-limit", type=int, default=32768, help="inspect_evals.apps output token_limit (default: 32768)")
+    ap.add_argument("--timeout", type=int, default=1800, help="Per-request HTTP timeout (s)")
+    ap.add_argument("--api-key", default="local", help="API key (default: local)")
+    ap.add_argument("--apps-n", type=int, default=30, help="APPS Competition sample count (default: 30)")
+    ap.add_argument("--mmlu-n", type=int, default=200, help="MMLU-Pro stratified sample count (default: 200)")
+    ap.add_argument("--bfcl-n", type=int, default=256, help="BFCL v3 stratified sample count (default: 256)")
+    ap.add_argument("--ifeval-n", type=int, default=200, help="IFEval sample count (default: 200 fixed subset; 541=full)")
+    ap.add_argument("--only", default="", help="Optional comma-separated task IDs to run (e.g. humaneval_rush,bfcl_v3)")
+    ap.add_argument("--serial", action="store_true", help="Run benchmarks serially instead of pipelining non-Rush tasks")
+    ap.add_argument("--notes", default="", help="Optional run notes")
+    ap.add_argument("--out", default="", help="Output JSON path (default: machines/<machine>/iq_standard/<label>.json)")
+    ap.add_argument("--log-dir", default="", help="Directory for raw inspect .eval logs (default: temp dir)")
+    ap.add_argument("--from-eval-dir", default="", help="Reparse existing inspect .eval logs in this directory instead of running")
+    args = ap.parse_args()
+
+    if not args.from_eval_dir and not args.url:
+        ap.error("--url is required unless --from-eval-dir is provided")
+
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai.log import read_eval_log
+    from inspect_ai.model import GenerateConfig, get_model
+
+    specs = _build_tasks(args.tier, args)
+    if args.only:
+        wanted = {x.strip() for x in args.only.split(",") if x.strip()}
+        specs = [s for s in specs if s["id"] in wanted]
+        if not specs:
+            print(f"ERROR: --only matched no tasks from {[s['id'] for s in _build_tasks(args.tier, args)]}", file=sys.stderr)
+            return 2
+
+    repo_root = Path(__file__).resolve().parent.parent
+    out_path = Path(args.out) if args.out else (repo_root / "machines" / args.machine / "iq_standard" / f"{args.label}.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    results_by_id: dict[str, dict[str, Any]] = {}
+    benchmark_rows: list[dict[str, Any]] = []
+    forensics_by_id: dict[str, dict[str, Any]] = {}
+    started_ts_list: list[datetime] = []
+    finished_ts_list: list[datetime] = []
+
+    def record_result(spec: dict[str, Any], log: Any, wall_s: float) -> None:
+        bid = spec["id"]
+        acc, se, raw_metrics = _primary_metric(log, spec["preferred_metrics"])
+        tel = _inspect_log_telemetry(log)
+        task_wall = wall_s
+        if getattr(log, "stats", None) and getattr(log.stats, "started_at", None) and getattr(log.stats, "completed_at", None):
+            try:
+                t_a = datetime.fromisoformat(str(log.stats.started_at))
+                t_b = datetime.fromisoformat(str(log.stats.completed_at))
+                started_ts_list.append(t_a)
+                finished_ts_list.append(t_b)
+                delta = (t_b - t_a).total_seconds()
+                if delta > 0:
+                    task_wall = round(delta, 2)
+            except Exception:
+                pass
+        agg_tps = round(tel["completion_tokens"] / task_wall, 1) if task_wall > 0 else 0.0
+        row = {
+            "id": bid,
+            "pillar": spec["pillar"],
+            "pillar_group": spec.get("pillar_group") or bid,
+            "name": spec["name"],
+            "status": str(log.status),
+            "n_target": spec["n_target"],
+            "n_scored": tel["n_samples"],
+            "score_pct": acc,
+            "stderr_pct": se,
+            "wall_clock_s": task_wall,
+            "agg_completion_tps": agg_tps,
+            "prompt_tokens": tel["prompt_tokens"],
+            "completion_tokens": tel["completion_tokens"],
+            "reasoning_tokens": tel["reasoning_tokens"],
+            "avg_completion_tokens": round(tel["completion_tokens"] / max(tel["n_samples"], 1), 1),
+            "total_tokens": tel["total_tokens"],
+            "dsml_leaks": tel["dsml_leaks"],
+            "empty_replies": tel["empty_replies"],
+            "truncations": tel["truncations"],
+            "token_limit_kills": tel["token_limit_kills"],
+            "sample_errors": tel["sample_errors"],
+            "metrics": raw_metrics,
+        }
+        if tel["breakdown"]:
+            row["breakdown"] = tel["breakdown"]
+        forensics_by_id[bid] = tel["forensics"]
+        results_by_id[bid] = row
+        benchmark_rows.append(row)
+        print(
+            f"<<< [{bid}] status={row['status']} score={acc}% (±{se}%) | "
+            f"wall={task_wall:.1f}s ({agg_tps:.1f} comp tok/s) | "
+            f"tok={tel['total_tokens']:,} | leaks={tel['dsml_leaks']} empty={tel['empty_replies']} "
+            f"cut={tel['truncations']} lim={tel['token_limit_kills']}",
+            flush=True,
+        )
+
+    tmp_log_ctx = None
+    suite_t0 = time.monotonic()
+    started_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if args.from_eval_dir:
+        eval_dir = Path(args.from_eval_dir)
+        eval_files = sorted(eval_dir.glob("*.eval"))
+        if not eval_files:
+            print(f"ERROR: No .eval files found in {eval_dir}", file=sys.stderr)
+            return 2
+        by_ds: dict[str, Any] = {}
+        for ef in eval_files:
+            lg = read_eval_log(str(ef))
+            ds_name = str(getattr(getattr(lg.eval, "dataset", None), "name", "") or "")
+            by_ds[ds_name] = lg
+        ds_matchers = {
+            "humaneval_rush": lambda d: "humaneval" in d.lower(),
+            "apps_competition": lambda d: d.startswith("apps_comp"),
+            "aime2025": lambda d: "aime25" in d.lower(),
+            "aime2026": lambda d: "aime26" in d.lower(),
+            "gpqa_diamond": lambda d: "canary" in d.lower() or "gpqa" in d.lower(),
+            "mmlu_pro": lambda d: "mmlu_pro" in d.lower(),
+            "bfcl_v3": lambda d: "bfcl" in d.lower(),
+            "ifeval": lambda d: "ifeval" in d.lower(),
+        }
+        print(f"=== Reparsing {len(eval_files)} saved inspect .eval logs from {eval_dir} ===", flush=True)
+        for spec in specs:
+            matcher = ds_matchers.get(spec["id"])
+            matched = [lg for dn, lg in by_ds.items() if matcher and matcher(dn)]
+            if not matched:
+                print(f"ERROR: Missing .eval log for {spec['id']} (available: {sorted(by_ds.keys())})", file=sys.stderr)
+                return 2
+            record_result(spec, matched[-1], 0.0)
+        if started_ts_list and finished_ts_list:
+            t_min = min(started_ts_list)
+            t_max = max(finished_ts_list)
+            started_iso = t_min.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            finished_iso = t_max.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            total_wall = round((t_max - t_min).total_seconds(), 2)
+        else:
+            finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            total_wall = round(sum(r["wall_clock_s"] for r in benchmark_rows), 2)
+    else:
+        base_url = args.url.rstrip("/")
+        if not base_url.endswith("/v1"):
+            base_url = base_url + "/v1"
+
+        os.environ["LOCAL_BASE_URL"] = base_url
+        os.environ["LOCAL_API_KEY"] = args.api_key
+
+        gen_kwargs: dict[str, Any] = {
+            "max_connections": args.concurrency,
+            "max_tokens": args.max_tokens,
+            "timeout": args.timeout,
+        }
+        if args.temperature is not None:
+            gen_kwargs["temperature"] = args.temperature
+        if args.top_p is not None:
+            gen_kwargs["top_p"] = args.top_p
+        if args.send_effort and args.effort not in ("", "default"):
+            gen_kwargs["reasoning_effort"] = args.effort
+
+        model_obj = get_model(
+            f"openai-api/local/{args.model}",
+            base_url=base_url,
+            api_key=args.api_key,
+            client_timeout=float(args.timeout),
+            config=GenerateConfig(**gen_kwargs),
+        )
+
+        if args.log_dir:
+            log_dir = Path(args.log_dir)
+            log_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            tmp_log_ctx = tempfile.TemporaryDirectory(prefix="openllms-iq-")
+            log_dir = Path(tmp_log_ctx.name)
+
+        print(
+            f"=== OpenLLMs Intelligence Index (Tier {args.tier}) ===\n"
+            f"Model: {args.model} | Pack: {args.pack or args.label} | Machine: {args.machine}\n"
+            f"URL: {base_url} | Concurrency: {args.concurrency} | Temp: {args.temperature} | MaxTok: {args.max_tokens}\n"
+            f"Benchmarks ({len(specs)}): {', '.join(s['id'] + '(' + str(s['n_target']) + ')' for s in specs)}",
+            flush=True,
+        )
+
+        # Stage A: Run Rush tasks solo so HumanEval Rush wall-clock is completely uncontended
+        rush_specs = [s for s in specs if s.get("is_rush")]
+        other_specs = [s for s in specs if not s.get("is_rush")]
+
+        for spec in rush_specs:
+            bid = spec["id"]
+            print(f"\n>>> [Stage A · {bid}] Running {spec['name']} solo (c={args.concurrency}) ...", flush=True)
+            t0 = time.monotonic()
+            eval_kwargs: dict[str, Any] = {
+                "model": model_obj,
+                "display": "none",
+                "log_dir": str(log_dir),
+                "max_samples": args.concurrency,
+                "max_connections": args.concurrency,
+                "max_sandboxes": min(args.concurrency, 64),
+                "epochs": 1,
+                "fail_on_error": False,
+                "retry_on_error": 1,
+            }
+            if spec["sandbox"]:
+                eval_kwargs["sandbox"] = spec["sandbox"]
+            logs = inspect_eval(spec["task"], **eval_kwargs)
+            record_result(spec, logs[0], round(time.monotonic() - t0, 2))
+
+        # Stage B: Pipeline all remaining tasks concurrently so GPU slots stay 100% saturated (no tail idle!)
+        if other_specs:
+            if args.serial or len(other_specs) == 1:
+                for spec in other_specs:
+                    bid = spec["id"]
+                    print(f"\n>>> [{bid}] Running {spec['name']} (c={args.concurrency}) ...", flush=True)
+                    t0 = time.monotonic()
+                    eval_kwargs = {
+                        "model": model_obj,
+                        "display": "none",
+                        "log_dir": str(log_dir),
+                        "max_samples": args.concurrency,
+                        "max_connections": args.concurrency,
+                        "max_sandboxes": min(args.concurrency, 64),
+                        "epochs": 1,
+                        "fail_on_error": False,
+                        "retry_on_error": 1,
+                    }
+                    if spec["sandbox"]:
+                        eval_kwargs["sandbox"] = spec["sandbox"]
+                    logs = inspect_eval(spec["task"], **eval_kwargs)
+                    record_result(spec, logs[0], round(time.monotonic() - t0, 2))
+            else:
+                print(
+                    f"\n>>> [Stage B · Pipelined] Running {len(other_specs)} benchmarks concurrently "
+                    f"(c={args.concurrency}, max_tasks={len(other_specs)}): "
+                    f"{', '.join(s['id'] + '(' + str(s['n_target']) + ')' for s in other_specs)} ...",
+                    flush=True,
+                )
+                t0 = time.monotonic()
+                logs = inspect_eval(
+                    [s["task"] for s in other_specs],
+                    model=model_obj,
+                    display="none",
+                    log_dir=str(log_dir),
+                    max_tasks=len(other_specs),
+                    max_samples=args.concurrency,
+                    max_connections=args.concurrency,
+                    max_sandboxes=min(args.concurrency, 64),
+                    epochs=1,
+                    fail_on_error=False,
+                    retry_on_error=1,
+                )
+                stage_wall = round(time.monotonic() - t0, 2)
+                for spec, log in zip(other_specs, logs):
+                    record_result(spec, log, stage_wall)
+
+        total_wall = round(time.monotonic() - suite_t0, 2)
+        finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Compute pillar-level scores (merging aime2025 + aime2026 weighted by n_scored)
+    pillar_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in benchmark_rows:
+        if r["score_pct"] is not None:
+            pillar_buckets[r["pillar_group"]].append(r)
+
+    pillars: dict[str, dict[str, Any]] = {}
+    pillar_scores: list[float] = []
+    for pg, rows in pillar_buckets.items():
+        tot_n = sum(r["n_scored"] or r["n_target"] for r in rows)
+        w_score = (
+            sum((r["score_pct"] or 0.0) * (r["n_scored"] or r["n_target"]) for r in rows) / tot_n
+            if tot_n > 0
+            else 0.0
+        )
+        w_score = round(w_score, 2)
+        pillars[pg] = {
+            "pillar": rows[0]["pillar"],
+            "score_pct": w_score,
+            "n": tot_n,
+            "wall_clock_s": round(max(r["wall_clock_s"] for r in rows), 2),
+            "components": [r["id"] for r in rows],
+        }
+        pillar_scores.append(w_score)
+
+    composite = round(sum(pillar_scores) / len(pillar_scores), 2) if pillar_scores else None
+    tot_samples = sum(r["n_scored"] for r in benchmark_rows)
+    tot_prompt = sum(r["prompt_tokens"] for r in benchmark_rows)
+    tot_comp = sum(r["completion_tokens"] for r in benchmark_rows)
+    tot_reas = sum(r["reasoning_tokens"] for r in benchmark_rows)
+    tot_tokens = sum(r["total_tokens"] for r in benchmark_rows)
+    tot_leaks = sum(r["dsml_leaks"] for r in benchmark_rows)
+    tot_empty = sum(r["empty_replies"] for r in benchmark_rows)
+    tot_trunc = sum(r["truncations"] for r in benchmark_rows)
+    tot_lim = sum(r["token_limit_kills"] for r in benchmark_rows)
+    tot_err = sum(r["sample_errors"] for r in benchmark_rows)
+
+    he_row = results_by_id.get("humaneval_rush")
+    rush_s = he_row["wall_clock_s"] if he_row else None
+    rush_tps = he_row["agg_completion_tps"] if he_row else None
+    rush_score = he_row["score_pct"] if he_row else None
+
+    import importlib.metadata
+
+    ia_ver = importlib.metadata.version("inspect-ai")
+    ie_ver = importlib.metadata.version("inspect-evals")
+
+    payload = {
+        "schema": SCHEMA_VERSION,
+        "id": f"{args.machine}-{args.label}-t{args.tier}",
+        "machine_id": args.machine,
+        "date": finished_iso[:10],
+        "started_at": started_iso,
+        "finished_at": finished_iso,
+        "tier": args.tier,
+        "seed": FIXED_SEED,
+        "model": args.model,
+        "label": args.label,
+        "pack": args.pack or args.label,
+        "engine": args.engine or "local-openai",
+        "effort": args.effort,
+        "harness": f"inspect_ai {ia_ver} + inspect_evals {ie_ver}",
+        "serving_config": {
+            "concurrency": args.concurrency,
+            "temperature": args.temperature if args.temperature is not None else "server-default",
+            "top_p": args.top_p if args.top_p is not None else "server-default",
+            "max_tokens": args.max_tokens,
+        },
+        "summary": {
+            "composite_index": composite,
+            "n_pillars": len(pillars),
+            "n_samples": tot_samples,
+            "humaneval_rush_score_pct": rush_score,
+            "humaneval_rush_wall_s": rush_s,
+            "humaneval_rush_tps": rush_tps,
+            "wall_clock_s": total_wall,
+            "overall_comp_tps": round(tot_comp / total_wall, 1) if total_wall > 0 else 0.0,
+            "prompt_tokens": tot_prompt,
+            "completion_tokens": tot_comp,
+            "reasoning_tokens": tot_reas,
+            "avg_completion_tokens": round(tot_comp / max(tot_samples, 1), 1),
+            "total_tokens": tot_tokens,
+            "dsml_leaks": tot_leaks,
+            "dsml_leak_rate_pct": round(100.0 * tot_leaks / max(tot_samples, 1), 3),
+            "empty_replies": tot_empty,
+            "truncations": tot_trunc,
+            "token_limit_kills": tot_lim,
+            "sample_errors": tot_err,
+        },
+        "pillars": pillars,
+        "benchmarks": benchmark_rows,
+        "truncation_forensics": forensics_by_id,
+        "notes": args.notes,
+    }
+
+    text = json.dumps(payload, indent=2) + "\n"
+    # Privacy guard: never emit home paths
+    if "/Users/" in text or "/home/" in text:
+        text = re.sub(r"/(?:Users|home)/[^/\s\"']+", "~", text)
+    out_path.write_text(text, encoding="utf-8")
+
+    print("\n================ SUMMARY ================")
+    print(f"Composite Intelligence Index (Tier {args.tier}): {composite} / 100 across {len(pillars)} pillars ({tot_samples} items)")
+    if rush_s is not None:
+        print(f"HumanEval-164 Rush: {rush_score}% in {rush_s:.1f}s ({rush_tps:.1f} comp tok/s)")
+    print(
+        f"Total Wall: {total_wall/60:.2f} min | Tokens: {tot_tokens:,} ({tot_comp:,} comp @ {payload['summary']['overall_comp_tps']} tok/s) | "
+        f"DSML leaks: {tot_leaks} | Empty: {tot_empty} | Truncated: {tot_trunc} | TokenLimit: {tot_lim} | Errors: {tot_err}"
+    )
+    print(f"Wrote: {out_path}")
+
+    if tmp_log_ctx is not None:
+        tmp_log_ctx.cleanup()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

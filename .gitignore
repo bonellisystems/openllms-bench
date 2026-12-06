@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+results/
+thermal/macos_apple_silicon/sensors
+*.jsonl
+.DS_Store
