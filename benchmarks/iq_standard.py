@@ -52,8 +52,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Ensure inspect_ai local sandbox finds `python` from the active venv first.
-_VENV_BIN = str(Path(sys.executable).resolve().parent)
+# Ensure inspect_ai local sandbox finds `python` from the active venv first (do NOT resolve symlinks to /usr/bin!).
+_VENV_BIN = str(Path(os.path.abspath(sys.executable)).parent)
 os.environ["PATH"] = _VENV_BIN + os.pathsep + os.environ.get("PATH", "")
 
 SCHEMA_VERSION = "openllms-iq-standard/1.0"
