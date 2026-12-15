@@ -41,7 +41,10 @@ from context_compaction import (  # noqa: E402
     extract_agent_behavioral_signals,
     is_anti_thrash_requested,
     is_compaction_requested,
+    is_loop_guard_requested,
     is_pre_exit_verify_requested,
+    sanitize_looping_reasoning,
+    sanitize_messages_looping_reasoning,
 )
 
 _EFFORT_ALIASES = {
@@ -93,6 +96,8 @@ class ReasoningCache:
             "anti_thrash_redirects": 0,
             "anti_thrash_signals_seen": 0,
             "l4_oversized_outputs": 0,
+            "loop_guard_sanitized": 0,
+            "loop_guard_chars_saved": 0,
         }
         self._pre_exit_nudged: set[str] = set()
         self._anti_thrash_seen: dict[str, set[str]] = {}
@@ -184,11 +189,17 @@ class ReasoningCache:
                     self.stats["rc_missed"] += 1
         return cid, injected, eligible
 
-    def save(self, cid: str, assistant_idx: int, msg: dict[str, Any]) -> int:
+    def save(self, cid: str, assistant_idx: int, msg: dict[str, Any], *, loop_guard: bool = False) -> int:
         rc = msg.get("reasoning_content")
         tcs = msg.get("tool_calls")
         if not isinstance(rc, str) or not rc or not tcs:
             return 0
+        lg_saved = 0
+        if loop_guard:
+            clean_rc, did_san, info = sanitize_looping_reasoning(rc)
+            if did_san:
+                rc = clean_rc
+                lg_saved = int(info.get("chars_saved", 0))
         names = self.tool_names(msg)
         with self._lock:
             self._by_turn[(cid, assistant_idx, names)] = rc
@@ -197,6 +208,9 @@ class ReasoningCache:
                 if isinstance(tid, str) and tid:
                     self._by_tc_id[tid] = rc
             self.stats["rc_saved"] += 1
+            if lg_saved > 0:
+                self.stats["loop_guard_sanitized"] += 1
+                self.stats["loop_guard_chars_saved"] += lg_saved
         return len(rc)
 
 
@@ -212,6 +226,7 @@ def make_handler(
     verify_long_turns: int = 30,
     anti_thrash_default: bool = False,
     anti_thrash_max_redirects: int = 3,
+    loop_guard_default: bool = False,
     strip_zero_temp: bool = True,
     inject_rc: bool = True,
     timeout_s: float = 1800.0,
@@ -253,6 +268,7 @@ def make_handler(
                             "evidence_pin_default": bool(base_cfg.enable_evidence_pin),
                             "verify_before_exit_default": verify_before_exit_default,
                             "anti_thrash_default": anti_thrash_default,
+                            "loop_guard_default": bool(loop_guard_default or anti_thrash_default),
                             "stats": cache.stats,
                             "compaction_stats": tracker.stats,
                         }
@@ -329,6 +345,9 @@ def make_handler(
             anti_thrash_on = is_anti_thrash_requested(
                 payload, self.headers, default_enabled=anti_thrash_default
             )
+            loop_guard_on = is_loop_guard_requested(
+                payload, self.headers, default_enabled=(loop_guard_default or anti_thrash_on)
+            )
             # If compaction is enabled via proxy default and no per-request dict override was given, use CLI base_cfg
             eff_compact_cfg = (
                 req_cfg if isinstance(payload.get("compact_context"), dict) else base_cfg
@@ -336,6 +355,7 @@ def make_handler(
             payload.pop("compact_context", None)
             payload.pop("verify_before_exit", None)
             payload.pop("anti_thrash", None)
+            payload.pop("loop_guard", None)
 
             messages = payload.get("messages")
             cid = ""
@@ -343,17 +363,28 @@ def make_handler(
             eligible = 0
             assistant_idx = len(messages) if isinstance(messages, list) else -1
             wm_idx = 0
+            rc_wm_idx = 0
             comp_tools = 0
             comp_rc = 0
             saved_comp_chars = 0
             epoch_adv = False
             anti_thrash_tag = ""
+            lg_in_saved = 0
 
             if isinstance(messages, list):
                 if inject_rc:
                     cid, injected, eligible = cache.inject(messages)
                 else:
                     cid = cache.conv_id(messages)
+
+                if loop_guard_on:
+                    san_msgs, san_turns, lg_in_saved = sanitize_messages_looping_reasoning(messages)
+                    if san_turns > 0:
+                        messages = san_msgs
+                        payload["messages"] = san_msgs
+                        with cache._lock:
+                            cache.stats["loop_guard_sanitized"] += san_turns
+                            cache.stats["loop_guard_chars_saved"] += lg_in_saved
 
                 if compact_on:
                     cres = tracker.compact(
@@ -363,6 +394,7 @@ def make_handler(
                         tools=payload.get("tools"),
                     )
                     wm_idx = cres.watermark_idx
+                    rc_wm_idx = cres.reasoning_watermark_idx
                     comp_tools = cres.tool_msgs_compacted
                     comp_rc = cres.reasoning_turns_compacted
                     saved_comp_chars = cres.chars_saved
@@ -481,7 +513,7 @@ def make_handler(
                             print(f"[proxy] pre_exit_nudge_warn cid={cid}: {ne}", flush=True)
 
                 if inject_rc and cid and assistant_idx >= 0:
-                    saved_chars = cache.save(cid, assistant_idx, msg)
+                    saved_chars = cache.save(cid, assistant_idx, msg, loop_guard=loop_guard_on)
             except Exception as e:
                 print(f"[proxy] parse_warn cid={cid}: {e}", flush=True)
 
@@ -489,15 +521,16 @@ def make_handler(
             ct_tok = usage.get("completion_tokens", 0)
             cached_tok = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
             comp_tag = (
-                f" wm={wm_idx} epoch={int(epoch_adv)} comp_t={comp_tools} comp_rc={comp_rc} saved={saved_comp_chars}"
+                f" wm={wm_idx} rc_wm={rc_wm_idx} epoch={int(epoch_adv)} comp_t={comp_tools} comp_rc={comp_rc} saved={saved_comp_chars}"
                 if compact_on
                 else ""
             )
+            lg_tag = f" lg_saved={lg_in_saved}" if lg_in_saved > 0 else ""
             print(
                 f"[proxy] cid={cid} idx={assistant_idx:3d} prefix_drop={int(stripped_prefix)} "
                 f"temp0_drop={int(temp_stripped)} rc_inj={injected}/{eligible} rc_save={saved_chars} "
                 f"pt={pt} cached={cached_tok} ct={ct_tok} tools={ntools} fin={finish}"
-                f"{comp_tag}{anti_thrash_tag}{pre_exit_tag} dt={time.monotonic()-t0:.1f}s",
+                f"{comp_tag}{lg_tag}{anti_thrash_tag}{pre_exit_tag} dt={time.monotonic()-t0:.1f}s",
                 flush=True,
             )
             self._send_json(status, resp_bytes, ct)
@@ -523,6 +556,9 @@ def main() -> int:
     ap.add_argument("--compact-trigger-tokens", type=int, default=180_000)
     ap.add_argument("--compact-trigger-tool-msgs", type=int, default=80)
     ap.add_argument("--compact-keep-turns", type=int, default=25)
+    ap.add_argument("--compact-keep-reasoning-turns", type=int, default=4)
+    ap.add_argument("--compact-epoch-stride", type=int, default=12)
+    ap.add_argument("--compact-max-emergency-tokens", type=int, default=450_000)
     ap.add_argument("--compact-max-tool-chars", type=int, default=1_200)
     ap.add_argument(
         "--evidence-pin",
@@ -532,9 +568,14 @@ def main() -> int:
     ap.add_argument(
         "--anti-thrash",
         action="store_true",
-        help="Opt-in L2 anti-thrash loop-control redirect on repeated failing signatures/duplicate spin calls",
+        help="Opt-in L2 anti-thrash loop-control redirect on repeated failing signatures/duplicate spin calls (also enables --loop-guard)",
     )
     ap.add_argument("--anti-thrash-max-redirects", type=int, default=3)
+    ap.add_argument(
+        "--loop-guard",
+        action="store_true",
+        help="Opt-in deterministic repetition sanitizer on saved/historical reasoning_content so thinking loops are never re-injected verbatim",
+    )
     ap.add_argument(
         "--verify-before-exit",
         action="store_true",
@@ -550,6 +591,9 @@ def main() -> int:
         trigger_tokens=args.compact_trigger_tokens,
         trigger_tool_msgs=args.compact_trigger_tool_msgs,
         keep_recent_turns=args.compact_keep_turns,
+        keep_recent_reasoning_turns=args.compact_keep_reasoning_turns,
+        epoch_stride=args.compact_epoch_stride,
+        max_emergency_tokens=args.compact_max_emergency_tokens,
         max_old_tool_chars=args.compact_max_tool_chars,
         enable_evidence_pin=args.evidence_pin,
     )
@@ -564,6 +608,7 @@ def main() -> int:
         verify_long_turns=args.verify_long_turns,
         anti_thrash_default=args.anti_thrash,
         anti_thrash_max_redirects=args.anti_thrash_max_redirects,
+        loop_guard_default=args.loop_guard,
         strip_zero_temp=not args.no_strip_zero_temp,
         inject_rc=not args.no_inject_rc,
         timeout_s=args.timeout,
@@ -580,7 +625,9 @@ def main() -> int:
         f"[proxy] listening on http://{args.host}:{args.port} -> {normalize_upstream(args.upstream)} "
         f"(strip_zero_temp={not args.no_strip_zero_temp}, inject_rc={not args.no_inject_rc}, "
         f"reasoning_effort={normalize_effort(args.reasoning_effort)}, compact_context={args.compact_context}, "
-        f"evidence_pin={args.evidence_pin}, anti_thrash={args.anti_thrash}, "
+        f"keep_rc_turns={args.compact_keep_reasoning_turns}, epoch_stride={args.compact_epoch_stride}, "
+        f"emergency_toks={args.compact_max_emergency_tokens}, evidence_pin={args.evidence_pin}, "
+        f"anti_thrash={args.anti_thrash}, loop_guard={bool(args.loop_guard or args.anti_thrash)}, "
         f"verify_before_exit={args.verify_before_exit})",
         flush=True,
     )
