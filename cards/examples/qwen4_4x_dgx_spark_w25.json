@@ -1,0 +1,135 @@
+{
+  "schema": "openllms-card/v2",
+  "header": {
+    "model": "QWEN4-35B-A3B",
+    "rig": "4× DGX SPARK (DP=4)",
+    "wave": "WAVE 25 FINAL",
+    "engine_badge": "BASALT-SPARK · 53968882",
+    "subtitle": "4× GB10 (512 GB · 1,092 GB/s) · C++20 Router + FastBridge (0.00% Py CPU) + 58.6 ms CX-7 RDMA · 100% Stock Weights · $0 API",
+    "pills": [
+      { "value": "512 GB · 1,092 GB/s", "label": "4× GB10 · 480 SLOTS", "tone": "cyan" },
+      { "value": "10,000 / 10,000", "label": "TORTURE · 0 SWAP", "tone": "green" },
+      { "value": "88.40 IQ · 22/23 V4", "label": "89.86 BEST · 99.4% HE", "tone": "amber" }
+    ]
+  },
+  "top_kpis": {
+    "max_slo": {
+      "title": "MAX GOODPUT SLO",
+      "value": "424",
+      "unit": "streams · 6,368 t/s",
+      "badge": "FP16 420 · +56 VS M5U",
+      "subline": "INT8 6,368 @ 1.17s (99.8%) · FP16 420 (6,355 @ 1.20s) · cliff 428",
+      "tone": "green"
+    },
+    "cold_prefill": {
+      "title": "COLD PREFILL (16K → 1M)",
+      "value": "42,126",
+      "unit": "tok/s E2E",
+      "badge": "44,028 ENGINE · 7.5× TP4",
+      "subline": "4× E2E 16K 42.1K · 32K 36.3K · 64K 37.9K (8.59s) · 1M 2.8K",
+      "tone": "cyan"
+    },
+    "solo_decode": {
+      "title": "SOLO DECODE & CX-7 RDMA",
+      "value": "309.1",
+      "unit": "tok/s struct",
+      "badge": "370 CODE-SAM · 58.6ms RDMA",
+      "subline": "309 Struct · 370 SAM · 228 Agentic · 58.6ms 32K RDMA (97.9% 200G)",
+      "tone": "purple"
+    },
+    "iq_and_vulcan": {
+      "title": "OPENLLMS IQ v1 & VULCAN V4",
+      "value": "88.40",
+      "unit": "/ 100 · 22/23 V4",
+      "badge": "89.86 BEST · 0 LEAKS",
+      "subline": "Pure d=1 85.98 · 99.4% HE · 87.1% BFCL · 95.3% IF · FITQ -89.5%",
+      "tone": "amber"
+    }
+  },
+  "speed_column": {
+    "title": "GOODPUT SLO & PREFILL (4× DP=4)",
+    "subtitle": "C++20 Router + FastBridge · p95 < 2.0s & ≥ 15/u",
+    "slo_ladder": [
+      { "conc": "c=128", "agg_tps": "4,610.1", "per_stream": "36.02", "p95_ttft": "0.48s", "mem_or_kv": "FP16 KV", "status": "PASS" },
+      { "conc": "c=256", "agg_tps": "5,731.3", "per_stream": "22.39", "p95_ttft": "0.79s", "mem_or_kv": "INT8 KV", "status": "PASS" },
+      { "conc": "c=384", "agg_tps": "6,337.3", "per_stream": "16.50", "p95_ttft": "0.95s", "mem_or_kv": "INT8 KV", "status": "PASS" },
+      { "conc": "c=416", "agg_tps": "6,347.2", "per_stream": "15.26", "p95_ttft": "1.18s", "mem_or_kv": "INT8 KV", "status": "PASS" },
+      { "conc": "c=420", "agg_tps": "6,354.7", "per_stream": "15.13", "p95_ttft": "1.20s", "mem_or_kv": "FP16 KV", "status": "MAX FP16 ★" },
+      { "conc": "c=424", "agg_tps": "6,367.9", "per_stream": "15.02", "p95_ttft": "1.17s", "mem_or_kv": "INT8 KV", "status": "MAX SLO ★" },
+      { "conc": "c=428", "agg_tps": "6,334.6", "per_stream": "14.80", "p95_ttft": "1.16s", "mem_or_kv": "INT8 KV", "status": "CLIFF" }
+    ],
+    "prefill_ladder": [
+      { "depth": "16K (4×)", "tok_s": "42,126 E2E", "note": "39,033 wall · 44,028 eng · 4/4 needles" },
+      { "depth": "32K (4×)", "tok_s": "36,314 E2E", "note": "35,147 wall · 58.6 ms 2-Spark RDMA" },
+      { "depth": "64K (4×)", "tok_s": "37,862 E2E", "note": "319K tok in 8.59s · 108.4 ms RDMA" },
+      { "depth": "128K RDMA", "tok_s": "205.4 ms", "note": "2.91 GB @ 24.48 GB/s · 0.68 ms verify" },
+      { "depth": "1.04M (1×)", "tok_s": "2,820 cold", "note": "Pure FP16 KV · 21/21 needles · 0 swap" }
+    ],
+    "solo_workloads": {
+      "JSON": { "val": "147.9", "sub": "low · 309 str" },
+      "CODE": { "val": "199.8", "sub": "off · 370 SAM" },
+      "AGENTIC": { "val": "227.7", "sub": "off · 9/9 tool" },
+      "THINK": { "val": "118.3", "sub": "max prose" },
+      "PROSE": { "val": "109.8", "sub": "chat · 119 bg" }
+    },
+    "roofline": [
+      { "label": "AGG LPDDR5X", "value": "1,092 GB/s", "sub": "99.8% 4× scaling" },
+      { "label": "200G CX-7 RDMA", "value": "58.6 ms", "sub": "32K · 24.48 GB/s · 97.9%" },
+      { "label": "EFFICIENCY", "value": "240W Avg", "sub": "26.5 tok/s/W · 0 swap" }
+    ]
+  },
+  "intelligence_column": {
+    "title": "INTELLIGENCE CEILINGS (1,108 IQ + 23 V4)",
+    "subtitle": "100% Stock Weights · 0 Leaks · $0 Local",
+    "pillars": [
+      { "name": "VulcanBench v4", "pct": 95.65, "tag": "SIM · 22/23", "detail": "99.7% func · 100% sec · W25 97.2% cln" },
+      { "name": "HumanEval-164", "pct": 99.39, "tag": "W23 -BEST4", "detail": "163/164 · 597 t/s · 0 err" },
+      { "name": "AIME 2025", "pct": 100.00, "tag": "W20 -BEST3", "detail": "30/30 · T=3 96.7% · int8 KV 96.7%" },
+      { "name": "AIME 2026", "pct": 96.67, "tag": "59/60 COMB", "detail": "Q8 -best3 96.7% · NV 93.3%" },
+      { "name": "IFEval Strict", "pct": 95.28, "tag": "W22/23 -AUTO", "detail": "95.3% W22 · 95.0% W23 · 0 leaks" },
+      { "name": "GPQA Diamond", "pct": 89.90, "tag": "W19 · 178/198", "detail": "NV 87.9% · Q8 -best3 86.9%" },
+      { "name": "MMLU-Pro", "pct": 89.00, "tag": "W19 NV · 200", "detail": "Q8 d=1 88.5% · T=3 87.5%" },
+      { "name": "BFCL v3 Tools", "pct": 87.11, "tag": "W23/24 -AUTO", "detail": "NV 87.1% (>552B DS) · Q8 85.2%" },
+      { "name": "APPS-Competition", "pct": 70.00, "tag": "W23-25 64K", "detail": "70% pk · 80% union · 73.3% V2|V3" }
+    ],
+    "voxel_race": {
+      "standard_8w": "8/8 · 2m28s · 1,647 pk",
+      "mega": "424w 424/424 · 7,513 pk (3.86×!)"
+    },
+    "modes": [
+      { "label": "DP=1 (1×)", "value": "106 SLO", "sub": "1,604 pk · 0.90s", "tone": "cyan" },
+      { "label": "DP=2 (2×)", "value": "212 SLO", "sub": "3,186 pk · 0.92s", "tone": "purple" },
+      { "label": "DP=4 (4×)", "value": "424 SLO", "sub": "6,368 pk · 1.17s", "tone": "green" },
+      { "label": "FITQ TOP-8", "value": "3.3297 PPL", "sub": "-89.5% gap · 44.6G", "tone": "amber" }
+    ]
+  },
+  "engine_column": {
+    "title": "WAVE 25 STACK & VERIFICATION",
+    "subtitle": "Blackwell sm_121a · 0-Bit Diff",
+    "kernel_wins": [
+      { "title": "FP16 TC + 4-CTA TMA", "metric": "420 FP16 · 424 I8", "detail": "FP16 verify_attn + contig 1D-TMA GDN + PW=2 MoE + Fold256 (-45%)", "tone": "green" },
+      { "title": "L2 DISCARD + BRIDGE", "metric": "0.00% PY CPU", "detail": ">850 MB/win L2 skip + C++20 FastBridge (-422 ms TTFT, 7,623 req)", "tone": "cyan" },
+      { "title": "UINT4 GATHER + CX-7", "metric": "58.6 ms 32K RDMA", "detail": "2.61× warp-shuffle uint4 (100 GB/s) + balanced 24.48 GB/s 200G", "tone": "purple" },
+      { "title": "DUAL-SAM + SEARCHEVO", "metric": "+34.6% CODE · RSI", "detail": "Zero-VRAM CPU SAM (370 t/s) + RSI 95→100% (-68.6% tok)", "tone": "amber" }
+    ],
+    "verification_gates": [
+      { "label": "Dual-Build CUDA (cubit -T + ptxas)", "value": "104 / 104 PASS", "tone": "green" },
+      { "label": "10K Chaotic Adversarial Torture Swarm", "value": "10,000 / 10,000", "tone": "green" },
+      { "label": "8-Repo Multi-Turn Prefix Cache", "value": "48/48 · 120ms TTFT", "tone": "green" },
+      { "label": "OpenAI + Anthropic tool_audit.py", "value": "7 / 7 (0 leaks)", "tone": "green" },
+      { "label": "Runtime CUDA Graph Captures (7,623 req)", "value": "0 captures", "tone": "cyan" },
+      { "label": "Unified RAM Swap Delta (240W cluster)", "value": "0.0 MiB swap", "tone": "cyan" }
+    ],
+    "platform_note": "4× GB10 + C++20 FastBridge + FP16 TC verify_attn push 424 INT8 (6,368 t/s) & 420 pure FP16 (6,355 t/s) SLO streams (+56 vs M5U W19!), 99.8% 4× scaling, 26.5 tok/s/W, 0 swap.",
+    "bottom_badges": [
+      { "value": "424 SLO", "label": "420 PURE FP16", "tone": "green" },
+      { "value": "6,368 t/s", "label": "99.8% 4× SCALE", "tone": "cyan" },
+      { "value": "58.6 ms", "label": "32K CX-7 RDMA", "tone": "purple" },
+      { "value": "22 / 23", "label": "VULCAN V4", "tone": "amber" }
+    ]
+  },
+  "footer": {
+    "left": "Live Dashboard: openllms.bonellisystems.com · Standard: github.com/bonellisystems/openllms-bench · Repo: github.com/bonellisystems/Qwen4-35B-A3B-4x-DGX-Spark",
+    "right": "basalt.spark_dp1_opt @ Wave 25 Final (53968882)"
+  }
+}
