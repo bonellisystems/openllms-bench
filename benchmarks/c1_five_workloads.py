@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import statistics
 import time
@@ -62,6 +63,17 @@ def build_repo_context_7k() -> str:
         chunk = txt[:remaining]
         parts.append(f"\n--- FILE: {p.name} ---\n{chunk}\n")
         total_chars += len(chunk)
+    if total_chars < 20000:
+        # Fallback: build deterministic ~7K-token synthetic + repo context when engine-ash is absent
+        for p in sorted((ROOT / "benchmarks").glob("*.py")):
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            remaining = target_chars - total_chars
+            if remaining <= 0:
+                break
+            chunk = txt[:remaining]
+            parts.append(f"\n--- FILE: {p.name} ---\n{chunk}\n")
+            total_chars += len(chunk)
+        parts.append("\n--- FILE: loop.zig ---\npub const LoopAdapter = struct { depth: u32 = 1 };\n")
     return "".join(parts)
 
 
@@ -155,13 +167,16 @@ def validate_strict_json(text: str) -> bool:
     return True
 
 
-def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0) -> dict[str, Any]:
+def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_key: str = "") -> dict[str, Any]:
     """Stream SSE chat completion to measure exact TTFT (ms) and decode tok/s cleanly."""
     payload = dict(body, stream=True, stream_options={"include_usage": True})
+    hdrs = {"Content-Type": "application/json"}
+    if api_key:
+        hdrs["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         url.rstrip("/") + "/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=hdrs,
         method="POST",
     )
     t_start = time.perf_counter()
@@ -270,6 +285,7 @@ def main() -> int:
     ap.add_argument("--url", default="http://127.0.0.1:8895/v1")
     ap.add_argument("--model", default="DeepSeek-V4.1-Flash")
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -377,7 +393,7 @@ def main() -> int:
     # Pre-warm the ~7K Agentic repo prefix once so Agentic measures steady cached-repo agent turns
     print(f"Pre-warming ~7K Agentic repo prefix on {args.model}...", flush=True)
     warm_body = dict(workloads[-1][1], model=args.model, temperature=0.0, chat_template_kwargs={"enable_thinking": False})
-    warm_r = stream_request(args.url, warm_body)
+    warm_r = stream_request(args.url, warm_body, api_key=args.api_key)
     print(f"  warmed: prompt_tokens={warm_r['prompt_tokens']}, cached={warm_r['cached_tokens']}, ttft={warm_r['ttft_ms']} ms", flush=True)
 
     summary: dict[str, Any] = {"model": args.model, "reps": args.reps, "workloads": {}}
@@ -395,7 +411,7 @@ def main() -> int:
                 # TensorFold adds --thinking-reserve on top of max_tokens, so keep answer budgets tight and realistic!
                 if wname == "JSON":
                     body["max_tokens"] = 1024
-                r = stream_request(args.url, body)
+                r = stream_request(args.url, body, api_key=args.api_key)
                 valid = True
                 if wname == "JSON":
                     valid = validate_strict_json(r["content"])

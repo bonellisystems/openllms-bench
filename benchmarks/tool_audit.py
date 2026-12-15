@@ -11,10 +11,13 @@ Tests:
 """
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
+
+_API_KEY = ""
 
 LEAK_MARKERS = [
     "<tool_call>", "</tool_call>", "<|tool_call|>", "<function_calls>",
@@ -103,6 +106,8 @@ WEATHER_TOOLS = [
 def http_json(url, payload, headers=None, timeout=180):
     data = json.dumps(payload).encode("utf-8")
     hdrs = {"Content-Type": "application/json"}
+    if _API_KEY and "Authorization" not in (headers or {}) and "x-api-key" not in (headers or {}):
+        hdrs["Authorization"] = f"Bearer {_API_KEY}"
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
@@ -124,7 +129,10 @@ def http_json(url, payload, headers=None, timeout=180):
 
 def http_sse(url, payload, timeout=180):
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    hdrs = {"Content-Type": "application/json"}
+    if _API_KEY:
+        hdrs["Authorization"] = f"Bearer {_API_KEY}"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
     t0 = time.perf_counter()
     chunks = []
     try:
@@ -439,7 +447,7 @@ def test_e_anthropic(base_url, model):
             },
         }
     ]
-    hdrs = {"anthropic-version": "2023-06-01", "x-api-key": "test"}
+    hdrs = {"anthropic-version": "2023-06-01", "x-api-key": _API_KEY or "test"}
     p1 = {
         "model": model,
         "max_tokens": 256,
@@ -481,21 +489,27 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--label", default="")
     ap.add_argument("--thinking-both", action="store_true", help="Run A+D with both enable_thinking=false and enable_thinking=true")
+    ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""), help="Optional Bearer API key")
+    ap.add_argument("--skip-anthropic", action="store_true", help="Skip Anthropic /v1/messages test on OpenAI-only servers")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    global _API_KEY
+    _API_KEY = args.api_key
 
     res = {"label": args.label or args.model, "url": args.url, "model": args.model, "tests": {}}
     no_think = {"chat_template_kwargs": {"enable_thinking": False}}
     yes_think = {"chat_template_kwargs": {"enable_thinking": True}}
 
     print(f"=== Tool-Calling Audit: {res['label']} ({args.url}) ===", flush=True)
-    for key, fn in [
+    suite = [
         ("A_multiturn_nothink", lambda: test_a_multiturn(args.url, args.model, no_think)),
         ("B_parallel_nothink", lambda: test_b_parallel(args.url, args.model, no_think)),
         ("C_forced_schema", lambda: test_c_forced_and_schema(args.url, args.model, no_think)),
         ("D_streaming_nothink", lambda: test_d_streaming(args.url, args.model, no_think)),
-        ("E_anthropic", lambda: test_e_anthropic(args.url, args.model)),
-    ]:
+    ]
+    if not args.skip_anthropic:
+        suite.append(("E_anthropic", lambda: test_e_anthropic(args.url, args.model)))
+    for key, fn in suite:
         r = fn()
         res["tests"][key] = r
         print(f"  {key:24s}: {'PASS' if r.get('pass') else 'FAIL'}  {json.dumps(r)[:220]}", flush=True)

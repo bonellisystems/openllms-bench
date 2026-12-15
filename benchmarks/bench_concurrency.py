@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +42,7 @@ def one_stream(
     max_tok: int = 256,
     thinking: str = "off",
     temperature: float = 0.0,
+    api_key: str = "openllms",
 ) -> dict[str, Any]:
     prompt = (
         f"Write a clean, well-structured Python class implementing an AVL balanced binary search tree "
@@ -66,7 +68,7 @@ def one_stream(
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer openllms"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key or 'openllms'}"},
         method="POST",
     )
     t0 = time.perf_counter()
@@ -123,6 +125,7 @@ def main() -> int:
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--slo-ttft-s", type=float, default=2.0)
     ap.add_argument("--slo-min-per-stream", type=float, default=15.0)
+    ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", "openllms"))
     ap.add_argument("--out", default="results/concurrency_slo.json")
     args = ap.parse_args()
 
@@ -139,6 +142,7 @@ def main() -> int:
                     lambda x: one_stream(
                         x[0], args.model, x[1],
                         max_tok=args.max_tokens, thinking=args.thinking, temperature=args.temperature,
+                        api_key=args.api_key,
                     ),
                     tasks,
                 )
