@@ -1,40 +1,35 @@
 #!/usr/bin/env python3
-"""OpenLLMs Intelligence Index v1 — Portable Multi-Machine IQ Standard Runner.
+"""OpenLLMs Intelligence Index v1 & v2 — Portable Multi-Machine IQ Standard Runner.
 
 Powered by UK AISI `inspect_ai` + `inspect_evals` (peer-reviewed community graders,
-zero Docker required, $0 deterministic scoring, runs identically on macOS arm64
-Mac Studio M5 Ultra and Linux aarch64 4x DGX Spark against any OpenAI /v1 server).
+zero Docker required, zero LLM judge required, $0 deterministic scoring, runs identically
+on macOS arm64 Mac Studio M5 Ultra and Linux aarch64 DGX Spark against any OpenAI /v1 server).
 
 Tiers:
-  --tier 0  (~60-90s Kernel Sanity):
-            HumanEval-164 Rush (coding IQ + concurrent phase-switching wall-clock)
-            + BFCL-64 stratified tool-calling & DSML-leak smoke check.
+  --tier 0     (~60-90s Kernel Sanity, 228 items):
+               HumanEval-164 Rush + BFCL-64 stratified tool-calling & DSML-leak smoke.
 
-  --tier 1  (~12-18m Wave Gate — OpenLLMs Intelligence Index v1, 1,613 exact items):
-            1. HumanEval (full 164, sandbox=local)   — Coding basics + Rush wall-clock
-            2. APPS Competition (fixed 50, local)    — Hard competitive algorithms
-            3. AIME 2025 + AIME 2026 (full 30 + 30)  — Frontier competition math
-            4. GPQA Diamond (full 198, cot=True)     — Graduate PhD STEM reasoning
-            5. MMLU-Pro (fixed stratified 300)       — 14-subject broad knowledge
-            6. BFCL v3 (fixed stratified 300)        — Tool calling + DSML leak detector
-            7. IFEval (full 541)                     — Strict instruction following
+  --tier fast  (~3-5m Fast Wave Iteration Gate, 443 items, 4 pillars):
+               1. HumanEval-164 Rush (164, sandbox=local)  — Coding + Rush wall-clock
+               2. BFCL v3 Smoke (64 stratified)            — Tool calling + DSML leak guard
+               3. BBEH Extra Hard (115 = 5x23 tasks)       — Zero-saturation hard reasoning
+               4. LiveBench (100 stratified, 5 domains)    — Contamination-free multi-domain
+
+  --tier 1     (OpenLLMs IQ v1, 1,108 exact items, 7 pillars):
+               HumanEval-164, APPS-Competition (30), AIME 2025+2026 (60),
+               GPQA Diamond (198), MMLU-Pro (200), BFCL v3 (256), IFEval (200).
+
+  --tier 2     (OpenLLMs Frontier IQ v2 — VulcanBench Replacement, 1,638 items, 10 pillars):
+               All 7 Tier-1 non-saturated pillars (1,108 items) PLUS:
+               8.  BBEH Extra Hard (230 = 10x23 tasks)     — BIG-Bench Extra Hard ceiling
+               9.  LiveBench (150 stratified, 5 domains)   — Contamination-free rolling eval
+               10. MuSR Deductive (150 = 3x50 domains)     — Long-narrative multi-step reasoning
 
 Setup once per machine (Python 3.12+):
-  uv venv --python 3.12 ~/tools/openllms-iq-venv
-  uv pip install --python ~/tools/openllms-iq-venv/bin/python inspect-ai inspect-evals openai \\
-    "instruction_following_eval @ git+https://github.com/josejg/instruction_following_eval.git" \\
-    nltk langdetect immutabledict absl-py
+  ./scripts/setup.sh
 
-Example run:
-  ~/tools/openllms-iq-venv/bin/python scripts/iq_standard.py \\
-    --url http://127.0.0.1:8895/v1 \\
-    --model DeepSeek-V4.1-Flash \\
-    --machine mac-studio-m5-ultra \\
-    --label ds-efp4-g4s8-h8-wide-w6 \\
-    --pack "efp4-g4s8-h8 (Lossless Wide W6)" \\
-    --engine "TensorFold m5-merge W6" \\
-    --effort low --temperature 1.0 --top-p 1.0 --max-tokens 16384 \\
-    --concurrency 32 --tier 1
+Dry-run (verify all tasks, datasets, and scorers without calling any model):
+  .venv/bin/python benchmarks/iq_standard.py --model dry --machine test --label dry --tier fast --dry-run
 """
 
 from __future__ import annotations
@@ -44,6 +39,7 @@ import json
 import os
 import random
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -56,8 +52,15 @@ from typing import Any
 _VENV_BIN = str(Path(os.path.abspath(sys.executable)).parent)
 os.environ["PATH"] = _VENV_BIN + os.pathsep + os.environ.get("PATH", "")
 
-SCHEMA_VERSION = "openllms-iq-standard/1.0"
+SCHEMA_VERSION_V1 = "openllms-iq-standard/1.0"
+SCHEMA_VERSION_V2 = "openllms-iq-standard/2.0"
 FIXED_SEED = 20261202
+
+MUSR_DOMAINS = (
+    "murder_mysteries",
+    "object_placements",
+    "team_allocation",
+)
 
 BFCL_CATEGORIES = [
     "simple_python",
@@ -85,6 +88,16 @@ def _ensure_nltk() -> None:
                 nltk.data.find(path)
             except LookupError:
                 nltk.download(pkg, quiet=True)
+        # Seed inspect_evals' livebench nltk_data cache from ~/nltk_data so NLTK 3.9+ pathsec
+        # never fails with PermissionError on group-writable ~/.cache directories on Linux.
+        home_tok = Path.home() / "nltk_data" / "tokenizers"
+        lb_tok = Path.home() / ".cache" / "inspect_evals" / "livebench" / "nltk_data" / "tokenizers"
+        for sub in ("punkt", "punkt_tab"):
+            src = home_tok / sub
+            dst = lb_tok / sub
+            if src.exists() and not dst.exists():
+                lb_tok.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, dst, dirs_exist_ok=True)
     except Exception:
         pass
 
@@ -207,7 +220,7 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
                 non_cut_ok += 1
 
         meta = getattr(sample, "metadata", None) or {}
-        cat_key = meta.get("category_name") or meta.get("subject") or meta.get("category")
+        cat_key = meta.get("category_name") or meta.get("subject") or meta.get("category") or meta.get("task") or meta.get("domain")
         if cat_key:
             cs = cat_stats[str(cat_key)]
             cs[0] += 1
@@ -287,19 +300,13 @@ def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | 
     return acc, se, all_metrics
 
 
-def _build_tasks(tier: int, args: argparse.Namespace) -> list[dict[str, Any]]:
+def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
     """Construct exact pinned deterministic inspect_evals Task objects."""
     from inspect_ai import Task
     from inspect_ai.dataset import MemoryDataset
     from inspect_ai.util import SandboxEnvironmentSpec
-    from inspect_evals.aime2025 import aime2025
-    from inspect_evals.aime2026 import aime2026
-    from inspect_evals.apps import apps
     from inspect_evals.bfcl import bfcl
-    from inspect_evals.gpqa import gpqa_diamond
     from inspect_evals.humaneval import humaneval
-    from inspect_evals.ifeval import ifeval
-    from inspect_evals.mmlu_pro import mmlu_pro
 
     def slice_task(task: Task, samples: list[Any], name: str) -> Task:
         return Task(
@@ -321,9 +328,88 @@ def _build_tasks(tier: int, args: argparse.Namespace) -> list[dict[str, Any]]:
             version=task.version,
         )
 
+    def build_bbeh_spec(target_n: int) -> dict[str, Any]:
+        from inspect_evals.bbeh import bbeh_mini
+
+        bb_full = bbeh_mini(seed=42)
+        if target_n and target_n < len(bb_full.dataset):
+            bb_sub = _stratified_sample(
+                list(bb_full.dataset),
+                key_fn=lambda s: (s.metadata or {}).get("task", "unknown"),
+                target_n=target_n,
+                seed=FIXED_SEED,
+            )
+            bb_task = slice_task(bb_full, bb_sub, f"bbeh_extra_hard_{len(bb_sub)}")
+        else:
+            bb_task = bb_full
+        return {
+            "id": "bbeh_extra_hard",
+            "pillar": "Extra-Hard Reasoning",
+            "name": f"BBEH Extra Hard ({len(bb_task.dataset)} stratified)",
+            "task": bb_task,
+            "n_target": len(bb_task.dataset),
+            "sandbox": None,
+            "preferred_metrics": ("accuracy", "harmonic_mean_across_tasks", "mean"),
+            "is_rush": False,
+        }
+
+    def build_livebench_spec(target_n: int) -> dict[str, Any]:
+        _ensure_nltk()
+        try:
+            from inspect_evals.livebench import livebench
+            lb_full = livebench()
+        except (AssertionError, ImportError, ModuleNotFoundError) as exc:
+            raise RuntimeError(
+                "LiveBench optional dependencies missing. Install with:\n"
+                "  pip install --no-deps git+https://github.com/MattFisher/LiveBench.git@py311-compat\n"
+                "  pip install sympy lark levenshtein antlr4-python3-runtime==4.11.0 pylatexenc"
+            ) from exc
+        if target_n and target_n < len(lb_full.dataset):
+            lb_sub = _stratified_sample(
+                list(lb_full.dataset),
+                key_fn=lambda s: (s.metadata or {}).get("category", "unknown"),
+                target_n=target_n,
+                seed=FIXED_SEED,
+            )
+            lb_task = slice_task(lb_full, lb_sub, f"livebench_{len(lb_sub)}")
+        else:
+            lb_task = lb_full
+        return {
+            "id": "livebench",
+            "pillar": "LiveBench Contamination-Free",
+            "name": f"LiveBench ({len(lb_task.dataset)} stratified)",
+            "task": lb_task,
+            "n_target": len(lb_task.dataset),
+            "sandbox": None,
+            "preferred_metrics": ("livebench", "accuracy", "mean"),
+            "is_rush": False,
+        }
+
+    def build_musr_specs(total_n: int) -> list[dict[str, Any]]:
+        from inspect_evals.musr import musr
+
+        per_dom = max(1, total_n // len(MUSR_DOMAINS))
+        out: list[dict[str, Any]] = []
+        for dom in MUSR_DOMAINS:
+            mu_full = musr(domain=dom, prompt_technique="cot", shuffle=False)
+            mu_sub = _fixed_subset(list(mu_full.dataset), target_n=per_dom, seed=FIXED_SEED)
+            mu_task = slice_task(mu_full, mu_sub, f"musr_{dom}_{len(mu_sub)}")
+            out.append({
+                "id": f"musr_{dom}",
+                "pillar": "Multi-Step Deduction",
+                "pillar_group": "musr_deductive",
+                "name": f"MuSR {dom.replace('_', ' ').title()} ({len(mu_sub)})",
+                "task": mu_task,
+                "n_target": len(mu_sub),
+                "sandbox": None,
+                "preferred_metrics": ("accuracy", "mean"),
+                "is_rush": False,
+            })
+        return out
+
     specs: list[dict[str, Any]] = []
 
-    # 1. HumanEval-164 Rush (both Tier 0 and Tier 1)
+    # 1. HumanEval-164 Rush (included across all tiers: 0, fast, 1, 2)
     he_task = humaneval(sandbox="local")
     specs.append({
         "id": "humaneval_rush",
@@ -336,7 +422,7 @@ def _build_tasks(tier: int, args: argparse.Namespace) -> list[dict[str, Any]]:
         "is_rush": True,
     })
 
-    if tier == 0:
+    if tier in ("0", "fast"):
         bf_full = bfcl(categories=BFCL_CATEGORIES)
         bf_sub = _stratified_sample(
             list(bf_full.dataset),
@@ -354,7 +440,17 @@ def _build_tasks(tier: int, args: argparse.Namespace) -> list[dict[str, Any]]:
             "preferred_metrics": ("all", "accuracy"),
             "is_rush": False,
         })
+        if tier == "fast":
+            specs.append(build_bbeh_spec(args.bbeh_n if args.bbeh_n is not None else 115))
+            specs.append(build_livebench_spec(args.livebench_n if args.livebench_n is not None else 100))
         return specs
+
+    from inspect_evals.aime2025 import aime2025
+    from inspect_evals.aime2026 import aime2026
+    from inspect_evals.apps import apps
+    from inspect_evals.gpqa import gpqa_diamond
+    from inspect_evals.ifeval import ifeval
+    from inspect_evals.mmlu_pro import mmlu_pro
 
     # 2. APPS Competition (fixed 30, sandbox=local; high output token_limit so --thinking-reserve answers aren't wiped)
     apps_full = apps(
@@ -472,20 +568,33 @@ def _build_tasks(tier: int, args: argparse.Namespace) -> list[dict[str, Any]]:
         "is_rush": False,
     })
 
+    if tier == "2":
+        # 8. BBEH Extra Hard (default 230 = 10x23 tasks, zero saturation)
+        specs.append(build_bbeh_spec(args.bbeh_n if args.bbeh_n is not None else 230))
+        # 9. LiveBench contamination-free multi-domain (default 150 stratified)
+        specs.append(build_livebench_spec(args.livebench_n if args.livebench_n is not None else 150))
+        # 10. MuSR long-narrative multi-step deductive reasoning (default 150 = 3x50 domains)
+        specs.extend(build_musr_specs(args.musr_n if args.musr_n is not None else 150))
+
     return specs
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="OpenLLMs Intelligence Index v1 runner (inspect_ai)")
+    ap = argparse.ArgumentParser(description="OpenLLMs Intelligence Index v1/v2 runner (UK AISI inspect_ai)")
     ap.add_argument("--url", default="", help="OpenAI-compatible base URL (e.g. http://127.0.0.1:8895/v1)")
-    ap.add_argument("--model", required=True, help="Served model ID (e.g. DeepSeek-V4.1-Flash)")
+    ap.add_argument("--model", required=True, help="Served model ID (e.g. DeepSeek-V4.1-Flash-1214)")
     ap.add_argument("--machine", required=True, help="Machine folder ID (e.g. mac-studio-m5-ultra or dgx-spark-4x)")
-    ap.add_argument("--label", required=True, help="Unique run slug (e.g. ds-efp4-g4s8-h8-wide-w6)")
+    ap.add_argument("--label", required=True, help="Unique run slug (e.g. ds1214-w1e-fast)")
     ap.add_argument("--pack", default="", help="Human-readable pack / quant label")
     ap.add_argument("--engine", default="", help="Engine & commit label")
     ap.add_argument("--effort", default="default", help="Reasoning effort label (e.g. off, low, high, max)")
     ap.add_argument("--send-effort", action="store_true", help="Send --effort as OpenAI reasoning_effort in GenerateConfig")
-    ap.add_argument("--tier", type=int, choices=(0, 1), default=1, help="0=60s sanity, 1=full 7-pillar IQ index")
+    ap.add_argument(
+        "--tier",
+        choices=("0", "fast", "1", "2"),
+        default="1",
+        help="0=60s sanity (228), fast=3-5m wave gate (443: HE+BFCL+BBEH+LiveBench), 1=IQ v1 (1,108), 2=Frontier IQ v2 (1,638, VulcanBench replacement)",
+    )
     ap.add_argument("--concurrency", type=int, default=32, help="Max concurrent OpenAI requests")
     ap.add_argument("--temperature", type=float, default=None, help="Override temperature (None = server card default)")
     ap.add_argument("--top-p", type=float, default=None, help="Override top_p (None = server card default)")
@@ -497,16 +606,20 @@ def main() -> int:
     ap.add_argument("--mmlu-n", type=int, default=200, help="MMLU-Pro stratified sample count (default: 200)")
     ap.add_argument("--bfcl-n", type=int, default=256, help="BFCL v3 stratified sample count (default: 256)")
     ap.add_argument("--ifeval-n", type=int, default=200, help="IFEval sample count (default: 200 fixed subset; 541=full)")
-    ap.add_argument("--only", default="", help="Optional comma-separated task IDs to run (e.g. humaneval_rush,bfcl_v3)")
+    ap.add_argument("--bbeh-n", type=int, default=None, help="BBEH Extra Hard stratified sample count (default: 115 fast, 230 tier 2; 460=full mini)")
+    ap.add_argument("--livebench-n", type=int, default=None, help="LiveBench stratified sample count (default: 100 fast, 150 tier 2; 682=full)")
+    ap.add_argument("--musr-n", type=int, default=None, help="MuSR total sample count across 3 domains (default: 150 = 3x50 in tier 2)")
+    ap.add_argument("--only", default="", help="Optional comma-separated task IDs to run (e.g. humaneval_rush,bbeh_extra_hard,livebench)")
     ap.add_argument("--serial", action="store_true", help="Run benchmarks serially instead of pipelining non-Rush tasks")
+    ap.add_argument("--dry-run", action="store_true", help="Construct & validate all tasks/datasets/scorers for --tier without running inference")
     ap.add_argument("--notes", default="", help="Optional run notes")
     ap.add_argument("--out", default="", help="Output JSON path (default: machines/<machine>/iq_standard/<label>.json)")
     ap.add_argument("--log-dir", default="", help="Directory for raw inspect .eval logs (default: temp dir)")
     ap.add_argument("--from-eval-dir", default="", help="Reparse existing inspect .eval logs in this directory instead of running")
     args = ap.parse_args()
 
-    if not args.from_eval_dir and not args.url:
-        ap.error("--url is required unless --from-eval-dir is provided")
+    if not args.dry_run and not args.from_eval_dir and not args.url:
+        ap.error("--url is required unless --from-eval-dir or --dry-run is provided")
 
     from inspect_ai import eval as inspect_eval
     from inspect_ai.log import read_eval_log
@@ -519,6 +632,21 @@ def main() -> int:
         if not specs:
             print(f"ERROR: --only matched no tasks from {[s['id'] for s in _build_tasks(args.tier, args)]}", file=sys.stderr)
             return 2
+
+    if args.dry_run:
+        tot_n = sum(s["n_target"] for s in specs)
+        uniq_pillars = sorted({s.get("pillar_group") or s["id"] for s in specs})
+        print(
+            f"DRY-RUN OK | tier={args.tier} | tasks={len(specs)} | pillars={len(uniq_pillars)} | total_items={tot_n}",
+            flush=True,
+        )
+        for s in specs:
+            print(
+                f"  - {s['id']:22s} | pillar={s['pillar']:28s} | n={s['n_target']:4d} | "
+                f"sandbox={str(s['sandbox']):5s} | group={s.get('pillar_group') or s['id']}",
+                flush=True,
+            )
+        return 0
 
     repo_root = Path(__file__).resolve().parent.parent
     out_path = Path(args.out) if args.out else (repo_root / "machines" / args.machine / "iq_standard" / f"{args.label}.json")
@@ -606,8 +734,14 @@ def main() -> int:
             "aime2026": lambda d: "aime26" in d.lower(),
             "gpqa_diamond": lambda d: "canary" in d.lower() or "gpqa" in d.lower(),
             "mmlu_pro": lambda d: "mmlu_pro" in d.lower(),
+            "bfcl_smoke": lambda d: "bfcl" in d.lower(),
             "bfcl_v3": lambda d: "bfcl" in d.lower(),
             "ifeval": lambda d: "ifeval" in d.lower(),
+            "bbeh_extra_hard": lambda d: "bbeh" in d.lower(),
+            "livebench": lambda d: "livebench" in d.lower(),
+            "musr_murder_mysteries": lambda d: "musr_murder" in d.lower(),
+            "musr_object_placements": lambda d: "musr_object" in d.lower(),
+            "musr_team_allocation": lambda d: "musr_team" in d.lower(),
         }
         print(f"=== Reparsing {len(eval_files)} saved inspect .eval logs from {eval_dir} ===", flush=True)
         for spec in specs:
@@ -790,14 +924,16 @@ def main() -> int:
     ia_ver = importlib.metadata.version("inspect-ai")
     ie_ver = importlib.metadata.version("inspect-evals")
 
+    schema_ver = SCHEMA_VERSION_V1 if args.tier in ("0", "1") else SCHEMA_VERSION_V2
+    tier_out: int | str = int(args.tier) if args.tier.isdigit() else args.tier
     payload = {
-        "schema": SCHEMA_VERSION,
+        "schema": schema_ver,
         "id": f"{args.machine}-{args.label}-t{args.tier}",
         "machine_id": args.machine,
         "date": finished_iso[:10],
         "started_at": started_iso,
         "finished_at": finished_iso,
-        "tier": args.tier,
+        "tier": tier_out,
         "seed": FIXED_SEED,
         "model": args.model,
         "label": args.label,

@@ -23,8 +23,10 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "openllms-card/v2"
+SCHEMA_VERSION_V3 = "openllms-card/v3"
+SUPPORTED_SCHEMAS = (SCHEMA_VERSION, SCHEMA_VERSION_V3)
 
-# Exact mandatory order of the 9 Intelligence Pillar bars (NEVER omitted or reordered)
+# Exact mandatory order of the 9 Intelligence Pillar bars (openllms-card/v2: IQ v1 + VulcanBench)
 CANONICAL_INTELLIGENCE_PILLARS: tuple[str, ...] = (
     "VulcanBench v4",
     "HumanEval-164",
@@ -35,6 +37,19 @@ CANONICAL_INTELLIGENCE_PILLARS: tuple[str, ...] = (
     "MMLU-Pro",
     "BFCL v3 Tools",
     "APPS-Competition",
+)
+
+# Exact mandatory order of the 9 non-saturated Frontier IQ v2 bars (openllms-card/v3: VulcanBench retired)
+CANONICAL_INTELLIGENCE_PILLARS_V3: tuple[str, ...] = (
+    "BBEH Extra Hard",
+    "LiveBench",
+    "MuSR Deductive",
+    "AIME 25+26",
+    "GPQA Diamond",
+    "APPS-Competition",
+    "IFEval Strict",
+    "MMLU-Pro",
+    "BFCL v3 Tools",
 )
 
 # Exact mandatory 5 workloads for Solo c=1 Decode strip
@@ -48,9 +63,13 @@ CANONICAL_SOLO_WORKLOADS: tuple[str, ...] = (
 
 PILLAR_GRADIENTS: dict[str, str] = {
     "VulcanBench v4": "linear-gradient(90deg,#10b981,#34d399,#22d3ee)",
+    "BBEH Extra Hard": "linear-gradient(90deg,#f43f5e,#fb7185,#f59e0b)",
+    "LiveBench": "linear-gradient(90deg,#10b981,#34d399,#22d3ee)",
+    "MuSR Deductive": "linear-gradient(90deg,#3b82f6,#60a5fa,#818cf8)",
     "HumanEval-164": "linear-gradient(90deg,#06b6d4,#22d3ee,#34d399)",
     "AIME 2025": "linear-gradient(90deg,#f59e0b,#fbbf24,#fde047)",
     "AIME 2026": "linear-gradient(90deg,#f59e0b,#fb923c,#fbbf24)",
+    "AIME 25+26": "linear-gradient(90deg,#f59e0b,#fbbf24,#fde047)",
     "IFEval Strict": "linear-gradient(90deg,#06b6d4,#38bdf8,#818cf8)",
     "GPQA Diamond": "linear-gradient(90deg,#8b5cf6,#a78bfa,#c084fc)",
     "MMLU-Pro": "linear-gradient(90deg,#6366f1,#818cf8,#38bdf8)",
@@ -59,11 +78,16 @@ PILLAR_GRADIENTS: dict[str, str] = {
 }
 
 
+def _canonical_pillars_for(schema: str) -> tuple[str, ...]:
+    return CANONICAL_INTELLIGENCE_PILLARS_V3 if schema == SCHEMA_VERSION_V3 else CANONICAL_INTELLIGENCE_PILLARS
+
+
 def validate_card_data(data: dict[str, Any]) -> list[str]:
-    """Validate strict openllms-card/v2 apples-to-apples schema invariants."""
+    """Validate strict openllms-card/v2 or v3 apples-to-apples schema invariants."""
     errs: list[str] = []
-    if data.get("schema") != SCHEMA_VERSION:
-        errs.append(f"schema must be {SCHEMA_VERSION!r}, got {data.get('schema')!r}")
+    schema = data.get("schema")
+    if schema not in SUPPORTED_SCHEMAS:
+        errs.append(f"schema must be one of {SUPPORTED_SCHEMAS!r}, got {schema!r}")
 
     # Header
     hdr = data.get("header")
@@ -120,7 +144,7 @@ def validate_card_data(data: dict[str, Any]) -> list[str]:
             errs.append("intelligence_column.pillars must be a list of all 9 canonical pillars")
         else:
             by_name = {p.get("name"): p for p in pillars if isinstance(p, dict)}
-            for req in CANONICAL_INTELLIGENCE_PILLARS:
+            for req in _canonical_pillars_for(str(schema)):
                 if req not in by_name:
                     errs.append(f"intelligence_column.pillars missing mandatory pillar {req!r}")
                 else:
@@ -272,7 +296,7 @@ def render_html(data: dict[str, Any]) -> str:
     # Center Column: ALL 9 Canonical Intelligence Bars in EXACT order
     by_name = {p["name"]: p for p in intel["pillars"]}
     bars_html = []
-    for pname in CANONICAL_INTELLIGENCE_PILLARS:
+    for pname in _canonical_pillars_for(str(data.get("schema", SCHEMA_VERSION))):
         p = by_name[pname]
         pct = max(0.0, min(100.0, float(p["pct"])))
         pct_str = p.get("display_pct") or f"{pct:.2f}%"
@@ -699,8 +723,8 @@ def render_png_from_html(html_str: str, out_png: Path, *, max_bytes: int = 980_0
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="OpenLLMs Apples-to-Apples Retina Card Generator (openllms-card/v2)")
-    ap.add_argument("card_json", help="Path to openllms-card/v2 JSON file")
+    ap = argparse.ArgumentParser(description="OpenLLMs Apples-to-Apples Retina Card Generator (openllms-card/v2 & v3)")
+    ap.add_argument("card_json", help="Path to openllms-card/v2 or v3 JSON file")
     ap.add_argument("--out", default=None, help="Output PNG path (2400x1200, < 1 MiB)")
     ap.add_argument("--html-out", default=None, help="Optional HTML debug output path")
     ap.add_argument("--validate-only", action="store_true", help="Validate schema and exit without rendering")
@@ -713,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         for e in errs:
             print(f"  - {e}", file=sys.stderr)
         return 2
-    print(f"SCHEMA OK ({SCHEMA_VERSION}): {data['header']['model']} · {data['header']['rig']} · {data['header']['wave']}")
+    print(f"SCHEMA OK ({data['schema']}): {data['header']['model']} · {data['header']['rig']} · {data['header']['wave']}")
     if args.validate_only:
         return 0
 

@@ -10,7 +10,7 @@ Works against **any OpenAI-compatible `/v1` endpoint** (Basalt, Splash, TensorFo
 
 | Component | What It Measures / Provides | Key Metrics |
 |---|---|---|
-| [`benchmarks/iq_standard.py`](benchmarks/iq_standard.py) | **OpenLLMs Intelligence Index v1** (`1,108` items across 7 pillars, fixed seed `20261202`, UK AISI `inspect_ai` + `inspect_evals`, `$0` local deterministic grading) | Composite IQ (`0–100`), HumanEval-164 Rush (score + speed), APPS-Competition (`30`, `tb=32K/64K`), AIME 25+26 (`60`), GPQA Diamond (`198`), MMLU-Pro (`200`), BFCL v3 (`256`), IFEval (`200`), leaks/empty/cuts/errors |
+| [`benchmarks/iq_standard.py`](benchmarks/iq_standard.py) | **OpenLLMs Intelligence Index v1 & v2** (UK AISI `inspect_ai` + `inspect_evals`, `$0` local deterministic grading, zero Docker, zero LLM judge — `--tier 0` sanity `228`, `--tier fast` 3–5m gate `443`, `--tier 1` IQ v1 `1,108`, `--tier 2` Frontier IQ v2 `1,638` VulcanBench replacement) | Composite IQ (`0–100`), **BBEH Extra Hard** (`115`/`230`), **LiveBench** (`100`/`150` contamination-free), **MuSR Deductive** (`150`), HumanEval-164 Rush, APPS-Competition, AIME 25+26, GPQA Diamond, MMLU-Pro, BFCL v3, IFEval, leaks/empty/cuts/errors |
 | [`benchmarks/bench_concurrency.py`](benchmarks/bench_concurrency.py) | **Goodput SLO & Concurrency Cliff Ladder** (simultaneous burst streams `c=1..384+`) | Max Goodput SLO (`0 err`, `p95 TTFT < 2.0s`, `>= 15.0 tok/s/stream`), peak aggregate `tok/s`, exact cliff concurrency, early-stop (`end=stop`) count |
 | [`benchmarks/standard_bench.py`](benchmarks/standard_bench.py) | **Long-Context Prefill (`4K → 1M`), Warm TTFT, Concurrency, RULER Multi-Needle, JSON/Tools & 4K Stability** | Cold/warm prefill (`0K–1M`), cache hit %, decode at depth, RULER Multi-Needle/AGG/QA, `12/12` JSON, `8/8` Tools, 4K `rep16` degeneration, peak VRAM & swap delta |
 | [`benchmarks/c1_five_workloads.py`](benchmarks/c1_five_workloads.py) | **Single-User (`c=1`) 5-Workload Real-World Decode & TTFT** (3-rep median across Thinking OFF / `low` / `max`) | `JSON`, `CODE`, `AGENTIC`, `THINK`, `PROSE` decode (`tok/s`), median TTFT (`ms`), leak & validity counts |
@@ -38,9 +38,43 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-### 2. Run OpenLLMs Intelligence Index v1 (`1,108` Items, 7 Pillars)
+### 2. Run OpenLLMs Intelligence Index (UK AISI `inspect_ai` — `$0` Local Grading, Zero Docker)
 
-**Fast 60–90s Kernel Sanity (`--tier 0`: HumanEval-164 Rush + BFCL-64):**
+**Fast 3–5 min Wave Iteration Gate (`--tier fast`: `443` items — HumanEval-164 + BFCL-64 + BBEH Extra Hard 115 + LiveBench 100):**
+
+```bash
+.venv/bin/python benchmarks/iq_standard.py \
+  --url http://127.0.0.1:8080/v1 \
+  --model YOUR_MODEL_ID \
+  --machine my-machine \
+  --label my-model-fast \
+  --effort low --send-effort \
+  --concurrency 48 --max-tokens 16384 --tier fast \
+  --out results/iq-fast.json
+```
+
+**Full Frontier IQ v2 — VulcanBench Replacement (`--tier 2`: `1,638` items across 10 non-saturated pillars — IQ v1 + BBEH 230 + LiveBench 150 + MuSR 150):**
+
+```bash
+.venv/bin/python benchmarks/iq_standard.py \
+  --url http://127.0.0.1:8080/v1 \
+  --model YOUR_MODEL_ID \
+  --machine my-machine \
+  --label my-model-frontier-v2 \
+  --pack "Your Quant / Pack" \
+  --engine "Your Engine @ SHA" \
+  --effort low --send-effort \
+  --concurrency 48 --max-tokens 16384 --apps-token-limit 32768 --tier 2 \
+  --out results/iq-frontier-v2.json
+```
+
+**Dry-run (verify all tasks, datasets, and scorers without sending any requests):**
+
+```bash
+.venv/bin/python benchmarks/iq_standard.py --model dry --machine test --label dry --tier 2 --dry-run
+```
+
+**Legacy 60–90s Kernel Sanity (`--tier 0`: `228` items) & IQ v1 (`--tier 1`: `1,108` exact items, 7 pillars):**
 
 ```bash
 .venv/bin/python benchmarks/iq_standard.py \

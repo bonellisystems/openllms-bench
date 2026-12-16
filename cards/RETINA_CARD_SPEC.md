@@ -26,8 +26,18 @@ This guarantees **strict apples-to-apples comparison** across platforms on both 
      - Cold Prefill Ladder (`4K`, `16K/32K`, `64K/128K`, `1M`)
      - Solo `c=1` 5-Workload Strip (`JSON`, `CODE`, `AGENTIC`, `THINK`, `PROSE`)
      - Hardware Roofline Strip (Memory BW, Power/Thermals, Swap Delta)
-   - **Center Column (`INTELLIGENCE CEILINGS · 1,108 IQ + 23 VULCAN`):**
-     - **All 9 Canonical Bars in EXACT Fixed Order:**
+   - **Center Column (`INTELLIGENCE CEILINGS`):**
+     - **`openllms-card/v3` (Recommended — Frontier IQ v2, VulcanBench Retired) — 9 Non-Saturated Bars in EXACT Fixed Order:**
+       1. `BBEH Extra Hard` (230 stratified, 23 BIG-Bench Extra Hard tasks)
+       2. `LiveBench` (150 stratified, contamination-free 5-domain)
+       3. `MuSR Deductive` (150 stratified, 3 long-narrative domains)
+       4. `AIME 25+26` (60 competition math)
+       5. `GPQA Diamond` (198 PhD STEM)
+       6. `APPS-Competition` (30–50 hard algorithmic coding)
+       7. `IFEval Strict` (200 instruction following)
+       8. `MMLU-Pro` (200 14-subject broad reasoning)
+       9. `BFCL v3 Tools` (256 tool calling + DSML leak guard)
+     - **`openllms-card/v2` (Legacy IQ v1 + VulcanBench v4) — 9 Canonical Bars in EXACT Fixed Order:**
        1. `VulcanBench v4` (23 repos)
        2. `HumanEval-164` (164 items)
        3. `AIME 2025` (30 items)
