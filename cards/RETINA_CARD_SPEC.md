@@ -4,6 +4,8 @@ Every machine, cluster, and model repo in the OpenLLMs suite (Mac Studio M5 Ultr
 
 This guarantees **strict apples-to-apples comparison** across platforms on both **Intelligence** and **Speed**, while still giving each rig clean, labeled space for platform-specific strengths (e.g., Apple Silicon CLTM thermal proof & 36-turn cold JSON on M5 Ultra; switchless 400G ConnectX-7 RDMA 1P3D disaggregation & DP=1/2/4 scaling on DGX Spark).
 
+> **Mandatory README Companion Table:** Immediately underneath the Retina Card hero image in every repository `README.md`, include the standardized apples-to-apples Markdown table defined in [`cards/README_TABLE_SPEC.md`](README_TABLE_SPEC.md) (covering `c=1` 5-workloads, `c=1..128`/max concurrency, `16K → 1M` cold prefill + `1M` decode, UK AISI IQ v1/v2, and `8w` + `MAX SLO` Voxel Race for both Thinking `OFF` and Effort `low`).
+
 ---
 
 ## Non-Negotiable Standard Rules
