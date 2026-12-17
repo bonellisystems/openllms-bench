@@ -27,7 +27,9 @@ All throughput rows **MUST** report **both Thinking OFF (`reasoning_effort=none`
 - **`Peak Aggregate`** *(highest aggregate `tok/s` across all tested `c`)*
 - **`Max Goodput SLO`** *(highest `c` passing `0` errors, `p95 TTFT < 2.0s`, and `>= 15.0 tok/s/stream`)*
 
-### 3. Long-Context Cold Prefill (`tok/s`) & 1M Depth Decode
+### 3. Long-Context Cold Prefill (`4K → 1M`, `tok/s`) & 1M Depth Decode
+- `4K` cold prefill (`tok/s`)
+- `8K` cold prefill (`tok/s`)
 - `16K` cold prefill (`tok/s`)
 - `32K` cold prefill (`tok/s`)
 - `64K` cold prefill (`tok/s`)
@@ -52,7 +54,7 @@ All throughput rows **MUST** report **both Thinking OFF (`reasoning_effort=none`
 ```markdown
 ## Canonical Benchmark Table (Thinking OFF & Effort `low`)
 
-### Speed, Concurrency & Long-Context (`16K → 1M`)
+### Speed, Concurrency & Long-Context (`4K → 1M`)
 
 | Metric | Thinking OFF | Effort `low` | Notes / Comparison |
 |---|---:|---:|---|
@@ -71,6 +73,8 @@ All throughput rows **MUST** report **both Thinking OFF (`reasoning_effort=none`
 | **`c=128` / Max Slots** (agg `tok/s`) | — | — | `p95` TTFT |
 | **Peak Aggregate** (`tok/s`) | — | — | Concurrency & `p95` |
 | **Max Goodput SLO** (`<2s` p95 & `≥15/u`) | — | — | Max passing `c`, agg & per-stream |
+| **Cold Prefill `4K`** (`tok/s`) | — | — | Exact depth + warm `4K` TTFT |
+| **Cold Prefill `8K`** (`tok/s`) | — | — | Exact depth + warm `8K` TTFT |
 | **Cold Prefill `16K`** (`tok/s`) | — | — | — |
 | **Cold Prefill `32K`** (`tok/s`) | — | — | — |
 | **Cold Prefill `64K`** (`tok/s`) | — | — | — |

@@ -16,7 +16,7 @@ Works against **any OpenAI-compatible `/v1` endpoint** (Basalt, Splash, TensorFo
 | [`benchmarks/c1_five_workloads.py`](benchmarks/c1_five_workloads.py) | **Single-User (`c=1`) 5-Workload Real-World Decode & TTFT** (3-rep median across Thinking OFF / `low` / `max`) | `JSON`, `CODE`, `AGENTIC`, `THINK`, `PROSE` decode (`tok/s`), median TTFT (`ms`), leak & validity counts |
 | [`benchmarks/tool_audit.py`](benchmarks/tool_audit.py) | **OpenAI `/v1/chat/completions` & Anthropic `/v1/messages` Conformance Audit** (`7/7` checks, Thinking OFF & ON) | Multi-turn tool chains, parallel tool calls, SSE streaming tool deltas, strict JSON Schema / grammar adherence, zero markup/DSML leaks |
 | [`benchmarks/vulcan_proxy.py`](benchmarks/vulcan_proxy.py) + [`benchmarks/context_compaction.py`](benchmarks/context_compaction.py) | **VulcanBench Frontier v4 (`cii-v4`) Reasoning & Opt-In Agent Harness Proxy** | Preserves `reasoning_content` across multi-turn coding turns, injects `reasoning_effort`, prevents greedy `temp=0` loops; strictly opt-in KV-cache-friendly sticky epoch-watermark compaction (`--compact-context`), `L3` Deterministic Evidence Pin (`--evidence-pin`), `L2` Anti-Thrash (`--anti-thrash`), and `--verify-before-exit` (all **OFF by default**) |
-| [`cards/render_retina_card.py`](cards/render_retina_card.py) + [`cards/RETINA_CARD_SPEC.md`](cards/RETINA_CARD_SPEC.md) + [`cards/README_TABLE_SPEC.md`](cards/README_TABLE_SPEC.md) | **Canonical Apples-to-Apples Retina Card (`openllms-card/v2` & `v3`) + Mandatory README Table Standard** | Schema-validated `2400×1200` (2:1, `< 1 MiB`) PNG (`v3` retires VulcanBench for `BBEH Extra Hard` + `LiveBench` + `MuSR`) plus mandatory Markdown comparison table directly underneath every repo's Retina Card (`OFF` & `low`, `c=1..128`, `16K→1M` prefill + `1M` decode, IQ v1/v2, `8w` + `MAX SLO` Voxel) |
+| [`cards/render_retina_card.py`](cards/render_retina_card.py) + [`cards/RETINA_CARD_SPEC.md`](cards/RETINA_CARD_SPEC.md) + [`cards/README_TABLE_SPEC.md`](cards/README_TABLE_SPEC.md) | **Canonical Apples-to-Apples Retina Card (`openllms-card/v2` & `v3`) + Mandatory README Table Standard** | Schema-validated `2400×1200` (2:1, `< 1 MiB`) PNG (`v3` retires VulcanBench for `BBEH Extra Hard` + `LiveBench` + `MuSR`) plus mandatory Markdown comparison table directly underneath every repo's Retina Card (`OFF` & `low`, `c=1..128`, `4K→1M` prefill + `1M` decode, IQ v1/v2, `8w` + `MAX SLO` Voxel) |
 | [`thermal/macos_apple_silicon/`](thermal/macos_apple_silicon/) | **Read-Only Apple Silicon GPU Power & Thermal-Cap Telemetry** (`sensors.c`, `report.py`, `check.sh` — no `sudo`) | `NOT CAPPED` vs `CAPPED` (`GPU_CLTM`), `GPUPH` busy %, GPU watts (mean / p50 / p90), HID die / TVS1 / TVDG temps, fan RPM |
 
 ---
@@ -148,7 +148,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
   --prefix-cache --modes off,on --sections 1,2,4,5 \
   --conc 1,4,8,16,32,64,128 \
   --depths 0,4096,8192,16384,32768,65536,131072,262144,524288,1024000 \
-  --depths-on 0,16384,32768,65536 \
+  --depths-on 0,4096,8192,16384,32768,65536 \
   --max-context 0 --ruler-depths 16384,32768,65536,131072 \
   --no-dashboard \
   --out results/standard-full.json

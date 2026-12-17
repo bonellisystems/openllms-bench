@@ -5,7 +5,7 @@ Implements the full 5-part benchmarking standard across Thinking OFF and Thinkin
   1. Run Configuration (engine/version, model quant, KV quant, flags, sampling, prefix caching)
   2. Speed, Concurrency & Goodput (per-stream & agg tok/s from 1..N until OOM or <15 tok/s;
      Goodput SLO: TTFT < 2.0s AND per-stream decode > 15 tok/s; cold & prefix-cached prefill
-     16K..1M; decode tok/s at each context depth; p50/p95/p99 TTFT and ITL)
+     4K..1M; decode tok/s at each context depth; p50/p95/p99 TTFT and ITL)
   3. Reasoning / Thinking Overhead (Thinking ON vs OFF: TTFT vs Time to First Answer Token,
      avg thinking tokens, wall-clock time, paired quality delta on identical prompts)
   4. Hardware & Memory Limits (Peak GPU VRAM via IOAccelerator + RSS + swap at every
@@ -1599,8 +1599,8 @@ def main():
     p.add_argument("--conc-tokens-on", type=int, default=1024)
     p.add_argument("--stagger-ms", type=float, default=0.0)
     p.add_argument("--stop-on-degrade", action="store_true", default=False)
-    p.add_argument("--depths", default="0,16384,32768,65536,131072,262144")
-    p.add_argument("--depths-on", default="0,16384,32768,65536", help="depths for Thinking ON (empty = same as --depths)")
+    p.add_argument("--depths", default="0,4096,8192,16384,32768,65536,131072,262144,524288,1024000")
+    p.add_argument("--depths-on", default="0,4096,8192,16384,32768,65536", help="depths for Thinking ON (empty = same as --depths)")
     p.add_argument("--depth-decode-tokens", type=int, default=256)
     p.add_argument("--max-context", type=int, default=0, help="0 = no clamp")
     p.add_argument("--ruler-depths", default="16384,32768,65536,131072")
