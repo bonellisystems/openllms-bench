@@ -118,7 +118,8 @@ def benchcad(cache, full):
         yield {"id": "cad/" + row["qa_id"], "area": row["family"], "part": row["stem"],
                "target": question["answer"], "prompt": "Read the CadQuery code below.\n\n" +
                row["gt_code"] + "\n\n" + question["question"] +
-               "\nReturn only one number. Use 1 for yes and 0 for no. Use the code's units."}
+               "\nReturn only one number. Round to four decimal places if needed. "
+               "Use 1 for yes and 0 for no. Use the code's units."}
         if not full and len(used) == 24:
             break
 
@@ -216,8 +217,8 @@ PANEL_DIGESTS = {
     "ifbench-all": "5e3a7193abe186034eeab841eb99f904223e621e831441ff081838ac372692d2",
     "omniscience": "cadb4239afecc45092d947808290f917610260eb520486ba3d2a0cdc02eb421c",
     "omniscience-all": "7366defb3db63050da5e114f94ae043a8ee27981e8e67034b312f7ba7dafcada",
-    "benchcad": "24e064ae1e7a1a79dd836d09df32de0243a2b8a3f5dba5a27f5c91fd60f49c20",
-    "benchcad-all": "6b8ab0ab1c0e161288bf861d6c07ab1681da5c0c7aabe5e6628700f25927f213",
+    "benchcad": "b937f10dcf11789b615154882dd60f88f0bf1e6de6f7cbca5d8b7e5fd4bea987",
+    "benchcad-all": "18b7dab22ce520bb3143d5d47e2b93475399fecdaa8b0f696bbce8a71b354f95",
     "enterprise": "a1310569e9f835b08c7df3a641b6d6288ee85537fcd1153b302c7a7ecbf9f03a",
     "livecode": "944efdbf71f80c93f872fd96fb0db431a07d533fea39b74a9d279212e8b93750",
     "codeedit": "1b74bbe103237e2c11eccd325c46bc8e242e15af1d58abea35d09904cce2ed9e",

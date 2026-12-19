@@ -21,7 +21,7 @@ import mac_panels as panels
 import quant_compare as qc
 from quant_panels import digest
 
-VERSION = "openllms-mac/1"
+VERSION = "openllms-mac/2"
 CORE = ("screen", "ifbench", "benchcad", "omniscience")
 TERMINAL = ("terminal", "science", "science-one")
 AGENTS = (*TERMINAL, "enterprise")

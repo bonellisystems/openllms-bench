@@ -96,16 +96,18 @@ def instruction_grade(item, answer):
 
 
 def cad_grade(item, response):
-    try:
-        pred = float(response.strip())
-    except ValueError:
-        pred = math.nan
+    if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", response.strip()):
+        return {"ratio": 0, "status": "format"}
+    pred = float(response.strip())
     if not math.isfinite(pred):
         return {"ratio": 0, "status": "format"}
     expected = float(item["target"])
     a, b = abs(pred), abs(expected)
     ratio = round(min(a, b) / max(a, b), 4) if b else float(a < 1e-6)
-    return {"ratio": ratio, "status": "pass" if math.isclose(pred, expected, abs_tol=1e-6) else "wrong"}
+    # The release rounds numeric keys to at most four places. Keep the sign
+    # for our local binary metric and the upstream magnitude ratio separately.
+    correct = abs(pred - expected) <= 0.000050000001
+    return {"ratio": ratio, "status": "pass" if correct else "wrong"}
 
 
 def pending(item, row):

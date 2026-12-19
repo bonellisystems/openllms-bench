@@ -8,7 +8,7 @@ import re
 import urllib.request
 from pathlib import Path
 
-VERSION = "openllms-paired/1"
+VERSION = "openllms-paired/2"
 # Original source files only. Do not publish the generated manifests or raw answers.
 SOURCES = {
     "finqa": (
@@ -116,6 +116,25 @@ def examples(name: str, data):
                 yield str(i), x["input"] + "\nGive one integer.", int(x["target"])
 
 
+def science_selection(rows):
+    # Preserve all unaffected slots, including the historical screen/holdout boundary.
+    # These exclusions were made from the questions alone, before running any model.
+    excluded = {
+        "8c441a1defab44da92772d014eed6124",  # truncated sentence
+        "14c53632e26545909ec2b43c0e24cc81",  # missing geometry defining P and alpha
+        "e7ed8b4f392140368530a851521d82e0",  # mutually inconsistent trajectory constraints
+        "a9aac90193c44b5c87ea3a9058a5d02e",  # reserve with missing question
+        "b79bf9d0614f4efa839160f5bd831583",  # incorrect exponent in the speed of light
+        "42432d79d0af4c2fa1612e6ca53f2882",  # missing geometry defining lever arms
+    }
+
+    def usable(row):
+        return row[0] not in excluded and not re.search(r"(?i)\b(?:as shown|figure|diagram)\b", row[1])
+
+    reserve = (r for r in rows[80:] if usable(r))
+    return [row if usable(row) else next(reserve) for row in rows[:80]]
+
+
 def prepare(panel: str, cache: Path):
     if panel == "svg":
         return [{"id": f"svg/{k}", "area": "svg", "prompt": brief +
@@ -126,6 +145,8 @@ def prepare(panel: str, cache: Path):
     groups = []
     for name in SOURCES:
         rows = sorted(examples(name, source(name, cache)), key=lambda x: digest([name, x[0]]))
+        if name == "science":
+            rows = science_selection(rows)
         if len(rows) < end:
             raise ValueError(f"Insufficient {name} items")
         groups.append([{"id": f"{name}/{key}", "area": name, "target": answer,
