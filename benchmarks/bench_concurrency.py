@@ -34,6 +34,58 @@ def percentile(vals: list[float], p: float) -> float:
     return s[f] + (s[c] - s[f]) * (k - f)
 
 
+class StreamState:
+    """One completion, with optional cumulative usage and a separate final usage event."""
+
+    def __init__(self, max_tokens):
+        self.max_tokens = max_tokens
+        self.identity = {}
+        self.finish = None
+        self.usage = {}
+        self.last_count = 0
+        self.has_text = False
+
+    def accept(self, event):
+        if event.get("error") is not None:
+            raise ValueError("Stream reported an error")
+        for key in ("id", "model"):
+            value = event.get(key)
+            if value is not None and (not isinstance(value, str) or self.identity.setdefault(key, value) != value):
+                raise ValueError("Stream identity changed")
+        usage = event.get("usage") or {}
+        if "completion_tokens" in usage:
+            count = usage["completion_tokens"]
+            previous = self.last_count
+            details = usage.get("completion_tokens_details") or {}
+            thought = details.get("reasoning_tokens")
+            if (type(count) is not int or not previous <= count <= self.max_tokens
+                    or (thought is not None and (type(thought) is not int or not 0 <= thought <= count))
+                    or (self.finish and self.usage.get("completion_tokens") and previous != count)):
+                raise ValueError("Inconsistent streaming token counts")
+            self.usage = usage
+            self.last_count = count
+        choices = event.get("choices") or []
+        if not choices:
+            return {}, False
+        if self.finish or len(choices) != 1 or choices[0].get("index", 0) != 0:
+            raise ValueError("Expected a single uninterrupted stream")
+        choice = choices[0]
+        delta = choice.get("delta") or {}
+        if delta.get("tool_calls") or delta.get("function_call"):
+            raise ValueError("Unexpected tool call")
+        parts = [delta[k] for k in ("content", "reasoning", "reasoning_content") if delta.get(k) is not None]
+        if any(not isinstance(part, str) for part in parts):
+            raise ValueError("Non-text stream")
+        self.has_text |= any(part.strip() for part in parts)
+        if any(parts) and "completion_tokens" not in usage:
+            # A previous usage event only covered the prefix up to that point.
+            self.usage = {}
+        self.finish = choice.get("finish_reason")
+        if self.finish not in (None, "stop", "length", "max_tokens", "content_filter"):
+            raise ValueError("Unsupported finish reason")
+        return delta, any(parts)
+
+
 def one_stream(
     url: str,
     model: str,
@@ -74,8 +126,7 @@ def one_stream(
     t0 = time.perf_counter()
     ttft = None
     last_token = None
-    toks = 0
-    finish_reason = ""
+    stream = StreamState(max_tok)
     try:
         with urllib.request.urlopen(req, timeout=300) as r:
             for raw in r:
@@ -87,30 +138,20 @@ def one_stream(
                     break
                 if not data:
                     continue
-                obj = json.loads(data)
-                if obj.get("error"):
-                    raise ValueError("Server reported a streaming error")
-                if obj.get("usage") and "completion_tokens" in obj["usage"]:
-                    toks = obj["usage"]["completion_tokens"]
-                    if type(toks) is not int or not 0 <= toks <= max_tok:
-                        raise ValueError("Invalid usage")
-                ch = obj.get("choices") or []
-                if ch:
-                    if len(ch) != 1 or ch[0].get("index", 0) != 0:
-                        raise ValueError("Expected one choice")
-                    delta = ch[0].get("delta") or {}
-                    if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
-                        last_token = time.perf_counter() - t0
-                        if ttft is None:
-                            ttft = last_token
-                    if ch[0].get("finish_reason"):
-                        finish_reason = str(ch[0]["finish_reason"])
+                _, emitted = stream.accept(json.loads(data))
+                if emitted:
+                    last_token = time.perf_counter() - t0
+                    if ttft is None:
+                        ttft = last_token
         dt = time.perf_counter() - t0
-        if (ttft is None or not toks or not (finish_reason == "stop" or
+        toks = stream.usage.get("completion_tokens")
+        finish_reason = stream.finish
+        if (not stream.has_text or not toks or not (finish_reason == "stop" or
                 (finish_reason in ("length", "max_tokens") and toks == max_tok))):
             raise ValueError("Stream ended without a valid stop or a full budget")
         return {
             "ok": True,
+            "served_model": stream.identity.get("model"),
             "start": t0,
             "decode_s": last_token - ttft,
             "toks": toks,
@@ -183,9 +224,12 @@ def main() -> int:
         ttfts = [r["ttft"] for r in ok_res]
         p50 = percentile(ttfts, 50)
         p95 = percentile(ttfts, 95)
-        slo_ok = (errs == 0 and peak == c and p95 < args.slo_ttft_s and per_stream_wall >= args.slo_min_per_stream)
+        models = sorted({r["served_model"] for r in ok_res if r.get("served_model")})
+        slo_ok = (errs == 0 and len(models) <= 1 and peak == c and p95 < args.slo_ttft_s
+                  and per_stream_wall >= args.slo_min_per_stream)
         row = {
             "concurrency": c,
+            "served_models": models,
             "peak_client_requests": peak,
             "ok": len(ok_res),
             "errors": errs,
@@ -210,7 +254,7 @@ def main() -> int:
     passed = [r for r in rows if r["slo_pass"]]
     best_slo = max(passed, key=lambda r: r["concurrency"]) if passed else None
     peak_agg = max(rows, key=lambda r: r["agg_tok_s"]) if rows else None
-    cliff = next((r["concurrency"] for r in rows if best_slo and r["concurrency"] > best_slo["concurrency"] and not r["slo_pass"]), None)
+    cliff = next((r["concurrency"] for r in rows if not r["slo_pass"]), None)
     summary = {
         "max_slo_concurrency": best_slo["concurrency"] if best_slo else 0,
         "max_slo_agg_tok_s": best_slo["agg_tok_s"] if best_slo else 0.0,
@@ -219,13 +263,14 @@ def main() -> int:
         "peak_agg_concurrency": peak_agg["concurrency"] if peak_agg else 0,
         "peak_agg_tok_s": peak_agg["agg_tok_s"] if peak_agg else 0.0,
         "cliff_concurrency": cliff,
+        "passed_above_failure": [r["concurrency"] for r in passed if cliff and r["concurrency"] > cliff],
     }
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
         json.dumps(
             {
-                "schema": "openllms-concurrency-slo/2.1",
+                "schema": "openllms-concurrency-slo/2.2",
                 "backends": backends,
                 "model": args.model,
                 "max_tokens": args.max_tokens,

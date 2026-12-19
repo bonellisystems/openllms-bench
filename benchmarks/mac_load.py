@@ -8,7 +8,7 @@ import time
 
 import httpx
 
-from bench_concurrency import percentile
+from bench_concurrency import StreamState, percentile
 import quant_compare as qc
 
 POLICY = "svg-accent-v1"
@@ -32,7 +32,8 @@ def batch(items, concurrency):
 
 
 async def stream(client, url, body, start):
-    content, finish, usage, ttft = [], None, None, None
+    content, ttft = [], None
+    state = StreamState(body["max_tokens"])
     async with client.stream("POST", url, json=body) as response:
         response.raise_for_status()
         async for line in response.aiter_lines():
@@ -43,22 +44,12 @@ async def stream(client, url, body, start):
                 break
             if not data:
                 continue
-            event = json.loads(data)
-            if event.get("error"):
-                raise ValueError("Stream reported an error")
-            usage = event.get("usage") or usage
-            choices = event.get("choices") or []
-            if not choices:
-                continue
-            if len(choices) != 1 or choices[0].get("index", 0) != 0:
-                raise ValueError("Expected one streamed choice")
-            delta = choices[0].get("delta") or {}
-            if ttft is None and any(delta.get(k) for k in ("content", "reasoning", "reasoning_content")):
+            delta, emitted = state.accept(json.loads(data))
+            if ttft is None and emitted:
                 ttft = time.perf_counter() - start
             content.append(delta.get("content") or "")
-            finish = choices[0].get("finish_reason") or finish
-    reply = qc.parse_reply({"choices": [{"finish_reason": finish, "message": {"content": "".join(content)}}],
-                            "usage": usage}, body["max_tokens"])
+    reply = qc.parse_reply({"choices": [{"finish_reason": state.finish, "message": {"content": "".join(content)}}],
+                            "usage": state.usage, **state.identity}, body["max_tokens"])
     return dict(reply, ttft_s=ttft)
 
 

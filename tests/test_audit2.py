@@ -158,3 +158,71 @@ class ScoreDeltas(unittest.TestCase):
         mb.finalize(a)
         with self.assertRaises(ValueError):
             mb.validate(a)
+
+
+class StreamIntegrity(unittest.TestCase):
+    def test_contradictory_streams_cannot_satisfy_either_gate(self):
+        def event(text, finish=None, key="first"):
+            return dict(id=key, choices=[{"delta": {"content": text}, "finish_reason": finish}])
+
+        usage = {"choices": [], "usage": {"completion_tokens": 12}}
+        for chunks in ([event("abc", "error"), event("def", "stop")],
+                       [event("abc", "stop"), event("def")],
+                       [event("abc"), event("def", "stop", "other")],
+                       [event("abc", "stop"), event("", "stop")],
+                       [event("abc", "stop"), {"usage": {"completion_tokens": 13}}]):
+            with self.subTest(events=chunks):
+                raw = "".join("data: " + json.dumps(x) + "\n\n" for x in [*chunks, usage]) + "data: [DONE]\n"
+                with patch.object(ladder.urllib.request, "urlopen", return_value=io.BytesIO(raw.encode())):
+                    self.assertFalse(ladder.one_stream("http://example.invalid", "m", 1)["ok"])
+
+                async def check():
+                    transport = httpx.MockTransport(lambda req: httpx.Response(200, text=raw))
+                    async with httpx.AsyncClient(transport=transport) as client:
+                        await load.stream(client, "http://example.invalid", {"max_tokens": 64}, 0)
+                with self.assertRaises(ValueError):
+                    asyncio.run(check())
+
+    def test_whitespace_is_not_a_successful_ladder_completion(self):
+        event = dict(choices=[dict(delta=dict(content="  "), finish_reason="stop")],
+                     usage=dict(completion_tokens=30))
+        raw = "data: " + json.dumps(event) + "\n\ndata: [DONE]\n"
+        with patch.object(ladder.urllib.request, "urlopen", return_value=io.BytesIO(raw.encode())):
+            self.assertFalse(ladder.one_stream("http://example.invalid", "m", 1)["ok"])
+
+    def test_svg_gate_looks_for_standalone_static_drawing(self):
+        def status(body):
+            return qp.svg_status(f'<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>')
+        visible = '<circle r="5"/>'
+        for fragment in ('<path/>', '<rect width="100" height="0"/>', '<circle r="0"/>',
+                         '<text> </text>', '<defs>' + visible + '</defs>', '<use href="#missing"/>',
+                         '<g display="none">' + visible + '</g>', '<script/>' + visible,
+                         '<animate attributeName="x"/>' + visible, '<image href="https://example.invalid/a"/>'):
+            with self.subTest(fragment=fragment):
+                self.assertEqual(status(fragment), "invalid_svg")
+        self.assertEqual(status('<defs><circle r="5" id="c"/></defs><use href="#c"/>'), "review")
+        self.assertEqual(status('<path d="M0,0 L10,10 Z"/>'), "review")
+
+
+class NetworkAccounting(unittest.TestCase):
+    def test_visual_summary_counts_background_failures_and_tokens(self):
+        items = qp.prepare("svg", Path("."))
+        all_rows = [dict(id=item["id"], offset_s=0, seconds=1, status="review", output=20, ttft_s=.1)
+                    for item in load.batch(items, 9)]
+        anchors = [r for r in all_rows if r["id"].startswith("svg/")]
+        other = [r for r in all_rows if r not in anchors]
+        other[0]["status"] = "timeout"
+        sheet = mb.overview(dict(panel="svg-load", model="m", pack="p", wall_s=1,
+                                 rows=anchors, background=other, config={"concurrency": 9}))
+        self.assertEqual(sheet["budget_misses"], 1)
+        self.assertEqual(sheet["attempts"], 9)
+        self.assertEqual(sheet["output_tokens"], 180)
+        self.assertFalse(sheet["load"]["slo_pass"])
+
+    def test_incomplete_final_usage_is_not_credited_as_full_output(self):
+        state = ladder.StreamState(100)
+        state.accept({"choices": [{"delta": {"content": "hello"}}], "usage": {"completion_tokens": 1}})
+        state.accept({"choices": [{"delta": {"content": " more"}, "finish_reason": "stop"}]})
+        self.assertIsNone(state.usage.get("completion_tokens"))
+        state.accept({"usage": {"completion_tokens": 2}, "choices": []})
+        self.assertEqual(state.usage["completion_tokens"], 2)

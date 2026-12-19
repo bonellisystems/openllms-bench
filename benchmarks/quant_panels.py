@@ -156,9 +156,50 @@ def prepare(panel: str, cache: Path):
     return [item for block in zip(*groups, strict=True) for item in block]
 
 
+def visible_candidate(root, ns):
+    """Find at least one plausible drawing primitive outside unreferenced definitions."""
+    ids = {e.get("id"): e for e in root.iter() if e.get("id")}
+    seen = set()
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node in seen or not node.tag.startswith(ns):
+            continue
+        seen.add(node)
+        tag = node.tag[len(ns):]
+        style = dict(node.attrib)
+        for pair in node.get("style", "").split(";"):
+            if ":" in pair:
+                key, value = pair.split(":", 1)
+                style[key.strip()] = value.strip()
+        if (style.get("display") == "none" or style.get("visibility") == "hidden"
+                or re.fullmatch(r"0+(?:\.0+)?%?", style.get("opacity", "1"))):
+            continue
+        if tag == "use":
+            link = node.get("href") or node.get("{http://www.w3.org/1999/xlink}href", "")
+            if link.startswith("#") and link[1:] in ids:
+                pending.append(ids[link[1:]])
+        elif tag in ("svg", "g", "a", "switch", "symbol"):
+            pending.extend(c for c in node if c.tag != ns + "symbol")
+        elif tag == "text" and "".join(node.itertext()).strip():
+            return True
+        elif tag == "path" and re.search(r"[lhvcsqta]", style.get("d", ""), re.I):
+            return True
+        elif tag in ("polygon", "polyline") and len(re.split(r"[,\s]+", node.get("points", "").strip())) >= 4:
+            return True
+        elif tag == "line" and any(node.get(k + "1", "0") != node.get(k + "2", "0") for k in "xy"):
+            return True
+        elif tag in ("rect", "circle", "ellipse"):
+            sizes = {"rect": ("width", "height"), "circle": ("r",), "ellipse": ("rx", "ry")}[tag]
+            values = [re.match(r"\+?(?:\d+\.?\d*|\.\d+)", style.get(k, "").strip()) for k in sizes]
+            if all(v and float(v[0]) > 0 for v in values):
+                return True
+    return False
+
+
 def svg_status(answer):
-    """Basic renderability only. A human still has to check visibility and quality."""
-    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", answer, re.I):
+    """Structural screen only. A human still has to check visibility and quality."""
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b|<\?xml-stylesheet", answer, re.I):
         return "invalid_svg"
     try:
         root = ElementTree.fromstring(answer)
@@ -167,9 +208,18 @@ def svg_status(answer):
     ns = "{http://www.w3.org/2000/svg}"
     if root.tag != ns + "svg":
         return "invalid_svg"
-    shapes = {ns + tag for tag in ("path", "circle", "ellipse", "line", "polygon", "polyline",
-                                   "rect", "text", "use", "image")}
-    return "review" if any(node.tag in shapes for node in root.iter()) else "invalid_svg"
+    for node in root.iter():
+        tag = node.tag.split("}")[-1].lower()
+        if tag.startswith("animate") or tag in {"script", "set", "foreignobject", "discard"}:
+            return "invalid_svg"
+        for key, value in node.attrib.items():
+            name = key.split("}")[-1].lower()
+            if name.startswith("on") or (name == "href" and not value.strip().startswith("#")):
+                return "invalid_svg"
+        css = " ".join([*node.attrib.values(), node.text or "" if tag == "style" else ""])
+        if re.search(r"@import|@keyframes|\banimation(?:-name)?\s*:|url\((?!\s*['\"]?#)", css, re.I):
+            return "invalid_svg"
+    return "review" if visible_candidate(root, ns) else "invalid_svg"
 
 
 def grade(item, text):

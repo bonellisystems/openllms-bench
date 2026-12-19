@@ -102,8 +102,10 @@ def connect(url, model):
 
 
 def overview(run):
-    summary = qc.summary(run)
     name, rows = run["panel"], run["rows"]
+    if name == "svg-load":
+        rows = rows + run["background"]
+    summary = qc.summary(dict(run, rows=rows))
     counts = summary["outcomes"]
     summary["budget_misses"] = sum(counts.get(k, 0) for k in qc.BUDGET_FAILURES)
     if name == "svg-load":

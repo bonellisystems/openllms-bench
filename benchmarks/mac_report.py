@@ -88,7 +88,8 @@ def render(batches, diffs, cross, path):
         config = runs[0]["config"]
         req = config["request"]
         concurrency = "See batch sizes below" if panel == "svg-load" else f"Concurrency cap {int(config['concurrency'])}"
-        html.append(f"<h2>{escape(panel)} · {n} tasks</h2><p>{concurrency} · "
+        tasks = f"{n} fixed briefs · timings and usage for all streams" if panel == "svg-load" else f"{n} tasks"
+        html.append(f"<h2>{escape(panel)} · {tasks}</h2><p>{concurrency} · "
                     f"{req['max_tokens']:,} tokens per request · {escape(str(req.get('reasoning_effort','default')))}"
                     f" effort · temperature {float(req['temperature'])} · top p {float(req['top_p'])} · "
                     f"{int(config['timeout_s'])}s limit</p>")
