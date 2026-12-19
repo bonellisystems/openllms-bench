@@ -6,11 +6,15 @@ Works against **any OpenAI-compatible `/v1` endpoint** (Basalt, Splash, TensorFo
 
 ---
 
+## Comparing quantized weights
+
+Start with the [paired quantization guide](docs/quantization.md) and the [public alternatives to 45 Artificial Analysis evaluations](docs/open-evaluations.md). The optional [comparison runner](benchmarks/quant_compare.py) uses 64 screening items, a separate 256-item confirmation panel and eight blind SVG comparisons. It reports per-area gains and losses, solved tasks/hour, output per solve and matched-task latency. These custom panels have separate scores from IQ v1/v2.
+
 ## Included Benchmarks & Standards
 
 | Component | What It Measures / Provides | Key Metrics |
 |---|---|---|
-| [`benchmarks/iq_standard.py`](benchmarks/iq_standard.py) | **OpenLLMs Intelligence Index v1 & v2** (UK AISI `inspect_ai` + `inspect_evals`, `$0` local deterministic grading, zero Docker, zero LLM judge — `--tier 0` sanity `228`, `--tier fast` 3–5m gate `443`, `--tier 1` IQ v1 `1,108`, `--tier 2` Frontier IQ v2 `1,638` VulcanBench replacement) | Composite IQ (`0–100`), **BBEH Extra Hard** (`115`/`230`), **LiveBench** (`100`/`150` contamination-free), **MuSR Deductive** (`150`), HumanEval-164 Rush, APPS-Competition, AIME 25+26, GPQA Diamond, MMLU-Pro, BFCL v3, IFEval, leaks/empty/cuts/errors |
+| [`benchmarks/iq_standard.py`](benchmarks/iq_standard.py) | **OpenLLMs Intelligence Index v1 & v2** (UK AISI `inspect_ai` + `inspect_evals`, `$0` local deterministic grading, zero Docker, zero LLM judge — `--tier 0` sanity `228`, `--tier fast` gate `443`, `--tier 1` IQ v1 `1,108`, `--tier 2` Frontier IQ v2 `1,638` VulcanBench replacement) | Composite IQ (`0–100`), **BBEH Extra Hard** (`115`/`230`), **LiveBench** (`100`/`150`), **MuSR Deductive** (`150`), HumanEval-164 Rush, APPS-Competition, AIME 25+26, GPQA Diamond, MMLU-Pro, BFCL v3, IFEval, leaks/empty/cuts/errors |
 | [`benchmarks/bench_concurrency.py`](benchmarks/bench_concurrency.py) | **Goodput SLO & Concurrency Cliff Ladder** (simultaneous burst streams `c=1..384+`) | Max Goodput SLO (`0 err`, `p95 TTFT < 2.0s`, `>= 15.0 tok/s/stream`), peak aggregate `tok/s`, exact cliff concurrency, early-stop (`end=stop`) count |
 | [`benchmarks/standard_bench.py`](benchmarks/standard_bench.py) | **Long-Context Prefill (`4K → 1M`), Warm TTFT, Concurrency, RULER Multi-Needle, JSON/Tools & 4K Stability** | Cold/warm prefill (`0K–1M`), cache hit %, decode at depth, RULER Multi-Needle/AGG/QA, `12/12` JSON, `8/8` Tools, 4K `rep16` degeneration, peak VRAM & swap delta |
 | [`benchmarks/c1_five_workloads.py`](benchmarks/c1_five_workloads.py) | **Single-User (`c=1`) 5-Workload Real-World Decode & TTFT** (3-rep median across Thinking OFF / `low` / `max`) | `JSON`, `CODE`, `AGENTIC`, `THINK`, `PROSE` decode (`tok/s`), median TTFT (`ms`), leak & validity counts |
@@ -40,7 +44,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ### 2. Run OpenLLMs Intelligence Index (UK AISI `inspect_ai` — `$0` Local Grading, Zero Docker)
 
-**Fast 3–5 min Wave Iteration Gate (`--tier fast`: `443` items — HumanEval-164 + BFCL-64 + BBEH Extra Hard 115 + LiveBench 100):**
+**Fast Wave Iteration Gate (`--tier fast`: `443` items — HumanEval-164 + BFCL-64 + BBEH Extra Hard 115 + LiveBench 100).** Runtime depends on the serving stack, generated tokens and concurrency. Use an isolated worker for generated code and preserve the sample logs for audits.
 
 ```bash
 .venv/bin/python benchmarks/iq_standard.py \
@@ -50,10 +54,11 @@ uv pip install --python .venv/bin/python -r requirements.txt
   --label my-model-fast \
   --effort low --send-effort \
   --concurrency 48 --max-tokens 16384 --tier fast \
+  --log-dir results/iq-fast-logs \
   --out results/iq-fast.json
 ```
 
-**Full Frontier IQ v2 — VulcanBench Replacement (`--tier 2`: `1,638` items across 10 non-saturated pillars — IQ v1 + BBEH 230 + LiveBench 150 + MuSR 150):**
+**Full Frontier IQ v2 — VulcanBench Replacement (`--tier 2`: `1,638` items across 10 pillars — IQ v1 + BBEH 230 + LiveBench 150 + MuSR 150):**
 
 ```bash
 .venv/bin/python benchmarks/iq_standard.py \
@@ -74,7 +79,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/python benchmarks/iq_standard.py --model dry --machine test --label dry --tier 2 --dry-run
 ```
 
-**Legacy 60–90s Kernel Sanity (`--tier 0`: `228` items) & IQ v1 (`--tier 1`: `1,108` exact items, 7 pillars):**
+**Legacy Kernel Sanity (`--tier 0`: `228` items) & IQ v1 (`--tier 1`: `1,108` exact items, 7 pillars):**
 
 ```bash
 .venv/bin/python benchmarks/iq_standard.py \

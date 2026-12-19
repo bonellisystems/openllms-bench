@@ -6,23 +6,23 @@ zero Docker required, zero LLM judge required, $0 deterministic scoring, runs id
 on macOS arm64 Mac Studio M5 Ultra and Linux aarch64 DGX Spark against any OpenAI /v1 server).
 
 Tiers:
-  --tier 0     (~60-90s Kernel Sanity, 228 items):
+  --tier 0     (Kernel Sanity, 228 items):
                HumanEval-164 Rush + BFCL-64 stratified tool-calling & DSML-leak smoke.
 
-  --tier fast  (~3-5m Fast Wave Iteration Gate, 443 items, 4 pillars):
+  --tier fast  (Fast Wave Iteration Gate, 443 items, 4 pillars):
                1. HumanEval-164 Rush (164, sandbox=local)  — Coding + Rush wall-clock
                2. BFCL v3 Smoke (64 stratified)            — Tool calling + DSML leak guard
-               3. BBEH Extra Hard (115 = 5x23 tasks)       — Zero-saturation hard reasoning
-               4. LiveBench (100 stratified, 5 domains)    — Contamination-free multi-domain
+               3. BBEH Extra Hard (115 = 5x23 tasks)       — Hard reasoning
+               4. LiveBench (100 stratified, 5 domains)    — Multi-domain evaluation
 
   --tier 1     (OpenLLMs IQ v1, 1,108 exact items, 7 pillars):
                HumanEval-164, APPS-Competition (30), AIME 2025+2026 (60),
                GPQA Diamond (198), MMLU-Pro (200), BFCL v3 (256), IFEval (200).
 
   --tier 2     (OpenLLMs Frontier IQ v2 — VulcanBench Replacement, 1,638 items, 10 pillars):
-               All 7 Tier-1 non-saturated pillars (1,108 items) PLUS:
+               All 7 Tier-1 pillars (1,108 items) PLUS:
                8.  BBEH Extra Hard (230 = 10x23 tasks)     — BIG-Bench Extra Hard ceiling
-               9.  LiveBench (150 stratified, 5 domains)   — Contamination-free rolling eval
+               9.  LiveBench (150 stratified, 5 domains)   — Rolling evaluation
                10. MuSR Deductive (150 = 3x50 domains)     — Long-narrative multi-step reasoning
 
 Setup once per machine (Python 3.12+):
@@ -593,7 +593,7 @@ def main() -> int:
         "--tier",
         choices=("0", "fast", "1", "2"),
         default="1",
-        help="0=60s sanity (228), fast=3-5m wave gate (443: HE+BFCL+BBEH+LiveBench), 1=IQ v1 (1,108), 2=Frontier IQ v2 (1,638, VulcanBench replacement)",
+        help="0=sanity (228), fast=wave gate (443: HE+BFCL+BBEH+LiveBench), 1=IQ v1 (1,108), 2=Frontier IQ v2 (1,638, VulcanBench replacement)",
     )
     ap.add_argument("--concurrency", type=int, default=32, help="Max concurrent OpenAI requests")
     ap.add_argument("--temperature", type=float, default=None, help="Override temperature (None = server card default)")

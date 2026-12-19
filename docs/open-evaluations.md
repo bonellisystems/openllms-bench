@@ -2,7 +2,7 @@
 
 Research snapshot, 19 December 2026 · [Evaluation directory](https://artificialanalysis.ai/evaluations) · [Published protocol](https://artificialanalysis.ai/methodology/intelligence-benchmarking) · [DeepSeek 1214 model page](https://artificialanalysis.ai/models/deepseek-v4-1-flash)
 
-For a pack decision, start with paired, automatically graded items. Spend agent time on the finalists. **The strongest additions to the existing IQ suite are IFBench, fresh LiveCodeBench problems, EnterpriseOps-Gym and a pinned slice of Terminal-Bench-Science.** Each adds a different test of the model. Keep HumanEval for historical continuity and speed. A score near 164/164 has little room to separate two good packs.
+For a pack decision, start with the [paired quantization screen](quantization.md). Spend agent time on the finalists. **The strongest additions to the existing IQ suite are IFBench, fresh LiveCodeBench problems, EnterpriseOps-Gym and a pinned slice of Terminal-Bench-Science.** Each adds a different test of the model. Keep HumanEval for historical continuity and speed. A score near 164/164 has little room to separate two good packs.
 
 ## What can be reconstructed
 
