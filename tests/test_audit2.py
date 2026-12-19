@@ -226,3 +226,47 @@ class NetworkAccounting(unittest.TestCase):
         self.assertIsNone(state.usage.get("completion_tokens"))
         state.accept({"usage": {"completion_tokens": 2}, "choices": []})
         self.assertEqual(state.usage["completion_tokens"], 2)
+
+
+class ReasoningAudit(unittest.TestCase):
+    def test_dyck_keys_use_the_first_incorrect_stack(self):
+        cache = Path("results/quant-cache")
+        if not all((cache / sha).is_file() for _, sha in qp.SOURCES.values()):
+            self.skipTest("Optional cached reasoning datasets")
+        total = 0
+        for panel in ("screen", "holdout"):
+            for row in qp.prepare(panel, cache):
+                text = row["prompt"]
+                if not text.startswith("You are an expert in a language called dyck"):
+                    continue
+                total += 1
+                stack = ""
+                for i, symbol in enumerate(text.split("Input: ")[1].splitlines()[0].split(), 3):
+                    line = next(s for s in text.splitlines() if s.startswith(f"Thought {i}: "))
+                    stack = stack + symbol if symbol in "([{<" else stack[:-1]
+                    actual = line.split("stack: ")[1].replace(" ", "").replace("empty", "")
+                    if line.split(": ")[1][0] != symbol or stack != actual:
+                        self.assertEqual(i, row["target"], row["id"])
+                        break
+                else:
+                    self.fail(f"No stack error found for {row['id']}")
+        self.assertEqual(total, 15)
+
+
+    def test_flagged_word_letter_errors_have_an_actual_mismatch(self):
+        import re
+        cache = Path("results/quant-cache")
+        if not all((cache / sha).is_file() for _, sha in qp.SOURCES.values()):
+            self.skipTest("Optional cached reasoning datasets")
+        for panel in ("screen", "holdout"):
+            for row in qp.prepare(panel, cache):
+                if "You are an expert in word sorting." not in row["prompt"]:
+                    continue
+                lines = row["prompt"].splitlines()
+                step = next(s for s in lines if s.startswith(f"Thought {row['target']}: "))
+                if "by looking at their" in step:
+                    index = ("first", "second", "third").index(step.split("by looking at their ")[1].split()[0])
+                    claims = re.findall(r'"(\w+)": "(\w)" \((\d+)\)', step)
+                    with self.subTest(item=row["id"]):
+                        self.assertTrue(any(word[index] != letter or ord(letter) - 96 != int(number)
+                                            for word, letter, number in claims))

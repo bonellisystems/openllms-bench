@@ -148,6 +148,12 @@ def prepare(panel: str, cache: Path):
         rows = sorted(examples(name, source(name, cache)), key=lambda x: digest([name, x[0]]))
         if name == "science":
             rows = science_selection(rows)
+        elif name == "bbeh":
+            # Preserve family counts and every other slot. In 118 spacing alone
+            # triggers the key. In 273 and 309 the flagged letters are correct.
+            reserve = {r[0]: r for r in rows[80:]}
+            replacements = {"118": "207", "273": "163", "309": "147"}
+            rows = [reserve[replacements[r[0]]] if r[0] in replacements else r for r in rows[:80]]
         if len(rows) < end:
             raise ValueError(f"Insufficient {name} items")
         groups.append([{"id": f"{name}/{key}", "area": name, "target": answer,

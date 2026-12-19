@@ -19,8 +19,8 @@ from quant_panels import VERSION, digest, grade, prepare
 
 # Freeze the complete selection, order, prompts and answer keys across machines.
 PANELS = {
-    "screen": "e451ce767acff88c4be5027430aa1a6634c70aa44327512f5da531e0b130342a",
-    "holdout": "0af49fdedbe8eca18188f228d9be4e2868f9eab4e494de7c9fa3a84a33984575",
+    "screen": "128b902660fba21397a7d2e192690761859c70431cd6e8c9748ca5d643fe3072",
+    "holdout": "9452d588bff30bd7355cfe5a8819ccb50b333b124885038be57078b89d43bdb6",
     "svg": "2612c9033a53e770cc665e70b5ab56bff107eb6295a8ad3358fe4403465307e6",
 }
 
