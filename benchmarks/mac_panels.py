@@ -21,6 +21,14 @@ AA = "ArtificialAnalysis/AA-Omniscience-Public-v1.1/resolve/1f9cbcec472000b28f97
 GYM = "ServiceNow-AI/EnterpriseOps-Gym/resolve/c8e538eae8a6205294f0a86675fefdc1fac408f6/oracle/"
 CAD = "BenchCAD/BenchCAD/resolve/5919f578ab09ec283603a082fab07c7639ab56eb/"
 CALENDAR_CONTROL = "task_20251124_112741_995_0a0bf089_3906a767"
+EMAIL_CONTROL = "task_20251125_150631_436_e5bf1251_77dd7cbb"
+# Freeze three tasks per domain with successful write controls on the pinned images.
+OPS_TASKS = {
+    "calendar": ("3e81ece9", "3906a767", "4aa7dcfd"),
+    "email": ("77dd7cbb", "a730b5cf", "56dbcb89"),
+    "drive": ("daf0aae1", "1864c322", "84d414ed"),
+    "hybrid": ("49cda522", "a1d9c559", "eecce10e"),
+}
 SOURCES = {
     "ifbench": (f"https://raw.githubusercontent.com/allenai/IFBench/{IF_REV}/data/IFBench_test.jsonl",
                 "d2ada7da94a38cfe406351614c4e686846ed2da6d1b339db95fa5ead19554a4a"),
@@ -181,11 +189,31 @@ def livecode(cache):
 def enterprise(cache):
     import pyarrow.parquet as pq
     with zipfile.ZipFile(asset("seeds", cache)) as db:
-        for area in ("calendar", "email", "drive", "hybrid"):
-            count = 0
+        for area, ids in OPS_TASKS.items():
             for row in pq.read_table(asset(area, cache)).to_pylist():
+                if row["task_id"].split("_")[-1] not in ids:
+                    continue
                 servers = json.loads(row["gym_servers_config"])
-                checks = json.loads(row["verifiers"])
+                checks, seen = [], set()
+                for rule in json.loads(row["verifiers"]):
+                    key = qp.digest([rule["gym_name"], rule["verifier_type"], rule["validation_config"]])
+                    if key not in seen:
+                        seen.add(key)
+                        checks.append(rule)
+                if row["task_id"].endswith("_84d414ed"):
+                    # The four source checks accept the file and comment on unrelated drives.
+                    checks.append(dict(checks[0], validation_config=dict(
+                        query="""SELECT COUNT(*) FROM files f
+                                 JOIN drives d ON d.id = f.drive_id JOIN comments c ON c.file_id = f.id
+                                 WHERE d.name = 'HR-Finance Collaboration' AND f.name = 'Collaboration Guideline'
+                                 AND f.trashed = 0 AND c.deleted = 0
+                                 AND c.content = 'Admin please add guideline before the end of the day'""",
+                        comparison_type="greater_than", expected_value=0)))
+                if row["task_id"] == EMAIL_CONTROL:
+                    # The seed already has POP enabled for new mail only. The verifier
+                    # requires all mail, so make the requested change unconditional.
+                    row["user_prompt"] = row["user_prompt"].replace(
+                        "if its off then pls just turn it on", "pls set POP access")
                 if row["task_id"] == CALENDAR_CONTROL:
                     # This service stores naive timestamps as "YYYY-MM-DD HH:MM:SS.ffffff".
                     # Keep the exact date and times. Compare like representations.
@@ -205,9 +233,6 @@ def enterprise(cache):
                 yield {"id": "ops/" + row["task_id"], "area": area, "system": row["system_prompt"],
                        "prompt": row["user_prompt"], "servers": servers, "target": checks,
                        "tools": row["selected_tools"]}
-                count += 1
-                if count == 3:
-                    break
 
 
 COUNTS = {"screen": 64, "holdout": 256, "svg": 8, "ifbench": 32, "ifbench-all": 300,
@@ -222,7 +247,7 @@ PANEL_DIGESTS = {
     "omniscience-all": "7366defb3db63050da5e114f94ae043a8ee27981e8e67034b312f7ba7dafcada",
     "benchcad": "b937f10dcf11789b615154882dd60f88f0bf1e6de6f7cbca5d8b7e5fd4bea987",
     "benchcad-all": "18b7dab22ce520bb3143d5d47e2b93475399fecdaa8b0f696bbce8a71b354f95",
-    "enterprise": "a1310569e9f835b08c7df3a641b6d6288ee85537fcd1153b302c7a7ecbf9f03a",
+    "enterprise": "9393f794d4796391020a0bafd3b5aca65d7deaa913c28bb383c4bf1a0c4d6583",
     "livecode": "944efdbf71f80c93f872fd96fb0db431a07d533fea39b74a9d279212e8b93750",
     "codeedit": "d9715d26a0756ea4c4db834d8577a9fbe959529bc5efe4b4483498693e4794a4",
 }
@@ -245,7 +270,7 @@ LAYOUTS = {
     "benchcad": "c30c2ec4e172a4a2a3df3d3352e9b722412a0157cd052bd2398dbd626e23b648",
     "benchcad-all": "bcec863c8b4a3442d12fe101a00ff1b270b6e4232cf56a713e287be91bac409a",
     "livecode": "2b6836f613d85af8dd8c566615f53afa1af57ffad020dbcac8b1ef6730c183e1",
-    "enterprise": "4b2b87b04adb6fc08065d555faec8fbaa3ce5d21f280fdbe253252ea55fd6ac6",
+    "enterprise": "c48127853f5e5a8e32aab6cebaede8104ecaef8b05c00bc7a0ad120615a86d24",
     "codeedit": "5f351aa2d28c2293fac7c3a5460d0a7b35a2c0494133414e36dd26f35f7ef56f",
     "terminal": "8a878cbe27ec6b795ab08049543424b33047f9f70c951467f14b709b467ca985",
     "science": "3ca1491948d926afd7bc4ba910bd56d64715366cbf8ce2965731f08fb7a8c606",

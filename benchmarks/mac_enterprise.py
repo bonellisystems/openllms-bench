@@ -11,7 +11,7 @@ from contextlib import contextmanager
 
 import httpx
 
-from mac_panels import CALENDAR_CONTROL, asset
+from mac_panels import asset
 from quant_compare import usage_counts
 
 # Official project images currently ship amd64. Use Docker emulation on Apple Silicon.
@@ -96,15 +96,18 @@ class Service:
         if result.get("error") or result.get("success") is False:
             raise RuntimeError("SQL verifier failed")
         rows = result.get("data", result.get("rows"))
-        if not isinstance(rows, list):
+        if (not isinstance(rows, list) or len(rows) != 1
+                or not isinstance(rows[0], (dict, list)) or len(rows[0]) != 1):
             raise ValueError("Unrecognized SQL verifier result")
-        actual = rows
-        if len(rows) == 1 and len(rows[0]) == 1:
-            actual = next(iter(rows[0].values())) if isinstance(rows[0], dict) else rows[0][0]
+        actual = next(iter(rows[0].values())) if isinstance(rows[0], dict) else rows[0][0]
+        if type(actual) is not int or actual < 0:
+            raise ValueError("Expected one nonnegative integer from the SQL verifier")
         expected = rule["expected_value"]
         if rule["comparison_type"] == "equals":
             return actual == expected
-        return isinstance(actual, (float, int)) and actual > expected
+        if rule["comparison_type"] == "greater_than":
+            return actual > expected
+        raise ValueError("Unsupported SQL comparison")
 
 
 def checks(services, item):
@@ -132,6 +135,22 @@ def setup(client, urls, archive, item):
     return services, mapping, tools
 
 
+def valid_calls(calls):
+    if not isinstance(calls, list):
+        return False
+    ids = set()
+    for call in calls:
+        if not isinstance(call, dict) or call.get("type", "function") != "function":
+            return False
+        key, fn = call.get("id"), call.get("function")
+        if (not isinstance(key, str) or not key.strip() or key in ids
+                or not isinstance(fn, dict) or not isinstance(fn.get("name"), str)
+                or not fn["name"].strip() or not isinstance(fn.get("arguments"), str)):
+            return False
+        ids.add(key)
+    return True
+
+
 def agent(item, client, args, payload, tools, invoke):
     messages = [{"role": "system", "content": item["system"]}, {"role": "user", "content": item["prompt"]}]
     counts = {"input": 0, "output": 0, "reasoning": 0}
@@ -150,7 +169,7 @@ def agent(item, client, args, payload, tools, invoke):
             status = "timeout"
             break
         body = r.raise_for_status().json()
-        if len(body["choices"]) != 1:
+        if body.get("error") is not None or len(body["choices"]) != 1 or body["choices"][0].get("index", 0) != 0:
             raise ValueError("Expected exactly one agent choice")
         choice = body["choices"][0]
         msg = choice["message"]
@@ -165,7 +184,12 @@ def agent(item, client, args, payload, tools, invoke):
             break
         if choice["finish_reason"] not in ("stop", "tool_calls"):
             raise ValueError("Unsupported agent finish reason")
-        calls = msg.get("tool_calls") or []
+        calls = msg.get("tool_calls")
+        if calls is None:
+            calls = []
+        if not valid_calls(calls) or msg.get("function_call"):
+            status = "format"
+            break
         if not calls:
             status = "finished" if choice["finish_reason"] == "stop" else "format"
             break
@@ -177,7 +201,7 @@ def agent(item, client, args, payload, tools, invoke):
             fn = call["function"]
             try:
                 arguments = json.loads(fn["arguments"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 arguments = None
             key = fn["name"]
             if not isinstance(arguments, dict) or key not in {tool["function"]["name"] for tool in tools}:
@@ -208,28 +232,13 @@ def trial(item, state, client, args, payload):
     return row
 
 
-def calendar_control(item, services, mapping):
-    """Exercise real writes and positive SQL checks on a disposable synthetic calendar."""
-    def call(name, **arguments):
-        result = mapping[name].rpc("tools/call", {"name": name, "arguments": arguments})
-        if result.get("isError"):
-            raise RuntimeError(f"Calendar control failed at {name}")
-        return result["content"][0]["text"]
-
-    zone = "America/New_York"
-    key = json.loads(call("create_calendar", summary="Helios Innovation Roadmap", timeZone=zone,
-                          description="Strategy and roadmap milestones."))["id"]
-    call("patch_calendar", calendarId=key, location="New York HQ")
-    call("add_calendar_to_list", id=key, colorId="7", colorRgbFormat=True)
-    call("create_event", calendarId=key, summary="Helios Kickoff",
-         start={"dateTime": "2026-01-15T11:00:00", "timeZone": zone},
-         end={"dateTime": "2026-01-15T12:00:00", "timeZone": zone},
-         attendees=[{"displayName": "Alice Johnson", "email": "alice.manager@techcorp.com"},
-                    {"displayName": "Dave Brown", "email": "dave.brown@techcorp.com"}])
+def check_control(item, services, mapping):
+    from mac_ops_controls import exercise
+    exercise(item, mapping)
     passed = checks(services, item)
-    if len(passed) != 5 or not all(passed):
-        raise ValueError(f"Calendar replay failed: {passed}")
-    print("Calendar control passed all five checks", flush=True)
+    if not passed or not all(passed):
+        raise ValueError(f"EnterpriseOps control failed for {item['id']}: {passed}")
+    print(f"Passed {len(passed)} SQL checks", flush=True)
 
 
 def run(items, args, payload, preflight=False):
@@ -239,8 +248,8 @@ def run(items, args, payload, preflight=False):
         for item in items:
             print("EnterpriseOps", item["id"], flush=True)
             state = setup(client, urls, archive, item)
-            if preflight and item["id"] == "ops/" + CALENDAR_CONTROL:
-                calendar_control(item, state[0], state[1])
-            elif not preflight:
+            if preflight:
+                check_control(item, state[0], state[1])
+            else:
                 rows.append(trial(item, state, client, args, payload))
     return rows, sum(r["seconds"] for r in rows)
