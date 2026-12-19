@@ -1,5 +1,4 @@
 """Fast contract tests. Real source and Docker controls are separate in mac_bench.py check."""
-import asyncio
 import base64
 import copy
 import json
@@ -8,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -133,7 +133,8 @@ class MacBench(unittest.TestCase):
             for n in (8, 12):
                 args = SimpleNamespace(panel="svg-load", engine="a", settings="b", max_tokens=32, timeout=10,
                                        machine="test", base_revision="v1", pack="pack", model="model",
-                                       url=address, effort="off", top_p=1, temperature=0, concurrency=n, out=root/str(n))
+                                       url=address, effort="off", top_p=1, temperature=0, concurrency=n,
+                                       cache=root, out=root/str(n))
                 r = mb.execute(items, args, False)
                 r["summary"] = mb.overview(r)
                 self.assertEqual(r["summary"]["load"]["batch_output_tokens"], 20 * n)
@@ -160,7 +161,8 @@ class MacBench(unittest.TestCase):
             root = Path(temp)
             args = SimpleNamespace(panel="screen", engine="a", settings="b", max_tokens=32, timeout=5,
                                    machine="test", base_revision="v1", pack="<b>pack", model=model,
-                                   url=address, effort="off", top_p=1, temperature=0, concurrency=2, out=root)
+                                   url=address, effort="off", top_p=1, temperature=0, concurrency=2,
+                                   cache=root, out=root)
             items = [{"id": "check", "area": "bbeh", "target": 1, "prompt": "unpublished prompt"}]
             r = mb.execute(items, args, True)
             r["summary"] = mb.overview(r)
@@ -186,6 +188,22 @@ class MacBench(unittest.TestCase):
             other["rows"].clear()
             with self.assertRaises(ValueError):
                 mb.validate(other)
+
+    def test_replay_rechecks_saved_answer_even_when_summary_matches(self):
+        items = [dict(id="number", area="bbeh", target=1, prompt="test")]
+        row = dict(id="number", finish="stop", answer="1", status="pass", seconds=.1)
+        run = {"schema": mb.VERSION, "panel": "screen", "pack": "test", "model": "test",
+               "panel_sha256": mb.digest(items), "config": {"smoke": False}, "wall_s": 1,
+               "rows": [row], "ids": ["number"], "areas": ["bbeh"]}
+        run["summary"] = mb.overview(run)
+        with tempfile.TemporaryDirectory() as temp, patch.object(mac_panels, "build", return_value=items):
+            root = Path(temp)
+            qc.write(root/"original.json", run)
+            mb.replay(root/"original.json", root)
+            row["answer"] = "2"
+            qc.write(root/"changed.json", run)
+            with self.assertRaisesRegex(ValueError, "Replay disagreed"):
+                mb.replay(root/"changed.json", root)
 
     def test_allowlisted_calls_only(self):
         def post(url, **kwargs):

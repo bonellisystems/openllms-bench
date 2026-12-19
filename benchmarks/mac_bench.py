@@ -143,24 +143,60 @@ def execute(items, opts, smoke):
     if opts.panel == "svg-load":
         run["background"] = background
     qc.write(opts.out / "generations" / (opts.panel + ".json"), run)
-    if opts.panel == "codeedit":
+    score(run, items, opts.cache)
+    if opts.panel in ("svg", "svg-load"):
+        run["items"] = items
+    return run
+
+
+def score(run, items, cache):
+    panel = run["panel"]
+    if panel == "codeedit":
         import mac_cad
         run["config"]["worker"] = mac_cad.build()
         run["config"]["scorer"] = panels.SOURCES["cad_iou"][1]
     start = time.perf_counter()
-    for item, row in zip(items, rows, strict=True):
-        if opts.panel == "codeedit":
+    for item, row in zip(items, run["rows"], strict=True):
+        if panel == "codeedit":
             pending = row["status"] == "pending"
-            result = mac_cad.grade(item, row["answer"] if pending else "", run["config"]["worker"], opts.cache)
+            result = mac_cad.grade(item, row["answer"] if pending else "", run["config"]["worker"], cache)
             if not pending:
                 result["status"] = row["status"]
             row.update(result)
         else:
-            grades.grade(opts.panel, item, row)
+            grades.grade(panel, item, row)
     run["grade_s"] = time.perf_counter() - start
-    if opts.panel in ("svg", "svg-load"):
-        run["items"] = items
-    return run
+
+
+def replay(path, cache):
+    """Re-evaluate deterministic saved responses, with fresh workers for generated code."""
+    original = qc.read(path)
+    validate(original)
+    panel = original["panel"]
+    if panel not in {"screen", "holdout", "ifbench", "ifbench-all", "benchcad", "benchcad-all",
+                     "livecode", "codeedit"}:
+        raise ValueError("Replay supports deterministic answer panels, LiveCodeBench and CodeEdit only")
+    items = panels.build(panel, cache)
+    if original["config"]["smoke"]:
+        items = items[:4 if panel == "screen" else 2]
+    if digest(items) != original["panel_sha256"] or [x["id"] for x in items] != original["ids"]:
+        raise ValueError("Replay prompt set changed")
+    if panel == "livecode" and original["config"]["worker"] != grades.PYTHON:
+        raise ValueError("LiveCodeBench worker changed")
+    fresh = {"config": dict(original["config"]), "panel": panel, "rows": []}
+    for item, row in zip(items, original["rows"], strict=True):
+        out = {key: row[key] for key in ("finish", "answer") if key in row}
+        out["status"] = grades.pending(item, out)
+        fresh["rows"].append(out)
+    score(fresh, items, cache)
+    if fresh["config"] != original["config"]:
+        raise ValueError("Grader changed since the original run")
+    fields = ("status", "strict", "loose", "cases", "first_failed_case", "ratio", "iou", "improvement")
+    changed = [a["id"] for a, b in zip(original["rows"], fresh["rows"], strict=True)
+               if any(a.get(k) != b.get(k) for k in fields)]
+    if changed:
+        raise ValueError(f"Replay disagreed on {len(changed)} rows: {changed}")
+    print(f"{panel} replay matched {len(items)}/{len(items)} rows")
 
 
 def save(dest, run):
@@ -297,7 +333,7 @@ def report(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "check", "run", "judge", "report"):
+    for name in ("prepare", "check", "run", "judge", "report", "replay"):
         cmd = subs.add_parser(name)
         if name != "report":
             cmd.add_argument("--cache", type=Path, default=Path("results/quant-cache"))
@@ -308,6 +344,8 @@ def main():
         if name in ("run", "judge"):
             cmd.add_argument("--url", default="http://127.0.0.1:8080/v1")
             cmd.add_argument("--concurrency", type=int, default=8)
+        if name == "replay":
+            cmd.add_argument("files", type=Path, nargs="+", help="Scored deterministic panel JSON files")
         if name == "judge":
             cmd.add_argument("run", type=Path)
             cmd.add_argument("--judge-model", required=True)
@@ -337,6 +375,10 @@ def main():
         return report(args)
     if args.command == "judge":
         return judge(args)
+    if args.command == "replay":
+        for path in args.files:
+            replay(path, args.cache)
+        return
     names = select(args.suite)
     if args.command == "run":
         if "svg-load" in names and args.concurrency < 8:
