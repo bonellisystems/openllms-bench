@@ -223,15 +223,9 @@ def replay(path, cache):
     print(f"{panel} replay matched {len(items)}/{len(items)} rows")
 
 
-def checksum(run):
-    # Detect accidental edits to answers, evidence or settings even when the
-    # totals still match. This is not an authenticity signature.
-    return digest({k: v for k, v in run.items() if k != "run_sha256"})
-
-
 def finalize(run):
     run["summary"] = overview(run)
-    run["run_sha256"] = checksum(run)
+    run["run_sha256"] = qc.checksum(run)
 
 
 def save(dest, run):
@@ -316,7 +310,7 @@ def validate(run):
     if any(not 0 <= row["seconds"] <= run["wall_s"] for row in run["rows"]):
         raise ValueError("Invalid task duration")
     verify_layout(run["panel"], run["config"]["smoke"], run["panel_sha256"], run["ids"], run["areas"])
-    if run.get("run_sha256") != checksum(run):
+    if run.get("run_sha256") != qc.checksum(run):
         raise ValueError("Saved run checksum mismatch")
     rows = run["rows"] + run.get("background", [])
     qc.check_model(rows)

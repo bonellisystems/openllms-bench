@@ -109,6 +109,12 @@ class QuantTests(unittest.TestCase):
             self.assertEqual(diff["candidate"]["outcomes"]["cut"], 1)
             self.assertTrue(diff["budget_failures"])
             self.assertEqual(diff["both_solved"]["candidate"]["output_tokens"], 20)
+            with self.assertRaisesRegex(ValueError, "fresh generations"):
+                qc.compare(ref, copy.deepcopy(ref))
+            altered = copy.deepcopy(cand)
+            altered["rows"][0]["output"] = 1
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                qc.compare(ref, altered)
             self.assertEqual(len(server.calls), 8)
             for endpoint, body in server.calls:
                 self.assertEqual(endpoint, "/v1/chat/completions")

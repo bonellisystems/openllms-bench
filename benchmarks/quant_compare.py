@@ -68,10 +68,15 @@ def parse_reply(data, max_tokens=None):
 
 
 def check_model(rows):
-    models = {row["served_model"] for row in rows if row.get("served_model") is not None}
-    if len(models) > 1 or any(not isinstance(m, str) or not m.strip() for m in models):
+    models = [row["served_model"] for row in rows if row.get("served_model") is not None]
+    if any(not isinstance(m, str) or not m.strip() for m in models) or len(set(models)) > 1:
         raise ValueError("Inconsistent model IDs in server replies")
-    return next(iter(models), None)
+    return models[0] if models else None
+
+
+def checksum(run):
+    # Detect accidental changes. A checksum cannot authenticate a run.
+    return digest({k: v for k, v in run.items() if k != "run_sha256"})
 
 
 def outcome(item, row):
@@ -129,13 +134,17 @@ async def run(items, args, *, classify=outcome):
         start = time.perf_counter()
         rows = await asyncio.gather(*(one(item) for item in items))
         wall = time.perf_counter() - start
-    return {"schema": VERSION, "panel": args.panel, "items": items, "config": config,
-            "pack": args.pack, "model": args.model, "started": timestamp, "wall_s": wall, "rows": rows}
+    result = {"schema": VERSION, "panel": args.panel, "items": items, "config": config,
+              "pack": args.pack, "model": args.model, "started": timestamp, "wall_s": wall, "rows": rows}
+    result["run_sha256"] = checksum(result)
+    return result
 
 
 def validate_run(result):
     if result["schema"] != VERSION:
         raise ValueError("Wrong scoring version")
+    if result.get("run_sha256") != checksum(result):
+        raise ValueError("Saved run checksum mismatch")
     validate_panel(result["panel"], result["items"])
     check_model(result["rows"])
     if not math.isfinite(result["wall_s"]) or result["wall_s"] <= 0:
@@ -203,6 +212,8 @@ def paired(pairs):
 def compare(ref, cand):
     for result in (ref, cand):
         validate_run(result)
+    if ref["run_sha256"] == cand["run_sha256"]:
+        raise ValueError("A repeat requires fresh generations")
     if ref["panel"] != cand["panel"] or ref["config"] != cand["config"]:
         raise ValueError("Panel or controlled settings differ. Keep cross-stack results separate.")
     pairs = list(zip(ref["rows"], cand["rows"], strict=True))
@@ -297,9 +308,12 @@ def main():
         validate_panel(args.panel, spec["items"])
         result = asyncio.run(run(spec["items"], args))
         write(args.out, result)
+        validate_run(result)
         print(json.dumps(summary(result), indent=2))
         if any(r["status"] == "error" for r in result["rows"]):
             parser.error(f"Infrastructure or response errors saved in {args.out}")
+        if all(r["status"] == "timeout" for r in result["rows"]):
+            parser.error(f"All requests timed out. Inspect {args.out}")
     else:
         ref, cand = read(args.reference), read(args.candidate)
         report = compare(ref, cand)
