@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Run and compare matched, bounded local /v1 panels. See docs/quantization.md."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import collections
+import json
+import math
+import os
+import statistics
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+
+from quant_panels import VERSION, digest, grade, prepare
+
+# Freeze the complete selection, order, prompts and answer keys across machines.
+PANELS = {
+    "screen": "bf678aea33fb6ca20719f8de9e96c246b8cb6fd9332e4bf7dc9f7feb047da4f9",
+    "holdout": "f8e5f94802982763801fc896940445d07a9c568393a5ac9c4a41cbb1694a74bd",
+    "svg": "2612c9033a53e770cc665e70b5ab56bff107eb6295a8ad3358fe4403465307e6",
+}
+
+
+def validate_panel(panel, items):
+    if panel not in PANELS or digest(items) != PANELS[panel]:
+        raise ValueError("Unrecognized or modified panel. Regenerate with prepare.")
+
+
+def tokens(usage, name):
+    value = usage.get(name)
+    return value if type(value) is int and value >= 0 else None
+
+
+def parse_reply(data):
+    choices = data["choices"]
+    if len(choices) != 1:
+        raise ValueError("Expected exactly one choice")
+    choice = choices[0]
+    finish = choice["finish_reason"]
+    content = choice["message"].get("content")
+    if content is None:
+        content = ""
+    if not isinstance(content, str) or finish not in ("stop", "length", "max_tokens", "content_filter"):
+        raise ValueError("Unsupported reply")
+    usage = data.get("usage") or {}
+    details = usage.get("completion_tokens_details") or {}
+    return {"finish": finish, "answer": content,
+            "input": tokens(usage, "prompt_tokens"), "output": tokens(usage, "completion_tokens"),
+            "reasoning": tokens(details, "reasoning_tokens")}
+
+
+def outcome(item, row):
+    finish = row["finish"]
+    if finish == "stop":
+        return grade(item, row["answer"])
+    if finish in ("length", "max_tokens"):
+        return "cut"
+    if finish in ("content_filter", "timeout", "error"):
+        return finish
+    raise ValueError("Unknown finish reason")
+
+
+async def run(items, args):
+    payload = {"temperature": args.temperature, "top_p": args.top_p,
+               "max_tokens": args.max_tokens, "stream": False}
+    if args.effort != "default":
+        payload["reasoning_effort"] = "none" if args.effort == "off" else args.effort
+        payload["chat_template_kwargs"] = {"enable_thinking": args.effort != "off"}
+    base = args.url.rstrip("/")
+    url = base + ("" if base.endswith("/v1") else "/v1") + "/chat/completions"
+    config = {"base_revision": args.base_revision, "engine": args.engine, "machine": args.machine,
+              "settings": args.settings, "concurrency": args.concurrency, "timeout_s": args.timeout,
+              "request": payload}
+    limit = asyncio.Semaphore(args.concurrency)
+    headers = {"Authorization": "Bearer " + os.environ.get("OPENLLMS_API_KEY", "local")}
+    limits = httpx.Limits(max_connections=args.concurrency, max_keepalive_connections=args.concurrency)
+
+    async def one(item):
+        body = dict(payload, model=args.model, messages=[{"role": "user", "content": item["prompt"]}])
+        async with limit:
+            start = time.perf_counter()
+            try:
+                async with asyncio.timeout(args.timeout):
+                    response = await client.post(url, json=body)
+                    response.raise_for_status()
+                    row = parse_reply(response.json())
+            except (TimeoutError, httpx.TimeoutException):
+                row = {"finish": "timeout"}
+            except httpx.HTTPStatusError as exc:
+                row = {"finish": "error", "error": f"HTTP {exc.response.status_code}"}
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+                row = {"finish": "error", "error": type(exc).__name__}
+            row.update(id=item["id"], seconds=time.perf_counter() - start)
+            row["status"] = outcome(item, row)
+            return row
+
+    async with httpx.AsyncClient(headers=headers, timeout=args.timeout, limits=limits, trust_env=False) as client:
+        timestamp = datetime.now(timezone.utc).isoformat()
+        start = time.perf_counter()
+        rows = await asyncio.gather(*(one(item) for item in items))
+        wall = time.perf_counter() - start
+    return {"schema": VERSION, "panel": args.panel, "items": items, "config": config,
+            "pack": args.pack, "model": args.model, "started": timestamp, "wall_s": wall, "rows": rows}
+
+
+def validate_run(result):
+    if result["schema"] != VERSION:
+        raise ValueError("Wrong scoring version")
+    validate_panel(result["panel"], result["items"])
+    if not math.isfinite(result["wall_s"]) or result["wall_s"] <= 0:
+        raise ValueError("Invalid run duration")
+    for item, row in zip(result["items"], result["rows"], strict=True):
+        if item["id"] != row["id"] or outcome(item, row) != row["status"]:
+            raise ValueError("Item order or score does not match the saved response")
+        if not math.isfinite(row["seconds"]) or not 0 <= row["seconds"] <= result["wall_s"]:
+            raise ValueError("Invalid request duration")
+
+
+def total(rows, key):
+    if not rows or any(tokens(row, key) is None for row in rows):
+        return None
+    return sum(row[key] for row in rows)
+
+
+def summary(result):
+    rows, wall = result["rows"], result["wall_s"]
+    counts = collections.Counter(row["status"] for row in rows)
+    output = total(rows, "output")
+    times = sorted(row["seconds"] for row in rows)
+    metrics = {"pack": result["pack"], "model": result["model"], "attempts": len(rows),
+               "outcomes": dict(counts), "wall_s": round(wall, 3),
+               "median_s": round(statistics.median(times), 3),
+               "p95_s": round(times[math.ceil(len(rows) * 0.95) - 1], 3),
+               "input_tokens": total(rows, "input"), "output_tokens": output,
+               "reasoning_tokens": total(rows, "reasoning"),
+               "wall_output_tps": round(output / wall, 2) if output is not None else None}
+    if result["panel"] != "svg":
+        n = counts["pass"]
+        metrics.update(solved=n, solved_per_hour=round(n * 3600 / wall, 2),
+                       output_per_solve=round(output / n, 2) if output is not None and n else None)
+    return metrics
+
+
+def loss_upper(n, losses):
+    """One-sided 95% Clopper-Pearson upper limit for the fraction lost (iid model)."""
+    if losses == n:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(50):
+        p = (lo + hi) / 2
+        cdf = sum(math.comb(n, i) * p**i * (1 - p)**(n - i) for i in range(losses + 1))
+        if cdf < 0.05:
+            hi = p
+        else:
+            lo = p
+    return hi
+
+
+def paired(pairs):
+    gains = sum(x["status"] != "pass" and y["status"] == "pass" for x, y in pairs)
+    losses = sum(x["status"] == "pass" and y["status"] != "pass" for x, y in pairs)
+    n, d = len(pairs), gains + losses
+    # Exact two-sided McNemar test, conditional on the observed discordances.
+    p = min(1.0, 2 * sum(math.comb(d, k) for k in range(min(gains, losses) + 1)) / 2**d)
+    a, b = (sum(r[i]["status"] == "pass" for r in pairs) for i in (0, 1))
+    return {"n": n, "reference_pass": a, "candidate_pass": b, "both_pass": a - losses,
+            "neither_pass": n - a - gains, "gains": gains, "losses": losses,
+            "delta_pp": 100 * (b - a) / n, "exact_mcnemar_p": p,
+            "loss_rate_upper95_pct_iid": 100 * loss_upper(n, losses)}
+
+
+def compare(ref, cand):
+    for result in (ref, cand):
+        validate_run(result)
+    if ref["panel"] != cand["panel"] or ref["config"] != cand["config"]:
+        raise ValueError("Panel or controlled settings differ. Keep cross-stack results separate.")
+    pairs = list(zip(ref["rows"], cand["rows"], strict=True))
+    report = {"panel": ref["panel"], "panel_sha256": PANELS[ref["panel"]], "config": ref["config"],
+              "reference": summary(ref), "candidate": summary(cand)}
+    if any(row["status"] == "error" for pair in pairs for row in pair):
+        raise ValueError("Infrastructure or response errors. Inspect run files and repeat the full panel.")
+    if ref["panel"] == "svg":
+        return report
+    areas = collections.defaultdict(list)
+    shared = []
+    changes = {}
+    for item, (x, y) in zip(ref["items"], pairs, strict=True):
+        areas[item["area"]].append((x, y))
+        if x["status"] == y["status"] == "pass":
+            shared.append((x, y))
+        if x["status"] != y["status"]:
+            changes[x["id"]] = [x["status"], y["status"]]
+    report.update(overall=paired(pairs), by_area={k: paired(v) for k, v in areas.items()},
+                  changes=changes, both_solved={"n": len(shared)})
+    for i, name in enumerate(("reference", "candidate")):
+        rows = [pair[i] for pair in shared]
+        report["both_solved"][name] = {
+            "output_tokens": total(rows, "output"),
+            "median_s": round(statistics.median(r["seconds"] for r in rows), 3) if rows else None}
+    report["budget_failures"] = any(row["status"] in {"cut", "timeout"} for pair in pairs for row in pair)
+    return report
+
+
+def read(path):
+    return json.loads(path.read_text("utf-8"))
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as out:
+        json.dump(data, out, indent=2, allow_nan=False)
+        out.write("\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    prep = sub.add_parser("prepare")
+    prep.add_argument("panel", choices=PANELS)
+    prep.add_argument("--cache", type=Path, default=Path("results/quant-cache"))
+    prep.add_argument("--out", type=Path, required=True)
+    run_cmd = sub.add_parser("run")
+    run_cmd.add_argument("manifest", type=Path)
+    for field in ("url", "model", "pack", "machine", "engine", "base-revision", "settings"):
+        run_cmd.add_argument("--" + field, required=True)
+    run_cmd.add_argument("--effort", default="default", help="default omits thinking controls")
+    run_cmd.add_argument("--temperature", type=float, default=0.0)
+    run_cmd.add_argument("--top-p", type=float, default=1.0)
+    run_cmd.add_argument("--timeout", type=int, default=120)
+    run_cmd.add_argument("--max-tokens", type=int, default=1024)
+    run_cmd.add_argument("--concurrency", type=int, default=8)
+    run_cmd.add_argument("--out", type=Path, required=True)
+    diff = sub.add_parser("compare")
+    diff.add_argument("reference", type=Path)
+    diff.add_argument("candidate", type=Path)
+    diff.add_argument("--out", type=Path)
+    diff.add_argument("--gallery", type=Path, help="Blind HTML sheet for the svg panel")
+    args = parser.parse_args()
+    if args.out and args.out.exists():
+        parser.error(f"Refusing to overwrite {args.out}")
+    if args.command == "prepare":
+        items = prepare(args.panel, args.cache)
+        validate_panel(args.panel, items)
+        write(args.out, {"schema": VERSION, "panel": args.panel, "items": items})
+        print(f"{args.panel} | {len(items)} items | {PANELS[args.panel]}")
+    elif args.command == "run":
+        if (min(args.timeout, args.max_tokens, args.concurrency) <= 0
+                or not 0 <= args.temperature <= 2 or not 0 < args.top_p <= 1):
+            parser.error("Invalid budget, sampling or concurrency")
+        spec = read(args.manifest)
+        if spec["schema"] != VERSION:
+            parser.error("Regenerate the panel for this version")
+        args.panel = spec["panel"]
+        validate_panel(args.panel, spec["items"])
+        result = asyncio.run(run(spec["items"], args))
+        write(args.out, result)
+        print(json.dumps(summary(result), indent=2))
+        if any(r["status"] == "error" for r in result["rows"]):
+            parser.error(f"Infrastructure or response errors saved in {args.out}")
+    else:
+        ref, cand = read(args.reference), read(args.candidate)
+        report = compare(ref, cand)
+        if args.gallery:
+            if ref["panel"] != "svg":
+                parser.error("Use --gallery only for the svg panel")
+            if args.out and args.out.resolve() == args.gallery.resolve():
+                parser.error("Use separate paths for --out and --gallery")
+            from quant_gallery import gallery
+            gallery(ref, cand, args.gallery)
+        if args.out:
+            write(args.out, report)
+        print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(str(exc)) from exc

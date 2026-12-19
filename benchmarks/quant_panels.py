@@ -1,0 +1,171 @@
+"""Frozen public data selections for the local quantization screen. See docs/quantization.md."""
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import re
+import urllib.request
+from pathlib import Path
+
+VERSION = "openllms-paired/1"
+# Original source files only. Do not publish the generated manifests or raw answers.
+SOURCES = {
+    "finqa": (
+        "https://raw.githubusercontent.com/czyssrs/FinQA/0f16e2867befa6840783e58be38c9efb9229d742/dataset/test.json",
+        "831dbfb2e785dbc227f895ce3f24046433467aec67b09db2bd6ac7692a8a30dc",
+    ),
+    "crux": (
+        "https://huggingface.co/datasets/cruxeval-org/cruxeval/resolve/b96af0450242eb4da433032b90998f25588a5d0f/test.jsonl",
+        "8368b81047dc5014e4caf5a2f97604eff7644e0ecd7415e3ceeb184bbc2e0c96",
+    ),
+    "science": (
+        "https://huggingface.co/datasets/m-a-p/SuperGPQA/resolve/4430d4458112c7d4497fdcf94d7cc223313d6acf/SuperGPQA-all.jsonl",
+        "28b998e70205ee95e540317b5adc06a06552a3961fb50b153df126b833f7a910",
+    ),
+    "bbeh": (
+        "https://raw.githubusercontent.com/google-deepmind/bbeh/80d12ca916b7158f22293fcf3144f4d3d854d4be/bbeh/mini/data.json",
+        "14e77b3d6be68faa008d268abf53b1f8d2420ffdd762504a304dafc3f8d43026",
+    ),
+}
+PANELS = {"screen": (0, 16), "holdout": (16, 80)}
+SVG_BRIEFS = {
+    "pelican": "A pelican riding a bicycle.",
+    "tandem": "Two kiwis riding a tandem bicycle uphill to the right. Two wheels, two saddles, "
+              "two cranksets, one connected frame. Both birds' feet touch pedals.",
+    "clock": "A station clock at 10:08:30, seen straight on. Draw all 12 numerals, 60 tick marks, "
+             "three distinct hands and a brass winding crown. Do not print the digital time.",
+    "map": "Draw a transit diagram. Red visits A, B, C, D in order. Blue visits E, B, F, G. "
+           "Green visits C, F, H. Each letter appears exactly once. Ring only transfer stations.",
+    "cutaway": "Isometric cutaway of a two-storey lighthouse with a continuous spiral stair, "
+               "one door at sea level, a keeper on the landing and a lantern casting a beam through fog.",
+    "plot": "Plot a grouped bar chart of completed jobs for April, May and June. "
+            "North has 8, 3, 6. South has 4, 7, 6. Include a zero baseline, values, "
+            "an accurate legend and a callout on the only tie.",
+    "knot": "Draw three interlocking rings in a triangular arrangement. Each pair crosses twice. "
+            "Alternate over and under at the crossings using clean gaps. Use three distinct colors.",
+    "reflection": "A red sailboat with one striped triangular sail and a small flag pointing left, "
+                  "its vertically mirrored reflection broken by ripples, and a moon behind the mast.",
+}
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def source(name: str, cache: Path):
+    url, checksum = SOURCES[name]
+    path = cache / checksum
+    if path.exists():
+        data = path.read_bytes()
+    else:
+        with urllib.request.urlopen(url, timeout=90) as response:
+            data = response.read()
+    if hashlib.sha256(data).hexdigest() != checksum:
+        raise ValueError(f"Source checksum mismatch for {name} at {path}")
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    if url.endswith("jsonl"):
+        return [json.loads(line) for line in data.splitlines() if line.strip()]
+    return json.loads(data)
+
+
+def examples(name: str, data):
+    if name == "finqa":
+        # One multi-step percentage question per filing. Require agreement between
+        # the annotated percentage and program result to within 0.0505 pp.
+        seen = set()
+        for x in data:
+            qa = x["qa"]
+            value, label = qa["exe_ans"], qa["answer"].strip()
+            filing = x["id"].rsplit("/", 1)[0]
+            if (filing in seen or "#" not in qa["program"] or type(value) is not float
+                    or re.search("decline|highest|differ|decrease|lost|depreciat|reduce", qa["question"].lower())
+                    or not re.fullmatch(r"-?\d+(\.\d+)?%", label)
+                    or abs(value - float(label[:-1]) / 100) > 0.000505):
+                continue
+            seen.add(filing)
+            table = [" | ".join(row) for row in x["table"]]
+            context = "\n".join(x["pre_text"] + table + x["post_text"])
+            yield x["id"], (context + "\n\n" + qa["question"] +
+                            "\nGive a signed decimal fraction to five decimal places (12% is 0.12000). "
+                            "For change use (new minus old) divided by old."), value
+    elif name == "crux":
+        for x in data:
+            # Only parse the checksum-pinned answer key. Never execute the supplied code.
+            answer = ast.literal_eval(x["output"])
+            if (len(x["code"]) < 140 or "set(" in x["code"]
+                    or type(answer) not in (int, str, list, bool)
+                    or json.loads(json.dumps(answer)) != answer):
+                continue
+            yield x["id"], (x["code"] + "\n\nWhat does f(" + x["input"] +
+                            ") return in Python 3? Encode the value as JSON. Quote strings."), answer
+    elif name == "science":
+        for x in data:
+            if x["difficulty"] != "hard" or x["field"] not in {"Physics", "Mechanics"}:
+                continue
+            choices = dict(zip("ABCDEFGHIJ", x["options"]))
+            if len(choices) != 10 or choices.get(x["answer_letter"]) != x["answer"]:
+                continue
+            opts = "\n".join(f"{k}. {v}" for k, v in choices.items())
+            yield x["uuid"], x["question"] + "\n" + opts + "\nGive one letter A-J.", x["answer_letter"]
+    elif name == "bbeh":
+        for i, x in enumerate(data["examples"]):
+            if re.fullmatch(r"-?\d+", str(x["target"])):
+                yield str(i), x["input"] + "\nGive one integer.", int(x["target"])
+
+
+def prepare(panel: str, cache: Path):
+    if panel == "svg":
+        return [{"id": f"svg/{k}", "area": "svg", "prompt": brief +
+                 "\nReturn only one standalone static SVG. Use a 960 by 720 viewBox, "
+                 "no external assets, scripts, embedded HTML or animation.", "target": None}
+                for k, brief in SVG_BRIEFS.items()]
+    start, end = PANELS[panel]
+    groups = []
+    for name in SOURCES:
+        rows = sorted(examples(name, source(name, cache)), key=lambda x: digest([name, x[0]]))
+        if len(rows) < end:
+            raise ValueError(f"Insufficient {name} items")
+        groups.append([{"id": f"{name}/{key}", "area": name, "target": answer,
+                        "prompt": prompt + "\nEnd with a single line FINAL: <answer>."}
+                       for key, prompt, answer in rows[start:end]])
+    return [item for block in zip(*groups, strict=True) for item in block]
+
+
+def grade(item, text):
+    """Grade one unambiguous final line. Keep formatting failures visible."""
+    area, target = item["area"], item["target"]
+    answer = text.strip()
+    if not answer:
+        return "empty"
+    if area == "svg":
+        return "review"
+    lines = answer.splitlines()
+    if len(lines) > 1 and not lines[-1].startswith("FINAL:"):
+        return "format"
+    if sum(line.strip().startswith("FINAL:") for line in lines) > 1:
+        return "format"
+    answer = lines[-1].removeprefix("FINAL:").strip()
+    if area == "science":
+        if not re.fullmatch("[A-Ja-j]", answer):
+            return "format"
+        passed = answer.upper() == target
+    elif area == "finqa":
+        if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", answer):
+            return "format"
+        passed = abs(float(answer) - target) <= 0.00001000001
+    elif area == "bbeh":
+        if not re.fullmatch(r"[+-]?\d{1,50}", answer):
+            return "format"
+        passed = int(answer) == target
+    elif area == "crux":
+        try:
+            # Compare canonical JSON to preserve string whitespace and distinguish true from 1.
+            passed = digest(json.loads(answer)) == digest(target)
+        except (ValueError, RecursionError):
+            return "format"
+    else:
+        raise ValueError(f"Unknown grader {area}")
+    return "pass" if passed else "wrong"
