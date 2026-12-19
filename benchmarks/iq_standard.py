@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 import random
 import re
@@ -51,6 +52,34 @@ from typing import Any
 # Ensure inspect_ai local sandbox finds `python` from the active venv first (do NOT resolve symlinks to /usr/bin!).
 _VENV_BIN = str(Path(os.path.abspath(sys.executable)).parent)
 os.environ["PATH"] = _VENV_BIN + os.pathsep + os.environ.get("PATH", "")
+
+_MACOS_FORK_SITE = str(Path(__file__).resolve().parent / "_macos_fork_site")
+
+
+def _configure_macos_fork() -> None:
+    """Force multiprocessing 'fork' on macOS for LiveBench AMPS_Hard & child workers.
+
+    macOS Python defaults to 'spawn', which crashes inside LiveBench's nested
+    `run_with_timeout.<locals>.wrapper` closure and silently grades 100%-correct
+    AMPS_Hard math answers as 0/N. Also prepends a tiny sitecustomize directory to
+    PYTHONPATH so any inspect_ai / subprocess Python workers inherit 'fork'.
+    """
+    if sys.platform != "darwin":
+        return
+    os.environ.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
+    try:
+        if multiprocessing.get_start_method(allow_none=True) != "fork":
+            multiprocessing.set_start_method("fork", force=True)
+    except RuntimeError:
+        pass
+    if Path(_MACOS_FORK_SITE).is_dir():
+        cur = os.environ.get("PYTHONPATH", "")
+        parts = [p for p in cur.split(os.pathsep) if p] if cur else []
+        if _MACOS_FORK_SITE not in parts:
+            os.environ["PYTHONPATH"] = os.pathsep.join([_MACOS_FORK_SITE, *parts])
+
+
+_configure_macos_fork()
 
 SCHEMA_VERSION_V1 = "openllms-iq-standard/1.0"
 SCHEMA_VERSION_V2 = "openllms-iq-standard/2.0"
@@ -179,6 +208,7 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
     empty_replies = 0
     truncations = 0
     token_limit_kills = 0
+    aborted_unknown = 0
     sample_errors = 0
     n_samples = 0
     non_cut_n = 0
@@ -204,8 +234,11 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
         lim = getattr(sample, "limit", None)
         is_lim_tok = lim is not None and str(getattr(lim, "type", "")) == "token"
         is_sr_trunc = sr in ("length", "max_tokens")
+        is_sr_abort = sr in ("unknown", "abort")
         if is_sr_trunc:
             truncations += 1
+        if is_sr_abort:
+            aborted_unknown += 1
         if is_lim_tok:
             token_limit_kills += 1
 
@@ -253,6 +286,7 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
         "truncated_n": cut_n,
         "truncated_correct": cut_ok,
         "server_truncations": truncations,
+        "aborted_or_unknown_stops": aborted_unknown,
         "harness_token_limit_kills": token_limit_kills,
     }
 
@@ -266,6 +300,7 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
         "dsml_leaks": dsml_leaks,
         "empty_replies": empty_replies,
         "truncations": truncations,
+        "aborted_unknown": aborted_unknown,
         "token_limit_kills": token_limit_kills,
         "forensics": forensics,
         "breakdown": breakdown,
@@ -354,6 +389,7 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
         }
 
     def build_livebench_spec(target_n: int) -> dict[str, Any]:
+        _configure_macos_fork()
         _ensure_nltk()
         try:
             from inspect_evals.livebench import livebench
@@ -600,7 +636,18 @@ def main() -> int:
     ap.add_argument("--top-p", type=float, default=None, help="Override top_p (None = server card default)")
     ap.add_argument("--max-tokens", type=int, default=8192, help="Max completion tokens per request")
     ap.add_argument("--apps-token-limit", type=int, default=32768, help="inspect_evals.apps output token_limit (default: 32768)")
-    ap.add_argument("--timeout", type=int, default=1800, help="Per-request HTTP timeout (s)")
+    ap.add_argument("--timeout", type=int, default=1800, help="Per-request / per-attempt HTTP timeout in seconds (default: 1800)")
+    ap.add_argument(
+        "--stream-idle-timeout",
+        type=int,
+        default=600,
+        help="Max silence (s) between SSE chunks while streaming before retrying (default: 600; 0 disables)",
+    )
+    ap.add_argument(
+        "--no-stream",
+        action="store_true",
+        help="Disable SSE streaming (default: stream=True so active thinking completions never trip idle read timeouts)",
+    )
     ap.add_argument("--api-key", default="local", help="API key (default: local)")
     ap.add_argument("--apps-n", type=int, default=30, help="APPS Competition sample count (default: 30)")
     ap.add_argument("--mmlu-n", type=int, default=200, help="MMLU-Pro stratified sample count (default: 200)")
@@ -768,11 +815,15 @@ def main() -> int:
         os.environ["LOCAL_BASE_URL"] = base_url
         os.environ["LOCAL_API_KEY"] = args.api_key
 
+        use_stream = not args.no_stream
         gen_kwargs: dict[str, Any] = {
             "max_connections": args.concurrency,
             "max_tokens": args.max_tokens,
             "timeout": args.timeout,
+            "attempt_timeout": args.timeout,
         }
+        if use_stream and args.stream_idle_timeout > 0:
+            gen_kwargs["stream_idle_timeout"] = min(args.stream_idle_timeout, args.timeout)
         if args.temperature is not None:
             gen_kwargs["temperature"] = args.temperature
         if args.top_p is not None:
@@ -784,6 +835,7 @@ def main() -> int:
             f"openai-api/local/{args.model}",
             base_url=base_url,
             api_key=args.api_key,
+            stream=use_stream,
             client_timeout=float(args.timeout),
             config=GenerateConfig(**gen_kwargs),
         )
@@ -946,6 +998,9 @@ def main() -> int:
             "temperature": args.temperature if args.temperature is not None else "server-default",
             "top_p": args.top_p if args.top_p is not None else "server-default",
             "max_tokens": args.max_tokens,
+            "timeout_s": args.timeout,
+            "stream": not args.no_stream,
+            "stream_idle_timeout_s": args.stream_idle_timeout if not args.no_stream else None,
         },
         "summary": {
             "composite_index": composite,
