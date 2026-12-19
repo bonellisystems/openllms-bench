@@ -4,6 +4,8 @@ Use this when choosing between packs of the **same checkpoint**. Start with the 
 
 ## The first experiment
 
+Use fresh `openllms-paired/3` manifests and run files. The [second audit](mac-audit-2.md) replaced eight ambiguous BBEH items while preserving the 64/256 split. The runner checks saved timings and answers against a checksum and rejects a comparison of a run with its own copy.
+
 Start on **one machine that fits both packs**, using one server build. For Qwen, first compare a single stock-depth reference against one candidate on a Spark or the Mac. For DeepSeek, keep the 1214 revision fixed on the four Sparks or the Mac. Establish reference-versus-reference variability first. Repeat the reference after testing the candidate to catch drift. When machines or engines change, label the result as a system comparison.
 
 | Stage | What to run per pack | Question answered |

@@ -2,7 +2,7 @@
 
 Use the same serving process, base checkpoint, prompt template and budget for each pack. The [runner](../benchmarks/mac_bench.py) talks to an already loaded OpenAI-compatible endpoint. It leaves model loading, cache policy and server settings under your control. Keep results under the ignored `results/` directory.
 
-**Use fresh results for scoring version 2.** The [preflight audit](mac-audit.md) changed nine science questions, CAD grading, batch validation and SLO measurements. Keep older measurements for history. Re-run both sides on the same checkout before drawing conclusions.
+**Use fresh results for scoring version 3.** The [second audit](mac-audit-2.md) changed two screen questions, six holdout questions and four EnterpriseOps workflows. It also changed the factual judge controls and streaming checks. Regenerate both sides on the same checkout. Keep earlier results for history.
 
 ## Start with ten requests
 
@@ -78,7 +78,7 @@ For several candidates, append additional run directories before `--out`. Every 
 | `terminal` | 3 | [Terminal-Bench 4.1](https://github.com/harbor-framework/terminal-bench/tree/v4.1.0) cargo dispatch, musical harmony and production planning |
 | `all` | 456 | Core, holdout, SVG and all five Docker panels using the five-task science selection. One answer per prompt or one agent trial per task. |
 
-Comma-separated names combine panels. `all` is the standard local selection. The expanded `-all` datasets overlap their smaller selections. Keep those runs separate. The public tasks, custom budgets and local graders yield an OpenLLMs profile. Artificial Analysis scores use other splits and protocols. See the [crosswalk](open-evaluations.md) for coverage and access limits.
+Comma-separated names combine panels. Use the same order for every pack. The runner rejects overlapping selections such as `core,ifbench-all` and `science-one,science`. The public tasks, custom budgets and local graders yield an OpenLLMs profile. Artificial Analysis scores use other splits and protocols. See the [crosswalk](open-evaluations.md) for coverage and access limits.
 
 ## Judge factual answers
 
@@ -93,6 +93,8 @@ open "$D/factual/index.html"
 ```
 
 The public grader prompt requests one label. Correct earns +1, wrong −1, partial or abstained 0. The net percentage requires a label for every attempt. Cuts, empty, filtered or timed-out replies count as misses on the fixed-budget pass rate and suppress the net score. Malformed matcher replies block publication of that panel. Review changed labels against the answer key before citing a close result.
+
+Every judging batch includes four additional prompts with known labels, one per category. They count toward judge time only. A failed control stops grading and preserves the original answers. Check the matcher, template and reasoning mode before retrying. Use the same fixed matcher on both packs. Two grading passes over one set of answers share a batch ID and cannot stand in for two generations.
 
 ## Run code, tools and scientific tasks
 
@@ -115,7 +117,7 @@ open "$D/work/index.html"
 
 - LiveCodeBench checks a known solution, a wrong program and a syntax error. Expected answers stay outside the worker. A single wrong case fails the task.
 - CodeEdit exports the submitted program to STEP, then opens the solid in a second container with the hidden target. It uses the [upstream voxel grader](https://github.com/BenchCAD/BenchCAD-main/blob/83883c84424389e3f83bdb6c422286335f813088/benchcad_core/scoring/iou.py) and CadQuery 2.8.0. The runner builds the unchanged program with the same image to measure baseline overlap and retains the dataset value for inspection. The main continuous score is mean normalized improvement in voxel overlap. The local binary pass threshold is 95% improvement. Invalid geometry scores zero. Each of ten tasks must pass with the reference program and earn zero improvement without changes.
-- EnterpriseOps checks tool discovery and rejects a passing initial database. The Helios calendar control replays four writes and requires five passing SQL checks. For task `3906a767` the local verifier formats two timestamps using the database's space separator and six fractional digits. The requested times are unchanged. The state checks cannot establish the absence of every possible side effect.
+- EnterpriseOps checks tool discovery and rejects a passing initial database on each task. Preflight performs [known writes](../benchmarks/mac_ops_controls.py) on all 12 disposable databases and requires all 44 SQL checks to pass. For task `3906a767` the local verifier formats two timestamps using the database's space separator and six fractional digits. The state checks cannot establish the absence of every possible side effect.
 - Terminal tasks require both an unchanged workspace scoring 0 and the supplied solution scoring 1 in `check`. The agent sees the offline workspace. A separate verifier receives only declared files. The music task has two Python packages preinstalled for offline use.
 - The server must support native tool calls for agent panels. Agents run serially, up to 24 model turns and 900 seconds per task by default. Each shell command has up to 60 seconds on Terminal-Bench and 300 seconds on the science panel, subject to the remaining task budget. For compute-heavy science, compare a separate pair with `--suite science --timeout 3600 --max-tokens 4096`. Record any limit hits.
 
@@ -145,7 +147,7 @@ LiveCodeBench and CodeEdit launch fresh Docker containers for the saved submissi
 
 ## Test drawings under load
 
-First find the passing concurrency for each pack with the [concurrency ladder](../benchmarks/bench_concurrency.py). Use the lower passing value for a controlled comparison. Repeat at each pack's own ceiling for capacity planning. Monitor the [Apple thermal checks](../thermal/macos_apple_silicon/) separately.
+First find the passing concurrency for each pack with the [concurrency ladder](../benchmarks/bench_concurrency.py). Check `cliff_concurrency` for the first failing level. If `passed_above_failure` contains later passes, repeat the disputed levels before treating the maximum as stable. Use the lower confirmed passing value for a controlled comparison. Repeat at each pack's own ceiling for capacity planning. Monitor the [Apple thermal checks](../thermal/macos_apple_silicon/) separately.
 
 The standalone `svg-load` panel places eight fixed visual briefs at evenly spaced positions within one concurrent batch. Other streams draw color variants of those briefs. The ballot compares just the eight fixed prompts. The load table includes **every** stream. A large batch can consume substantial memory and time. Use 16 as a pipeline check, then replace it with the measured level. Each batch must have at least eight streams.
 

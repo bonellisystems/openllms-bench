@@ -1,5 +1,7 @@
 # Mac benchmark audit · December 19, 2026
 
+Historical version 2 findings. The [second audit](mac-audit-2.md) supersedes this decision and describes the current scoring version.
+
 **Decision — ready for a local calibration run.** Keep production comparisons on hold until a reference-versus-reference run shows how much the actual server varies. All inference during this audit used synthetic replies on loopback. No model weights, Mac or DGX endpoints were exercised. The controls used Python 3.12 on Windows and local Linux Docker workers.
 
 Use [the Mac runbook](mac-studio.md) with `openllms-mac/2`, `openllms-paired/2` and concurrency ladder 2.1. Regenerate both sides from the same revision. The original 456-task count is preserved. Exact prompts, keys, thresholds and timing conventions changed.
