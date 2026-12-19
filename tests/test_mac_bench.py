@@ -136,7 +136,7 @@ class MacBench(unittest.TestCase):
                                        url=address, effort="off", top_p=1, temperature=0, concurrency=n,
                                        cache=root, out=root/str(n))
                 r = mb.execute(items, args, False)
-                r["summary"] = mb.overview(r)
+                mb.finalize(r)
                 self.assertEqual(r["summary"]["load"]["batch_output_tokens"], 20 * n)
                 self.assertEqual([row["id"] for row in r["rows"]], [item["id"] for item in items])
                 self.assertTrue(all(row["answer"] == "<svg/>" for row in r["rows"]))
@@ -149,6 +149,7 @@ class MacBench(unittest.TestCase):
             self.assertTrue((root/"report/blind-1.html").exists())
             self.assertIn("p95 TTFT", (root/"report/index.html").read_text("utf8"))
 
+    @patch.dict(mac_panels.LAYOUTS)
     def test_matched_report(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
         server.calls = []
@@ -164,12 +165,14 @@ class MacBench(unittest.TestCase):
                                    url=address, effort="off", top_p=1, temperature=0, concurrency=2,
                                    cache=root, out=root)
             items = [{"id": "check", "area": "bbeh", "target": 1, "prompt": "unpublished prompt"}]
-            r = mb.execute(items, args, True)
-            r["summary"] = mb.overview(r)
+            r = mb.execute(items, args, False)
+            mac_panels.LAYOUTS["screen"] = mb.digest([mb.digest(items), ["check"], ["bbeh"]])
+            mb.finalize(r)
             self.assertEqual(r["summary"]["solved"], 1)
             self.assertNotIn("target", json.dumps(server.calls))
             other = copy.deepcopy(r)
             other["config"]["base_revision"] = "v2"
+            mb.finalize(other)
             with self.assertRaises(ValueError):
                 mb.compare(r, other)
             self.assertEqual(mb.compare(r, other, True)["overall"]["both_pass"], 1)
@@ -180,6 +183,7 @@ class MacBench(unittest.TestCase):
             self.assertNotIn("unpublished prompt", page)
             self.assertIn("&lt;b&gt;pack", page)
             other["config"]["concurrency"] = 1
+            mb.finalize(other)
             with self.assertRaises(ValueError):
                 mb.compare(r, other, True)
             other["rows"][0]["seconds"] = -1
@@ -189,18 +193,21 @@ class MacBench(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mb.validate(other)
 
+    @patch.dict(mac_panels.LAYOUTS)
     def test_replay_rechecks_saved_answer_even_when_summary_matches(self):
         items = [dict(id="number", area="bbeh", target=1, prompt="test")]
         row = dict(id="number", finish="stop", answer="1", status="pass", seconds=.1)
         run = {"schema": mb.VERSION, "panel": "screen", "pack": "test", "model": "test",
                "panel_sha256": mb.digest(items), "config": {"smoke": False}, "wall_s": 1,
                "rows": [row], "ids": ["number"], "areas": ["bbeh"]}
-        run["summary"] = mb.overview(run)
+        mac_panels.LAYOUTS["screen"] = mb.digest([mb.digest(items), ["number"], ["bbeh"]])
+        mb.finalize(run)
         with tempfile.TemporaryDirectory() as temp, patch.object(mac_panels, "build", return_value=items):
             root = Path(temp)
             qc.write(root/"original.json", run)
             mb.replay(root/"original.json", root)
             row["answer"] = "2"
+            mb.finalize(run)
             qc.write(root/"changed.json", run)
             with self.assertRaisesRegex(ValueError, "Replay disagreed"):
                 mb.replay(root/"changed.json", root)

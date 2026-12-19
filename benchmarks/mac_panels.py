@@ -225,6 +225,32 @@ PANEL_DIGESTS = {
 }
 
 
+# Offline reports cannot rely on access to the dataset cache. Verify the full
+# panel digest together with the expected ordered IDs and area assignments.
+LAYOUTS = {
+    "smoke-screen": "e47f29ba5961ccbd0f0209616fe58890de1a1128c4c9753b33b0fc3009ee4cd6",
+    "screen": "24ca0314dcec3a64f9aaf643fdb1ebebf5b28f9b7500af53d6f35d58d5b82e0b",
+    "holdout": "05623ab156c963dd67ff4d98bc3999e369c66d0eeb301120da0dd1614afab170",
+    "svg": "53f95b59973d76b288624c6069ea34ad7bbc0494662b9d36160ba511d72b56ce",
+    "smoke-ifbench": "92dc07c55a1d1736e5e17d8b61db4a1937fdba410f2034440f506f37d69cfcc6",
+    "ifbench": "f66799619d24029c2791a7bdcfd1129305658d4990bcd4d0c158a633620c00ed",
+    "ifbench-all": "b7fb6ff5b3198b9717d536c2eeb6260dda0a15f527736005f792d67bf9cf000c",
+    "smoke-omniscience": "91ff16432b4d6230f7642e94d60bef29f6f4b1f77dc6fabd7e0e9e8966212ccd",
+    "omniscience": "e67c3797640cad47eee0250dd6c6dd8fdf4ec86893bf9512396c6db7d4c3a446",
+    "omniscience-all": "7ff89e737e4201b287717abde32c17ee8c049da0e17f335beb67c5a6be1fd4d5",
+    "smoke-benchcad": "dbbebb4fbde79d1293efd34b24de8d34054572357ea26477a86da53223409593",
+    "benchcad": "c30c2ec4e172a4a2a3df3d3352e9b722412a0157cd052bd2398dbd626e23b648",
+    "benchcad-all": "bcec863c8b4a3442d12fe101a00ff1b270b6e4232cf56a713e287be91bac409a",
+    "livecode": "2b6836f613d85af8dd8c566615f53afa1af57ffad020dbcac8b1ef6730c183e1",
+    "enterprise": "4b2b87b04adb6fc08065d555faec8fbaa3ce5d21f280fdbe253252ea55fd6ac6",
+    "codeedit": "3bf3a454f2808a28657de5ec179ccc4140fd6f23f69760ee4e3d2d1e7f7eeaf2",
+    "terminal": "8a878cbe27ec6b795ab08049543424b33047f9f70c951467f14b709b467ca985",
+    "science": "3ca1491948d926afd7bc4ba910bd56d64715366cbf8ce2965731f08fb7a8c606",
+    "science-one": "3552d9375e81f62f80af7d3f31ac174bd5d822ea1f6caaf152e0cf740accaf64",
+    "svg-load": "53f95b59973d76b288624c6069ea34ad7bbc0494662b9d36160ba511d72b56ce",
+}
+
+
 def build(panel, cache):
     if panel in qc.PANELS:
         items = qp.prepare(panel, cache)

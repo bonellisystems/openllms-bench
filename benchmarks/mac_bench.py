@@ -42,17 +42,27 @@ def select(suite):
         raise ValueError("Duplicate panels in suite")
     if "svg-load" in names and len(names) != 1:
         raise ValueError("Run svg-load as a standalone batch")
+    if "smoke" in suite.split(",") and suite != "smoke":
+        raise ValueError("Run smoke by itself")
     return names
 
 
 def prepare(panel, args):
     if panel in TERMINAL:
         import mac_terminal
-        return mac_terminal.prepare(panel, args.cache)
-    items = panels.build("svg" if panel == "svg-load" else panel, args.cache)
-    if "smoke" in args.suite.split(",") and panel in CORE:
+        items = mac_terminal.prepare(panel, args.cache)
+    else:
+        items = panels.build("svg" if panel == "svg-load" else panel, args.cache)
+    if args.suite == "smoke":
         items = items[:4 if panel == "screen" else 2]
+    verify_layout(panel, args.suite == "smoke", digest(items), [i["id"] for i in items], [i["area"] for i in items])
     return items
+
+
+def verify_layout(panel, smoke, sha, ids, areas):
+    key = ("smoke-" if smoke else "") + panel
+    if panels.LAYOUTS.get(key) != digest([sha, ids, areas]):
+        raise ValueError(f"Unrecognized question set, order or areas for {key}")
 
 
 def options(args, panel):
@@ -92,7 +102,7 @@ def overview(run):
             summary.pop(key, None)
         summary.update(state="review", load=mac_load.metrics(run))
         return summary
-    failed = any(k in counts for k in ("error", "pending"))
+    failed = any(k in counts for k in ("error", "pending")) or counts.get("timeout") == len(rows)
     if failed or name == "svg" or "review" in counts or (name.startswith("omniscience") and "judge" not in run):
         for key in ("solved", "solved_per_hour", "output_per_solve"):
             summary.pop(key, None)
@@ -199,8 +209,19 @@ def replay(path, cache):
     print(f"{panel} replay matched {len(items)}/{len(items)} rows")
 
 
-def save(dest, run):
+def checksum(run):
+    # Detect accidental edits to answers, evidence or settings even when the
+    # totals still match. This is not an authenticity signature.
+    return digest({k: v for k, v in run.items() if k != "run_sha256"})
+
+
+def finalize(run):
     run["summary"] = overview(run)
+    run["run_sha256"] = checksum(run)
+
+
+def save(dest, run):
+    finalize(run)
     qc.write(dest / (run["panel"] + ".json"), run)
     print(run["panel"], json.dumps(run["summary"], ensure_ascii=False), flush=True)
 
@@ -212,6 +233,11 @@ def validate(run):
         raise ValueError("Invalid area count or duration")
     if any(not 0 <= row["seconds"] <= run["wall_s"] for row in run["rows"]):
         raise ValueError("Invalid task duration")
+    verify_layout(run["panel"], run["config"]["smoke"], run["panel_sha256"], run["ids"], run["areas"])
+    if run.get("run_sha256") != checksum(run):
+        raise ValueError("Saved run checksum mismatch")
+    if run["panel"] in {"svg", "svg-load"} and digest(run["items"]) != run["panel_sha256"]:
+        raise ValueError("Changed drawing briefs")
     if not run["rows"] or len(set(run["ids"])) != len(run["rows"]) or run["summary"] != overview(run):
         raise ValueError("Invalid or stale results")
     if run["summary"]["state"] == "invalid":
@@ -238,6 +264,8 @@ def compare(a, b, cross=False, sweep=False):
     pairs = list(zip(a["rows"], b["rows"], strict=True))
     if any(x.get("images") != y.get("images") for x, y in pairs):
         raise ValueError("Different terminal task images")
+    if a["config"]["smoke"]:
+        return {"state": "smoke"}
     if a["summary"]["state"] != "scored" or b["summary"]["state"] != "scored":
         return {"state": "review"}
     if len(pairs) > 1000:
@@ -291,12 +319,18 @@ def report(args):
     import mac_report
     sweep = getattr(args, "load_sweep", False)
     runs = []
+    seen = set()
     for folder in args.runs:
         batch = {}
         for f in sorted(folder.glob("*.json")):
             run = qc.read(f)
+            if str(run.get("schema", "")).startswith("openllms-mac/") and run["schema"] != VERSION:
+                raise ValueError(f"Different scoring version in {f}. Regenerate the runs together.")
             if run.get("schema") == VERSION:
                 validate(run)
+                if run["run_sha256"] in seen:
+                    raise ValueError(f"Duplicate run in {f}. A repeat requires fresh generations.")
+                seen.add(run["run_sha256"])
                 if run["panel"] in batch:
                     raise ValueError("Duplicate panel")
                 batch[run["panel"]] = run
