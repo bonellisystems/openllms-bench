@@ -48,6 +48,26 @@ class SyntheticServices(unittest.TestCase):
                                 lambda *_: self.fail("Tool ran before batch validation"))
                 self.assertEqual(row["status"], "format")
 
+    def test_invalid_arguments_block_the_batch_and_allow_a_retry(self):
+        for bad in ("{", "[]", '{"n": NaN}', '{"a": 1, "a": 2}'):
+            with self.subTest(bad=bad):
+                msg = {"tool_calls": [
+                    {"id": str(i), "function": {"name": "write", "arguments": args}}
+                    for i, args in enumerate(("{}", bad))]}
+
+                def post(*a, **kw):
+                    first = len(kw["json"]["messages"]) == 2
+                    choice = dict(message=msg if first else {"content": "done"},
+                                  finish_reason="tool_calls" if first else "stop")
+                    return httpx.Response(200, request=httpx.Request("POST", "http://invalid.local"),
+                                          json={"choices": [choice]})
+                row = ops.agent(dict(id="1", prompt="", system=""), SimpleNamespace(post=post),
+                                SimpleNamespace(timeout=10, model="m", url=""), {},
+                                [{"function": {"name": "write"}}],
+                                lambda *_: self.fail("Partial tool batch executed"))
+                self.assertEqual(row["turns"], 2)
+                self.assertEqual([m["tool_call_id"] for m in row["transcript"] if "tool_call_id" in m], ["0", "1"])
+
     def test_pop_request_applies_to_enabled_seed(self):
         cache = Path("results/quant-cache")
         if not all((cache / mp.SOURCES[key][1]).exists()

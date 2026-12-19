@@ -151,6 +151,29 @@ def valid_calls(calls):
     return True
 
 
+def parse_batch(calls, tools):
+    """Reject an incoherent batch before dispatching any write."""
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate tool argument")
+        return fields
+
+    allowed = {t["function"]["name"] for t in tools}
+    batch = []
+    for call in calls:
+        fn = call["function"]
+        try:
+            arguments = json.loads(fn["arguments"], object_pairs_hook=unique_fields)
+            json.dumps(arguments, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if not isinstance(arguments, dict) or fn["name"] not in allowed:
+            return None
+        batch.append((fn["name"], arguments))
+    return batch
+
+
 def agent(item, client, args, payload, tools, invoke):
     messages = [{"role": "system", "content": item["system"]}, {"role": "user", "content": item["prompt"]}]
     counts = {"input": 0, "output": 0, "reasoning": 0}
@@ -195,20 +218,16 @@ def agent(item, client, args, payload, tools, invoke):
         if not calls:
             status = "finished" if choice["finish_reason"] == "stop" else "format"
             break
-        for call in calls:
+        batch = parse_batch(calls, tools)
+        for i, call in enumerate(calls):
             remaining = args.timeout - (time.perf_counter() - start)
             if remaining <= 0:
                 status = "timeout"
                 break
-            fn = call["function"]
-            try:
-                arguments = json.loads(fn["arguments"])
-            except (TypeError, ValueError, RecursionError):
-                arguments = None
-            key = fn["name"]
-            if not isinstance(arguments, dict) or key not in {tool["function"]["name"] for tool in tools}:
-                result = {"error": "Invalid tool or arguments"}
+            if batch is None:
+                result = {"error": "Invalid tool or arguments. No calls in this batch ran."}
             else:
+                key, arguments = batch[i]
                 result = invoke(key, arguments, remaining)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
     if time.perf_counter() - start > args.timeout:
