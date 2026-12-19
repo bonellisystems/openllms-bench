@@ -73,32 +73,48 @@ def one_stream(
     )
     t0 = time.perf_counter()
     ttft = None
+    last_token = None
     toks = 0
     finish_reason = ""
     try:
         with urllib.request.urlopen(req, timeout=300) as r:
             for raw in r:
                 line = raw.decode("utf-8", "replace").strip()
-                if not line.startswith("data:") or line == "data: [DONE]":
+                if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
-                if not data or data == "[DONE]":
+                if data == "[DONE]":
+                    break
+                if not data:
                     continue
                 obj = json.loads(data)
-                if obj.get("usage") and obj["usage"].get("completion_tokens"):
-                    toks = int(obj["usage"]["completion_tokens"])
+                if obj.get("error"):
+                    raise ValueError("Server reported a streaming error")
+                if obj.get("usage") and "completion_tokens" in obj["usage"]:
+                    toks = obj["usage"]["completion_tokens"]
+                    if type(toks) is not int or not 0 <= toks <= max_tok:
+                        raise ValueError("Invalid usage")
                 ch = obj.get("choices") or []
                 if ch:
+                    if len(ch) != 1 or ch[0].get("index", 0) != 0:
+                        raise ValueError("Expected one choice")
                     delta = ch[0].get("delta") or {}
-                    if (delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")) and ttft is None:
-                        ttft = time.perf_counter() - t0
+                    if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
+                        last_token = time.perf_counter() - t0
+                        if ttft is None:
+                            ttft = last_token
                     if ch[0].get("finish_reason"):
                         finish_reason = str(ch[0]["finish_reason"])
         dt = time.perf_counter() - t0
+        if (ttft is None or not toks or not (finish_reason == "stop" or
+                (finish_reason in ("length", "max_tokens") and toks == max_tok))):
+            raise ValueError("Stream ended without a valid stop or a full budget")
         return {
-            "ok": toks > 0,
+            "ok": True,
+            "start": t0,
+            "decode_s": last_token - ttft,
             "toks": toks,
-            "ttft": ttft if ttft is not None else dt,
+            "ttft": ttft,
             "dt": dt,
             "finish_reason": finish_reason,
         }
@@ -131,6 +147,9 @@ def main() -> int:
 
     backends = [u.strip() for u in args.backends.split(",") if u.strip()]
     levels = [int(x) for x in args.levels.split(",") if x.strip()]
+    if (not levels or not backends or min(levels) < 1 or levels != sorted(set(levels))
+            or args.max_tokens < 1 or not 0 <= args.temperature <= 2):
+        ap.error("Provide backends, increasing positive levels, a positive token budget and a valid temperature")
 
     rows: list[dict[str, Any]] = []
     for c in levels:
@@ -154,15 +173,20 @@ def main() -> int:
         tot_tok = sum(r["toks"] for r in ok_res)
         agg = tot_tok / wall if wall > 0 else 0.0
         per_stream_wall = agg / c if c > 0 else 0.0
-        per_stream_dec = (
-            sum(r["toks"] / max(r["dt"] - r["ttft"], 1e-3) for r in ok_res) / max(len(ok_res), 1)
-        )
+        rates = [(r["toks"] - 1) / r["decode_s"] for r in ok_res if r["decode_s"] > 0 and r["toks"] > 1]
+        per_stream_dec = sum(rates) / len(rates) if rates and len(rates) == c else None
+        events = [(r["start"], 1) for r in ok_res] + [(r["start"] + r["dt"], -1) for r in ok_res]
+        active = peak = 0
+        for _, change in sorted(events):
+            active += change
+            peak = max(peak, active)
         ttfts = [r["ttft"] for r in ok_res]
         p50 = percentile(ttfts, 50)
         p95 = percentile(ttfts, 95)
-        slo_ok = (errs == 0) and (p95 < args.slo_ttft_s) and (per_stream_wall >= args.slo_min_per_stream)
+        slo_ok = (errs == 0 and peak == c and p95 < args.slo_ttft_s and per_stream_wall >= args.slo_min_per_stream)
         row = {
             "concurrency": c,
+            "peak_client_requests": peak,
             "ok": len(ok_res),
             "errors": errs,
             "end_stop": end_stop,
@@ -170,7 +194,7 @@ def main() -> int:
             "wall_s": round(wall, 2),
             "agg_tok_s": round(agg, 1),
             "per_stream_wall_tok_s": round(per_stream_wall, 2),
-            "per_stream_dec_tok_s": round(per_stream_dec, 2),
+            "per_stream_dec_tok_s": round(per_stream_dec, 2) if per_stream_dec is not None else None,
             "p50_ttft_s": round(p50, 3),
             "p95_ttft_s": round(p95, 3),
             "slo_pass": slo_ok,
@@ -178,7 +202,7 @@ def main() -> int:
         rows.append(row)
         print(
             f"c={c:3d} | ok={len(ok_res):3d}/{c:3d} err={errs} stop={end_stop} | "
-            f"agg={agg:7.1f} tok/s | per_str={per_stream_wall:5.2f} (dec {per_stream_dec:5.2f}) tok/s | "
+            f"peak={peak} agg={agg:7.1f} tok/s | per_str={per_stream_wall:5.2f} tok/s | "
             f"p50={p50:5.2f}s p95={p95:5.2f}s | SLO={'PASS' if slo_ok else 'CLIFF/FAIL'}",
             flush=True,
         )
@@ -201,7 +225,7 @@ def main() -> int:
     out_path.write_text(
         json.dumps(
             {
-                "schema": "openllms-concurrency-slo/2.0",
+                "schema": "openllms-concurrency-slo/2.1",
                 "backends": backends,
                 "model": args.model,
                 "max_tokens": args.max_tokens,

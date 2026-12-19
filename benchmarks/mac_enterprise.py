@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import httpx
 
 from mac_panels import CALENDAR_CONTROL, asset
+from quant_compare import usage_counts
 
 # Official project images currently ship amd64. Use Docker emulation on Apple Silicon.
 IMAGES = {
@@ -149,17 +150,21 @@ def agent(item, client, args, payload, tools, invoke):
             status = "timeout"
             break
         body = r.raise_for_status().json()
+        if len(body["choices"]) != 1:
+            raise ValueError("Expected exactly one agent choice")
         choice = body["choices"][0]
         msg = choice["message"]
-        usage = body.get("usage") or {}
-        details = usage.get("completion_tokens_details") or {}
-        for key, value in (("input", usage.get("prompt_tokens")), ("output", usage.get("completion_tokens")),
-                           ("reasoning", details.get("reasoning_tokens"))):
-            counts[key] = counts[key] + value if counts[key] is not None and type(value) is int else None
+        for key, value in usage_counts(body.get("usage"), payload.get("max_tokens")).items():
+            counts[key] = counts[key] + value if counts[key] is not None and value is not None else None
         messages.append(msg)
         if choice["finish_reason"] in ("length", "max_tokens"):
             status = "cut"
             break
+        if choice["finish_reason"] == "content_filter":
+            status = "content_filter"
+            break
+        if choice["finish_reason"] not in ("stop", "tool_calls"):
+            raise ValueError("Unsupported agent finish reason")
         calls = msg.get("tool_calls") or []
         if not calls:
             status = "finished" if choice["finish_reason"] == "stop" else "format"
@@ -194,8 +199,10 @@ def trial(item, state, client, args, payload):
     def invoke(key, arguments, remaining):
         return mapping[key].rpc("tools/call", {"name": key, "arguments": arguments})
 
+    start = time.perf_counter()
     row = agent(item, client, args, payload, tools, invoke)
     row["checks"] = checks(services, item)
+    row["seconds"] = time.perf_counter() - start
     if row["status"] == "finished":
         row["status"] = "pass" if all(row["checks"]) else "wrong"
     return row
@@ -229,7 +236,6 @@ def run(items, args, payload, preflight=False):
     rows = []
     with (zipfile.ZipFile(asset("seeds", args.cache)) as archive, gyms() as urls,
           httpx.Client(trust_env=False, timeout=45) as client):
-        start = time.perf_counter()
         for item in items:
             print("EnterpriseOps", item["id"], flush=True)
             state = setup(client, urls, archive, item)
@@ -237,5 +243,4 @@ def run(items, args, payload, preflight=False):
                 calendar_control(item, state[0], state[1])
             elif not preflight:
                 rows.append(trial(item, state, client, args, payload))
-        elapsed = time.perf_counter() - start
-    return rows, elapsed
+    return rows, sum(r["seconds"] for r in rows)

@@ -96,6 +96,7 @@ def overview(run):
     summary = qc.summary(run)
     name, rows = run["panel"], run["rows"]
     counts = summary["outcomes"]
+    summary["budget_misses"] = sum(counts.get(k, 0) for k in qc.BUDGET_FAILURES)
     if name == "svg-load":
         import mac_load
         for key in ("solved", "solved_per_hour", "output_per_solve", "wall_output_tps"):
@@ -110,7 +111,7 @@ def overview(run):
     else:
         summary["state"] = "scored"
         summary["pass_pct"] = round(100 * summary["solved"] / len(rows), 2)
-        if name.startswith("omniscience"):
+        if name.startswith("omniscience") and set(counts) <= set(LABELS.values()):
             summary["net_pct"] = round(100 * (summary["solved"] - counts.get("wrong", 0)) / len(rows), 2)
         if name.startswith("ifbench"):
             summary["strict_pct"] = round(100 * sum(r.get("strict", False) for r in rows) / len(rows), 2)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import urllib.request
+from xml.etree import ElementTree
 from pathlib import Path
 
 VERSION = "openllms-paired/2"
@@ -155,6 +156,22 @@ def prepare(panel: str, cache: Path):
     return [item for block in zip(*groups, strict=True) for item in block]
 
 
+def svg_status(answer):
+    """Basic renderability only. A human still has to check visibility and quality."""
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", answer, re.I):
+        return "invalid_svg"
+    try:
+        root = ElementTree.fromstring(answer)
+    except (ElementTree.ParseError, ValueError):
+        return "invalid_svg"
+    ns = "{http://www.w3.org/2000/svg}"
+    if root.tag != ns + "svg":
+        return "invalid_svg"
+    shapes = {ns + tag for tag in ("path", "circle", "ellipse", "line", "polygon", "polyline",
+                                   "rect", "text", "use", "image")}
+    return "review" if any(node.tag in shapes for node in root.iter()) else "invalid_svg"
+
+
 def grade(item, text):
     """Grade one unambiguous final line. Keep formatting failures visible."""
     area, target = item["area"], item["target"]
@@ -162,7 +179,7 @@ def grade(item, text):
     if not answer:
         return "empty"
     if area == "svg":
-        return "review"
+        return svg_status(answer)
     lines = answer.splitlines()
     if len(lines) > 1 and not lines[-1].startswith("FINAL:"):
         return "format"

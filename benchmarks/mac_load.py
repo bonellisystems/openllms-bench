@@ -58,7 +58,7 @@ async def stream(client, url, body, start):
             content.append(delta.get("content") or "")
             finish = choices[0].get("finish_reason") or finish
     reply = qc.parse_reply({"choices": [{"finish_reason": finish, "message": {"content": "".join(content)}}],
-                            "usage": usage})
+                            "usage": usage}, body["max_tokens"])
     return dict(reply, ttft_s=ttft)
 
 
@@ -98,6 +98,11 @@ def metrics(run):
     n = run["config"]["concurrency"]
     if len(rows) != n or len({r["id"] for r in rows}) != n:
         raise ValueError("Incomplete SVG batch")
+    for r in rows:
+        if (not 0 <= r["offset_s"] <= run["wall_s"]
+                or not 0 <= r["seconds"] <= run["wall_s"] - r["offset_s"] + 1e-6
+                or (r.get("ttft_s") is not None and not 0 <= r["ttft_s"] <= r["seconds"])):
+            raise ValueError("Inconsistent stream timing")
     ttft = [r["ttft_s"] for r in rows if r.get("ttft_s") is not None]
     p95 = percentile(ttft, 95) if len(ttft) == n else None
     tokens = qc.total(rows, "output")

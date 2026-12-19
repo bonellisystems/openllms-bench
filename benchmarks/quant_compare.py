@@ -35,7 +35,22 @@ def tokens(usage, name):
     return value if type(value) is int and value >= 0 else None
 
 
-def parse_reply(data):
+BUDGET_FAILURES = {"cut", "timeout", "turn_limit", "case_timeout"}
+
+
+def usage_counts(usage, max_tokens=None):
+    """Keep the grade but suppress impossible speed or efficiency measurements."""
+    usage = usage if isinstance(usage, dict) else {}
+    details = usage.get("completion_tokens_details")
+    reasoning = tokens(details, "reasoning_tokens") if isinstance(details, dict) else None
+    output = tokens(usage, "completion_tokens")
+    if (not output or (max_tokens is not None and output > max_tokens)
+            or (reasoning is not None and reasoning > output)):
+        output = reasoning = None
+    return dict(input=tokens(usage, "prompt_tokens") or None, output=output, reasoning=reasoning)
+
+
+def parse_reply(data, max_tokens=None):
     choices = data["choices"]
     if len(choices) != 1:
         raise ValueError("Expected exactly one choice")
@@ -46,11 +61,7 @@ def parse_reply(data):
         content = ""
     if not isinstance(content, str) or finish not in ("stop", "length", "max_tokens", "content_filter"):
         raise ValueError("Unsupported reply")
-    usage = data.get("usage") or {}
-    details = usage.get("completion_tokens_details") or {}
-    return {"finish": finish, "answer": content,
-            "input": tokens(usage, "prompt_tokens"), "output": tokens(usage, "completion_tokens"),
-            "reasoning": tokens(details, "reasoning_tokens")}
+    return {"finish": finish, "answer": content, **usage_counts(data.get("usage"), max_tokens)}
 
 
 def outcome(item, row):
@@ -92,7 +103,7 @@ async def run(items, args, *, classify=outcome):
                 async with asyncio.timeout(args.timeout):
                     response = await client.post(url, json=body)
                     response.raise_for_status()
-                    row = parse_reply(response.json())
+                    row = parse_reply(response.json(), args.max_tokens)
             except (TimeoutError, httpx.TimeoutException):
                 row = {"finish": "timeout"}
             except httpx.HTTPStatusError as exc:
@@ -212,7 +223,11 @@ def compare_graded_rows(pairs, ids, groups):
         report["both_solved"][name] = {
             "output_tokens": total(rows, "output"),
             "median_s": round(statistics.median(r["seconds"] for r in rows), 3) if rows else None}
-    report["budget_failures"] = any(row["status"] in {"cut", "timeout"} for pair in pairs for row in pair)
+    report["budget_failures"] = any(row["status"] in BUDGET_FAILURES for pair in pairs for row in pair)
+    report["budget_misses"] = {
+        label: sum(pair[i]["status"] in BUDGET_FAILURES for pair in pairs)
+        for i, label in enumerate(("reference", "candidate"))
+    }
     return report
 
 

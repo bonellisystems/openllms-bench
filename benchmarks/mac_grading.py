@@ -146,6 +146,8 @@ def check_local(panel, items):
         answer = json.dumps(item["target"]) if item["area"] == "crux" else str(item["target"])
         if panel.startswith("ifbench"):
             answer = "Test response."
+        if panel == "svg":
+            answer = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>'
         row = {"status": "pending", "answer": answer, "finish": "stop"}
         grade(panel, item, row)
         if panel.startswith("ifbench"):
