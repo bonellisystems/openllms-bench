@@ -1,0 +1,105 @@
+"""Offline aggregate dashboard. Never embed prompts, answers or tool transcripts."""
+from html import escape
+
+STYLE = """
+body{margin:0;background:#eff2f6;color:#17274a;font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main,header{width:min(95%,1350px);margin:auto}
+nav{background:#17274a;color:white;padding:26px 0}
+h1,h2{letter-spacing:-.025em;margin:0} h2{margin:1.6em 0 .5em}
+header p{margin:6px 0 0;color:#c6d6ec} section{overflow:auto;background:white;border-radius:9px}
+table{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}
+th,td{padding:11px 14px;border-bottom:1px solid #e1e8ef;text-align:right}
+th{font-size:14px;color:#52617a}th:first-child,td:first-child{text-align:left}
+td:first-child{max-width:300px;white-space:normal;overflow-wrap:anywhere}
+tr:last-child td{border:0}tr:hover{background:#f6fbff} strong{color:#14665e}
+small{display:block;color:#52617a}a{color:#175a9a}p{max-width:90ch}
+meter{width:96px;vertical-align:middle;accent-color:#147568;margin-right:10px}
+.loss{color:#a13c25}.gain{color:#086653}
+details{margin:1em 0} summary{cursor:pointer}footer{margin:2em auto}
+"""
+
+
+def num(value):
+    return "—" if value is None else f"{value:,.2f}" if isinstance(value, float) else f"{value:,}"
+
+
+def table(headings, rows):
+    headers = "".join(f"<th>{h}</th>" for h in headings)
+    body = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for row in rows)
+    return f"<section><table><thead><tr>{headers}</tr></thead><tbody>{body}</tbody></table></section>"
+
+
+def render(batches, diffs, cross, path):
+    title = "System comparison" if cross else "Matched runs" if diffs else "Model results"
+    first = next(iter(batches[0].values()))
+    if first["config"]["smoke"]:
+        title = "Smoke test · pipeline checks only"
+    html = ['<!doctype html><html lang="en"><meta charset="utf-8">',
+            '<meta name="viewport" content="width=device-width,initial-scale=1">',
+            f'<title>OpenLLMs · {title}</title><style>{STYLE}</style>',
+            f'<nav><header><h1>OpenLLMs · {title}</h1>',
+            '<p>Quality, delivery time and output volume on identical prompts</p></header></nav><main>']
+    labels = []
+    for i, batch in enumerate(batches):
+        run = next(iter(batch.values()))
+        config = run["config"]
+        label = f"{i+1} · {escape(run['pack'])}"
+        labels.append(label)
+        html.append(f"<p><b>{label}</b> · {escape(run['model'])}<small>"
+                    f"{escape(config['machine'])} · {escape(config['engine'])} · "
+                    f"{escape(config['base_revision'])} · {escape(config['settings'])}</small></p>")
+    for panel in batches[0]:
+        runs = [b[panel] for b in batches]
+        n = len(runs[0]["rows"])
+        config = runs[0]["config"]
+        req = config["request"]
+        html.append(f"<h2>{escape(panel)} · {n} tasks</h2><p>Concurrency {config['concurrency']} · "
+                    f"{req['max_tokens']:,} tokens per request · {escape(str(req.get('reasoning_effort','default')))}"
+                    f" effort · temperature {req['temperature']} · {config['timeout_s']}s limit</p>")
+        rows = []
+        for i, result in enumerate(runs):
+            m = result["summary"]
+            score = "Awaiting review"
+            if "pass_pct" in m:
+                score = (f'<meter min="0" max="100" value="{m["pass_pct"]}"></meter>'
+                         f'<b>{m["solved"]}/{n}</b> · {m["pass_pct"]:.2f}%')
+                for metric, name in (("strict_pct", "strict"), ("mean_ratio_pct", "magnitude ratio"), ("net_pct", "net")):
+                    if metric in m:
+                        score += f"<small>{m[metric]:.2f}% {name}</small>"
+            rows.append([labels[i], score, num(m["wall_s"]), num(m["p95_s"]), num(m.get("solved_per_hour")),
+                         num(m["output_tokens"]), num(m.get("output_per_solve")), num(result["grade_s"])])
+        html.append(table(["Pack", "Pass", "Wall s", "p95 s", "Solved/h", "Output tokens", "Tokens/solve", "Grading s"], rows))
+        for i, run in enumerate(runs):
+            stats = run["summary"]["outcomes"]
+            html.append(f'<small>{i+1} · ' + " · ".join(f"{escape(k)} {v}" for k, v in sorted(stats.items())) + "</small>")
+        if panel == "svg":
+            for i in range(1, len(runs)):
+                html.append(f'<p><a href="blind-{i}.html">Review eight drawing pairs · 1 vs {i+1}</a></p>')
+        comparison = []
+        for i, diff in enumerate(diffs, 1):
+            if "overall" not in diff[panel]:
+                continue
+            d = diff[panel]
+            p, shared = d["overall"], d["both_solved"]
+            comparison.append([f"{i+1} vs 1", f'{p["delta_pp"]:+.2f} pp', f'<span class="gain">{p["gains"]}</span>',
+                               f'<span class="loss">{p["losses"]}</span>', p["both_pass"], f'{p["exact_mcnemar_p"]:.4g}',
+                               f'{p["loss_rate_upper95_pct_iid"]:.2f}%', num(shared["reference"]["output_tokens"]),
+                               num(shared["candidate"]["output_tokens"])])
+        if comparison:
+            html.append(table(["Pair", "Delta", "Gained", "Lost", "Both", "Exact p", "Loss upper 95%",
+                               "Shared output 1", "Shared output other"], comparison))
+        if panel in ("screen", "holdout") or panel.startswith("omniscience") or panel == "enterprise":
+            groups = []
+            for group in sorted(set(runs[0]["areas"])):
+                row = [escape(group)]
+                for run in runs:
+                    sample = [r for r, area in zip(run["rows"], run["areas"]) if area == group]
+                    row.append(f"{sum(r['status']=='pass' for r in sample)}/{len(sample)}"
+                               if run["summary"]["state"] == "scored" else "Review")
+                groups.append(row)
+            html.append("<details open><summary>Results by area</summary>" +
+                        table(["Area", *labels], groups) + "</details>")
+    html.append("<footer>Wall time excludes offline grading. Agent runs include tool and verifier work. "
+                "A dash means unavailable. Shared output covers mutual solves. The loss bound assumes independent "
+                "tasks. Exact p-values are unadjusted. <a href='comparison.json'>Download paired details</a></footer></main></html>")
+    path.write_text("\n".join(html), encoding="utf-8")

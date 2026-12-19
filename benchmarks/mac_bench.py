@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""OpenLLMs benchmark client. Run from the repository root, see docs/mac-studio.md."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import collections
+import copy
+import json
+import os
+import platform
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+
+import mac_grading as grades
+import mac_panels as panels
+import quant_compare as qc
+from quant_panels import digest
+
+VERSION = "openllms-mac/1"
+CORE = ("screen", "ifbench", "benchcad", "omniscience")
+TERMINAL = ("terminal", "science", "science-one")
+AGENTS = (*TERMINAL, "enterprise")
+PROFILES = {
+    "smoke": CORE, "core": CORE, "confirm": ("holdout", "ifbench-all", "omniscience-all", "benchcad"),
+    "all": (*CORE, "holdout", "svg", "livecode", "enterprise", "science", "terminal"),
+}
+LABELS = {"A": "pass", "B": "wrong", "C": "partial", "D": "abstain"}
+
+
+def select(suite):
+    names = []
+    for key in suite.split(","):
+        if key not in (*panels.COUNTS, *TERMINAL, *PROFILES):
+            raise ValueError(f"Unknown suite {key!r}")
+        names.extend(PROFILES.get(key, [key]))
+    if len(names) != len(set(names)):
+        raise ValueError("Duplicate panels in suite")
+    return names
+
+
+def prepare(panel, args):
+    if panel in TERMINAL:
+        import mac_terminal
+        return mac_terminal.prepare(panel, args.cache)
+    items = panels.build(panel, args.cache)
+    if "smoke" in args.suite.split(",") and panel in CORE:
+        items = items[:4 if panel == "screen" else 2]
+    return items
+
+
+def options(args, panel):
+    opts = copy.copy(args)
+    opts.panel = panel
+    key = panel.removesuffix("-all")
+    default = {"livecode": 4096, "svg": 8192, "ifbench": 2048, "omniscience": 256}.get(key, 1024)
+    opts.max_tokens = args.max_tokens or (default if args.effort == "off" else max(4096, default))
+    opts.timeout = args.timeout or (900 if panel in AGENTS else max(120, opts.max_tokens // 10))
+    if panel in AGENTS:
+        opts.concurrency = 1
+    return opts
+
+
+def connect(url, model):
+    base = url.rstrip("/")
+    if not base.endswith("/v1"):
+        base += "/v1"
+    if model == "auto":
+        headers = {"Authorization": "Bearer " + os.getenv("OPENLLMS_API_KEY", "local")}
+        with httpx.Client(trust_env=False, timeout=15) as client:
+            ids = [m["id"] for m in client.get(base + "/models", headers=headers).raise_for_status().json()["data"]]
+        if len(ids) != 1:
+            raise ValueError(f"Select --model explicitly, server lists {ids}")
+        model = ids[0]
+    return base, model
+
+
+def overview(run):
+    summary = qc.summary(run)
+    name, rows = run["panel"], run["rows"]
+    counts = summary["outcomes"]
+    failed = any(k in counts for k in ("error", "pending"))
+    if failed or name == "svg" or "review" in counts or (name.startswith("omniscience") and "judge" not in run):
+        for key in ("solved", "solved_per_hour", "output_per_solve"):
+            summary.pop(key, None)
+        summary["state"] = "invalid" if failed else "review"
+    else:
+        summary["state"] = "scored"
+        summary["pass_pct"] = round(100 * summary["solved"] / len(rows), 2)
+        if name.startswith("omniscience"):
+            summary["net_pct"] = round(100 * (summary["solved"] - counts.get("wrong", 0)) / len(rows), 2)
+        if name.startswith("ifbench"):
+            summary["strict_pct"] = round(100 * sum(r.get("strict", False) for r in rows) / len(rows), 2)
+        if name.startswith("benchcad"):
+            summary["mean_ratio_pct"] = round(100 * sum(r.get("ratio", 0) for r in rows) / len(rows), 2)
+    return summary
+
+
+def execute(items, opts, smoke):
+    payload = qc.request_options(opts)
+    started = datetime.now(timezone.utc).isoformat()
+    extra = {}
+    if opts.panel in AGENTS:
+        if opts.panel == "enterprise":
+            import mac_enterprise
+            rows, wall = mac_enterprise.run(items, opts, payload)
+        else:
+            import mac_terminal
+            rows, wall = mac_terminal.run(items, opts, payload, "model")
+        from mac_enterprise import MAX_TURNS
+        extra["max_turns"] = MAX_TURNS
+    else:
+        raw = asyncio.run(qc.run(items, opts, classify=grades.pending))
+        rows, wall = raw["rows"], raw["wall_s"]
+    if opts.panel == "livecode":
+        extra["worker"] = grades.PYTHON
+    # Preserve the generations before external grading. Keep answers and prompts local.
+    run = {"schema": VERSION, "panel": opts.panel, "panel_sha256": digest(items), "started": started,
+           "model": opts.model, "pack": opts.pack, "wall_s": wall, "rows": rows,
+           "ids": [x["id"] for x in items], "areas": [x["area"] for x in items],
+           "config": dict(machine=opts.machine, engine=opts.engine, base_revision=opts.base_revision,
+                          settings=opts.settings, concurrency=opts.concurrency, timeout_s=opts.timeout,
+                          request=payload, smoke=smoke, **extra)}
+    qc.write(opts.out / "generations" / (opts.panel + ".json"), run)
+    start = time.perf_counter()
+    for item, row in zip(items, rows, strict=True):
+        grades.grade(opts.panel, item, row)
+    run["grade_s"] = time.perf_counter() - start
+    if opts.panel == "svg":
+        run["items"] = items
+    return run
+
+
+def save(dest, run):
+    run["summary"] = overview(run)
+    qc.write(dest / (run["panel"] + ".json"), run)
+    print(run["panel"], json.dumps(run["summary"], ensure_ascii=False), flush=True)
+
+
+def validate(run):
+    if run["schema"] != VERSION or [r["id"] for r in run["rows"]] != run["ids"]:
+        raise ValueError("Run schema, order or row count changed")
+    if not run["rows"] or len(set(run["ids"])) != len(run["rows"]) or run["summary"] != overview(run):
+        raise ValueError("Invalid or stale results")
+    if run["summary"]["state"] == "invalid":
+        raise ValueError("Run contains infrastructure errors")
+
+
+def compare(a, b, cross=False):
+    validate(a)
+    validate(b)
+    if a["panel"] != b["panel"] or a["panel_sha256"] != b["panel_sha256"] or a["ids"] != b["ids"]:
+        raise ValueError("Panel mismatch")
+    left, right = dict(a["config"]), dict(b["config"])
+    if cross:
+        for key in ("engine", "base_revision", "machine", "settings"):
+            left.pop(key)
+            right.pop(key)
+    if left != right or a.get("judge") != b.get("judge"):
+        raise ValueError("Mismatch in run controls or judge")
+    pairs = list(zip(a["rows"], b["rows"], strict=True))
+    if any(x.get("images") != y.get("images") for x, y in pairs):
+        raise ValueError("Different terminal task images")
+    if a["summary"]["state"] != "scored" or b["summary"]["state"] != "scored":
+        return {"state": "review"}
+    if len(pairs) > 1000:
+        # Multiple CAD questions per part are not independent trials.
+        return {"state": "clustered", "delta_pp": b["summary"]["pass_pct"] - a["summary"]["pass_pct"]}
+    return qc.compare_graded_rows(pairs, a["ids"], a["areas"])
+
+
+def judge(args):
+    # A separate, pinned local matcher can be loaded after candidate inference.
+    original = qc.read(args.run)
+    validate(original)
+    panel = original["panel"]
+    if not panel.startswith("omniscience") or original.get("judge"):
+        raise ValueError("Expected unjudged Omniscience results")
+    items = panels.build(panel, args.cache)
+    if original["config"]["smoke"]:
+        items = items[:2]
+    if digest(items) != original["panel_sha256"]:
+        raise ValueError("Omniscience prompt set changed")
+    template = panels.aa_template(args.cache, "GRADER_TEMPLATE")
+    questions = []
+    for item, row in zip(items, original["rows"], strict=True):
+        if row["id"] != item["id"]:
+            raise ValueError("Mismatched answer ID")
+        if row["status"] == "review":
+            prompt = template.format(question=item["question"], target=item["target"], predicted_answer=row["answer"])
+            questions.append({"id": item["id"], "prompt": prompt})
+    args.model = args.judge_model
+    args.url, args.model = connect(args.url, args.model)
+    if args.model == original["model"]:
+        raise ValueError("Use a separate fixed judge model")
+    args.effort, args.temperature, args.top_p = "off", 0, 1
+    args.timeout, args.max_tokens, args.panel = 60, 32, panel
+    args.settings = args.engine = args.base_revision = args.pack = args.machine = "matcher"
+    result = asyncio.run(qc.run(questions, args, classify=grades.pending))
+    matches = {r["id"]: r for r in result["rows"]}
+    for row in original["rows"]:
+        if row["status"] == "review":
+            match = matches[row["id"]]
+            label = match.get("answer", "").strip()
+            if match["status"] != "pending" or label not in LABELS:
+                raise ValueError(f"Invalid judge output for {row['id']}. No grades saved.")
+            row.update(status=LABELS[label], match=match)
+    original["judge"] = {"model": args.model, "revision": args.judge_revision, "prompt": digest(template)}
+    original["judge_wall_s"] = result["wall_s"]
+    save(args.out, original)
+
+
+def report(args):
+    import mac_report
+    runs = []
+    for folder in args.runs:
+        batch = {}
+        for f in sorted(folder.glob("*.json")):
+            run = qc.read(f)
+            if run.get("schema") == VERSION:
+                validate(run)
+                if run["panel"] in batch:
+                    raise ValueError("Duplicate panel")
+                batch[run["panel"]] = run
+        if not batch:
+            raise ValueError(f"No runs in {folder}")
+        runs.append(batch)
+    if any(r.keys() != runs[0].keys() for r in runs):
+        raise ValueError("Missing panels. Compare matching run directories.")
+    comparisons = []
+    for idx, batch in enumerate(runs[1:], start=1):
+        diffs = {}
+        for name, run in batch.items():
+            ref = runs[0][name]
+            diffs[name] = compare(ref, run, args.cross_model)
+        comparisons.append(diffs)
+    args.out.mkdir(parents=True, exist_ok=False)
+    if "svg" in runs[0]:
+        from quant_gallery import gallery
+        for i, batch in enumerate(runs[1:], start=1):
+            gallery(runs[0]["svg"], batch["svg"], args.out / f"blind-{i}.html")
+    qc.write(args.out / "comparison.json", {"cross_model": args.cross_model, "versus_first": comparisons})
+    mac_report.render(runs, comparisons, args.cross_model, args.out / "index.html")
+    print(args.out / "index.html")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="command", required=True)
+    for name in ("prepare", "check", "run", "judge", "report"):
+        cmd = subs.add_parser(name)
+        if name != "report":
+            cmd.add_argument("--cache", type=Path, default=Path("results/quant-cache"))
+        if name in ("prepare", "check", "run"):
+            cmd.add_argument("--suite", default="core", help="Comma-separated panels or smoke,core,confirm,all")
+        if name in ("run", "judge", "report"):
+            cmd.add_argument("--out", required=True, type=Path)
+        if name in ("run", "judge"):
+            cmd.add_argument("--url", default="http://127.0.0.1:8080/v1")
+            cmd.add_argument("--concurrency", type=int, default=8)
+        if name == "judge":
+            cmd.add_argument("run", type=Path)
+            cmd.add_argument("--judge-model", required=True)
+            cmd.add_argument("--judge-revision", required=True)
+        if name == "report":
+            cmd.add_argument("runs", type=Path, nargs="+")
+            cmd.add_argument("--cross-model", action="store_true")
+        if name == "run":
+            cmd.add_argument("--model", default="auto")
+            cmd.add_argument("--pack", required=True)
+            cmd.add_argument("--engine", required=True)
+            cmd.add_argument("--base-revision", required=True)
+            cmd.add_argument("--settings", required=True)
+            cmd.add_argument("--machine", default="mac-studio-m5-ultra")
+            cmd.add_argument("--effort", default="off")
+            cmd.add_argument("--temperature", type=float, default=0)
+            cmd.add_argument("--top-p", type=float, default=1)
+            cmd.add_argument("--timeout", type=int)
+            cmd.add_argument("--max-tokens", type=int)
+            cmd.add_argument("--repeat", type=int, default=1)
+    args = parser.parse_args()
+    for field in ("timeout", "concurrency", "max_tokens", "repeat"):
+        if getattr(args, field, None) is not None and getattr(args, field) < 1:
+            parser.error(f"Invalid {field}")
+    if args.command == "report":
+        return report(args)
+    if args.command == "judge":
+        return judge(args)
+    names = select(args.suite)
+    if args.command == "run":
+        if not 0 <= args.temperature <= 2 or not 0 < args.top_p <= 1:
+            parser.error("Invalid sampling")
+        args.url, args.model = connect(args.url, args.model)
+        args.out.mkdir(parents=True, exist_ok=False)
+        print(f"Serving {args.model} | {platform.system()} {platform.machine()} client")
+    for rep in range(getattr(args, "repeat", 1)):
+        for panel in names:
+            items = prepare(panel, args)
+            print(f"{panel} | {len(items)} tasks | {digest(items)}", flush=True)
+            if args.command == "prepare":
+                continue
+            if args.command == "check":
+                if panel in TERMINAL:
+                    import mac_terminal
+                    mac_terminal.run(items, args, {}, "controls")
+                elif panel == "enterprise":
+                    import mac_enterprise
+                    mac_enterprise.run(items, args, {}, preflight=True)
+                elif panel == "livecode":
+                    grades.check_worker(items)
+                else:
+                    grades.check_local(panel, items)
+                print("Controls passed", panel)
+                continue
+            opts = options(args, panel)
+            if args.repeat > 1:
+                opts.out = args.out / f"run-{rep + 1}"
+            run = execute(items, opts, "smoke" in args.suite.split(","))
+            save(opts.out, run)
+            if run["summary"]["state"] == "invalid":
+                raise ValueError("Infrastructure errors. Inspect the saved rows.")
+    if args.command == "run":
+        folders = [args.out] if args.repeat == 1 else [args.out / f"run-{i+1}" for i in range(args.repeat)]
+        report(argparse.Namespace(runs=folders, cross_model=False, out=args.out / "report"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, RuntimeError, httpx.HTTPError, subprocess.SubprocessError) as exc:
+        raise SystemExit(str(exc)) from exc

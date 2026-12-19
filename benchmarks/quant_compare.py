@@ -64,12 +64,17 @@ def outcome(item, row):
     raise ValueError("Unknown finish reason")
 
 
-async def run(items, args):
+def request_options(args):
     payload = {"temperature": args.temperature, "top_p": args.top_p,
                "max_tokens": args.max_tokens, "stream": False}
     if args.effort != "default":
         payload["reasoning_effort"] = "none" if args.effort == "off" else args.effort
         payload["chat_template_kwargs"] = {"enable_thinking": args.effort != "off"}
+    return payload
+
+
+async def run(items, args, *, classify=outcome):
+    payload = request_options(args)
     base = args.url.rstrip("/")
     url = base + ("" if base.endswith("/v1") else "/v1") + "/chat/completions"
     config = {"base_revision": args.base_revision, "engine": args.engine, "machine": args.machine,
@@ -95,7 +100,7 @@ async def run(items, args):
             except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
                 row = {"finish": "error", "error": type(exc).__name__}
             row.update(id=item["id"], seconds=time.perf_counter() - start)
-            row["status"] = outcome(item, row)
+            row["status"] = classify(item, row)
             return row
 
     async with httpx.AsyncClient(headers=headers, timeout=args.timeout, limits=limits, trust_env=False) as client:
@@ -185,15 +190,21 @@ def compare(ref, cand):
         raise ValueError("Infrastructure or response errors. Inspect run files and repeat the full panel.")
     if ref["panel"] == "svg":
         return report
+    report.update(compare_graded_rows(pairs, [i["id"] for i in ref["items"]], [i["area"] for i in ref["items"]]))
+    return report
+
+
+def compare_graded_rows(pairs, ids, groups):
+    report = {}
     areas = collections.defaultdict(list)
     shared = []
     changes = {}
-    for item, (x, y) in zip(ref["items"], pairs, strict=True):
-        areas[item["area"]].append((x, y))
+    for key, area, (x, y) in zip(ids, groups, pairs, strict=True):
+        areas[area].append((x, y))
         if x["status"] == y["status"] == "pass":
             shared.append((x, y))
         if x["status"] != y["status"]:
-            changes[x["id"]] = [x["status"], y["status"]]
+            changes[key] = [x["status"], y["status"]]
     report.update(overall=paired(pairs), by_area={k: paired(v) for k, v in areas.items()},
                   changes=changes, both_solved={"n": len(shared)})
     for i, name in enumerate(("reference", "candidate")):

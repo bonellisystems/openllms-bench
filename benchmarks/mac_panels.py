@@ -1,0 +1,193 @@
+"""Fixed selections for the Mac Studio benchmark. Dataset files live outside Git."""
+from __future__ import annotations
+
+import base64
+import csv
+import hashlib
+import io
+import json
+import pickletools
+import urllib.request
+import zipfile
+import zlib
+from collections import defaultdict
+from pathlib import Path
+
+import quant_compare as qc
+import quant_panels as qp
+
+IF_REV = "36e538d6c7fd293a810c662db36f2e359f87855d"
+AA = "ArtificialAnalysis/AA-Omniscience-Public-v1.1/resolve/1f9cbcec472000b28f9782205f1ef9498b45bd21/"
+GYM = "ServiceNow-AI/EnterpriseOps-Gym/resolve/c8e538eae8a6205294f0a86675fefdc1fac408f6/oracle/"
+CAD = "BenchCAD/BenchCAD/resolve/5919f578ab09ec283603a082fab07c7639ab56eb/"
+SOURCES = {
+    "ifbench": (f"https://raw.githubusercontent.com/allenai/IFBench/{IF_REV}/data/IFBench_test.jsonl",
+                "d2ada7da94a38cfe406351614c4e686846ed2da6d1b339db95fa5ead19554a4a"),
+    "omniscience": (AA + "AA-Omniscience_dataset_public.csv",
+                    "f4fbdd1ddf906d16b39899f7aaf1c96375135ac8f12ab83dd1dd41997b5cc0d7"),
+    "aa_templates": (AA + "README.md", "9590db711d360aa49c1aa86a71d234a7ae1715441eca5a1c3ad594e0522d954b"),
+    "benchcad": (CAD + "QA/qa_2400.parquet", "a2a8d548d162cfe20c897079009e47353f31e7809e3170e176b08277e4ae870b"),
+    "livecode": ("livecodebench/code_generation_lite/resolve/0fe84c3912ea0c4d4a78037083943e8f0c4dd505/test6.jsonl",
+                 "bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5"),
+    "seeds": ("https://raw.githubusercontent.com/ServiceNow/EnterpriseOps-Gym/271f2c357f763376997dfd16807fcde2474ae41b/gym_dbs.zip",
+              "d947543d4fba1aabc4aade73d3df955114187b7a94da7ac825c4c31169ddab47"),
+}
+for domain, checksum in {
+    "calendar": "73365abe51b03be87df9e407582467b0f907bba5e80ff8591ebce191aa5ae9a5",
+    "email": "c4b891c2e52e92e2b568323d07bfaebd583974bd3f9d7e124b2e485506512c8b",
+    "drive": "078cc58d12fa98bf0d10d727732e09f7773d2dfd817e27fcb0b6d60323f797b2",
+    "hybrid": "26e8c6ffc16c19250ea13a1701fb30645ddff6a7aaae50bba00f068987ef6498",
+}.items():
+    SOURCES[domain] = (GYM + domain + "-00000-of-00001.parquet", checksum)
+
+LCB_IDS = ("abc396_d", "abc397_c", "abc397_b", "abc398_c", "abc400_c", "abc400_d",
+           "abc397_f", "abc399_e", "abc399_f", "arc194_b", "arc196_c", "abc398_b")
+
+
+def asset(name, cache: Path):
+    url, sha = SOURCES[name]
+    if not url.startswith("https:"):
+        url = "https://huggingface.co/datasets/" + url
+    cache.mkdir(parents=True, exist_ok=True)
+    dest = cache / sha
+    path = dest if dest.is_file() else dest.with_suffix(".part")
+    if path != dest:
+        print(f"Fetching {name}", flush=True)
+        with urllib.request.urlopen(url, timeout=120) as src, path.open("wb") as out:
+            while chunk := src.read(1024 * 1024):
+                out.write(chunk)
+    with path.open("rb") as src:
+        if hashlib.file_digest(src, "sha256").hexdigest() != sha:
+            raise ValueError(f"Source checksum mismatch for {name} at {path}")
+    if path != dest:
+        path.replace(dest)
+    return dest
+
+
+def aa_template(cache, which):
+    text = asset("aa_templates", cache).read_text("utf-8")
+    return text.split(f'OMNISCIENCE_{which} = """', 1)[1].split('"""', 1)[0].strip()
+
+
+def omniscience(cache, full):
+    template = aa_template(cache, "ANSWER_PROMPT")
+    groups = defaultdict(list)
+    with asset("omniscience", cache).open(encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            groups[row["domain"]].append(row)
+    for domain in sorted(groups):
+        rows = sorted(groups[domain], key=lambda x: qp.digest(x["question_id"]))
+        for x in rows if full else rows[:5]:
+            yield {"id": "aa/" + x["question_id"], "area": domain, "target": x["answer"],
+                   "question": x["question"], "prompt": template.format(**x) + "\n\n" + x["question"]}
+
+
+def ifbench(cache, full):
+    from ifbench import instructions_registry
+    rows = [json.loads(line) for line in asset("ifbench", cache).read_bytes().splitlines()]
+    used = set()
+    for x in sorted(rows, key=lambda r: qp.digest(r["key"])):
+        first = x["instruction_id_list"][0]
+        if not full and first in used:
+            continue
+        used.add(first)
+        if not set(x["instruction_id_list"]) <= instructions_registry.INSTRUCTION_DICT.keys():
+            raise ValueError("Install the pinned IFBench package before running.")
+        yield {"id": f"if/{x['key']}", "area": first, "prompt": x["prompt"],
+               "target": list(zip(x["instruction_id_list"], x["kwargs"], strict=True))}
+        if not full and len(used) == 32:
+            break
+
+
+def benchcad(cache, full):
+    import pyarrow.parquet as pq
+    fields = ["stem", "family", "qa_id", "gt_code", "qa", "qa_level"]
+    rows = pq.read_table(asset("benchcad", cache), columns=fields).to_pylist()
+    used = set()
+    for row in sorted(rows, key=lambda x: qp.digest(x["qa_id"])):
+        if not full and (row["stem"] in used or row["qa_level"] not in {"L3", "L4"}):
+            continue
+        used.add(row["stem"])
+        question = json.loads(row["qa"])
+        yield {"id": "cad/" + row["qa_id"], "area": row["family"], "part": row["stem"],
+               "target": question["answer"], "prompt": "Read the CadQuery code below.\n\n" +
+               row["gt_code"] + "\n\n" + question["question"] +
+               "\nReturn only one number. Use 1 for yes and 0 for no. Use the code's units."}
+        if not full and len(used) == 24:
+            break
+
+
+def decode_cases(encoded):
+    # The release wraps a JSON string in a pickle. Only read literal strings.
+    # Never load an object or invoke any pickle opcode.
+    raw = zlib.decompress(base64.b64decode(encoded, validate=True))
+    strings = []
+    for op, arg, _ in pickletools.genops(raw):
+        if op.name in ("BINUNICODE", "SHORT_BINUNICODE", "BINUNICODE8"):
+            strings.append(arg)
+        elif op.name not in ("PROTO", "FRAME", "MEMOIZE", "STOP"):
+            raise ValueError("Unexpected LiveCodeBench encoding")
+    if len(strings) != 1:
+        raise ValueError("Missing private cases")
+    return json.loads(strings[0])
+
+
+def livecode(cache):
+    rows = {}
+    with asset("livecode", cache).open(encoding="utf8") as f:
+        for line in f:
+            x = json.loads(line)
+            if x["question_id"] in LCB_IDS:
+                rows[x["question_id"]] = x
+    for key in LCB_IDS:
+        x = rows[key]
+        cases = json.loads(x["public_test_cases"]) + decode_cases(x["private_test_cases"])
+        if len(cases) < 41 or any(t["testtype"] != "stdin" for t in cases):
+            raise ValueError(f"Unexpected LiveCodeBench cases for {key}")
+        yield {"id": "lcb/" + key, "area": x["difficulty"], "target": cases,
+               "prompt": x["question_content"] + "\nWrite a complete Python 3.12 program using only "
+               "the standard library. Read stdin and write stdout. Return only the program."}
+
+
+def enterprise(cache):
+    import pyarrow.parquet as pq
+    with zipfile.ZipFile(asset("seeds", cache)) as db:
+        for area in ("calendar", "email", "drive", "hybrid"):
+            count = 0
+            for row in pq.read_table(asset(area, cache)).to_pylist():
+                servers = json.loads(row["gym_servers_config"])
+                checks = json.loads(row["verifiers"])
+                if area == "hybrid" and {s["mcp_server_name"] for s in servers} != {"gym-calendar", "sn-csm-server"}:
+                    continue
+                if (not checks or any(s["seed_database_file"] not in db.namelist() for s in servers)
+                        or any(v["verifier_type"] != "database_state" or
+                               v["validation_config"]["comparison_type"] not in ("equals", "greater_than")
+                               for v in checks)):
+                    continue
+                yield {"id": "ops/" + row["task_id"], "area": area, "system": row["system_prompt"],
+                       "prompt": row["user_prompt"], "servers": servers, "target": checks,
+                       "tools": row["selected_tools"]}
+                count += 1
+                if count == 3:
+                    break
+
+
+COUNTS = {"screen": 64, "holdout": 256, "svg": 8, "ifbench": 32, "ifbench-all": 300,
+          "omniscience": 30, "omniscience-all": 300, "benchcad": 24, "benchcad-all": 2400,
+          "livecode": 12, "enterprise": 12}
+
+
+def build(panel, cache):
+    if panel in qc.PANELS:
+        items = qp.prepare(panel, cache)
+        qc.validate_panel(panel, items)
+    elif panel == "livecode":
+        items = list(livecode(cache))
+    elif panel == "enterprise":
+        items = list(enterprise(cache))
+    else:
+        func = {"ifbench": ifbench, "omniscience": omniscience, "benchcad": benchcad}[panel.split("-")[0]]
+        items = list(func(cache, panel.endswith("-all")))
+    if len(items) != COUNTS[panel] or len({x["id"] for x in items}) != len(items):
+        raise ValueError(f"Unexpected count or duplicate IDs in {panel}")
+    return items
