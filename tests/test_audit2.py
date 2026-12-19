@@ -270,3 +270,20 @@ class ReasoningAudit(unittest.TestCase):
                     with self.subTest(item=row["id"]):
                         self.assertTrue(any(word[index] != letter or ord(letter) - 96 != int(number)
                                             for word, letter, number in claims))
+
+
+    def test_position_puzzles_have_unambiguous_property_names(self):
+        cache = Path("results/quant-cache")
+        if not all((cache / sha).is_file() for _, sha in qp.SOURCES.values()):
+            self.skipTest("Optional cached reasoning datasets")
+        count = 0
+        for panel in ("screen", "holdout"):
+            for row in qp.prepare(panel, cache):
+                if row["area"] != "bbeh" or not row["prompt"].startswith("There are "):
+                    continue
+                count += 1
+                values = [v for s in row["prompt"].splitlines() if s.startswith("Everyone ")
+                          for v in s.split(": ")[1].rstrip(".").split(", ")]
+                with self.subTest(item=row["id"]):
+                    self.assertEqual(len(values), len(set(values)))
+        self.assertEqual(count, 14)

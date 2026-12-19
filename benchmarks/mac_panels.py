@@ -257,8 +257,8 @@ PANEL_DIGESTS = {
 # panel digest together with the expected ordered IDs and area assignments.
 LAYOUTS = {
     "smoke-screen": "e47f29ba5961ccbd0f0209616fe58890de1a1128c4c9753b33b0fc3009ee4cd6",
-    "screen": "8f9eb2ca7d7e5745e27297aa5f5c3c9f9c9ad9d5779e6c176a84d094c4201fb9",
-    "holdout": "4d9d55f527215ad5f4eb918cf220ffa39cc3a5a8729bd6633d210661af1b2ff7",
+    "screen": "634233bc0202d3f3a35e1a95beac0916fb10ca890e47b5fb15eb03595f9002f6",
+    "holdout": "36b76289157a3326310d4587ea2e01702aa931fc9c68e7d07dde411efc72fe03",
     "svg": "53f95b59973d76b288624c6069ea34ad7bbc0494662b9d36160ba511d72b56ce",
     "smoke-ifbench": "92dc07c55a1d1736e5e17d8b61db4a1937fdba410f2034440f506f37d69cfcc6",
     "ifbench": "f66799619d24029c2791a7bdcfd1129305658d4990bcd4d0c158a633620c00ed",

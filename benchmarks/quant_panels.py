@@ -152,7 +152,10 @@ def prepare(panel: str, cache: Path):
             # Preserve family counts and every other slot. In 118 spacing alone
             # triggers the key. In 273 and 309 the flagged letters are correct.
             reserve = {r[0]: r for r in rows[80:]}
-            replacements = {"118": "207", "273": "163", "309": "147"}
+            # Five position puzzles use an identical clue for two properties
+            # (biking as hobby and sport, Honda as car and motorbike).
+            replacements = {"118": "207", "273": "163", "309": "147",
+                            "190": "25", "120": "205", "403": "1", "44": "216", "225": "441"}
             rows = [reserve[replacements[r[0]]] if r[0] in replacements else r for r in rows[:80]]
         if len(rows) < end:
             raise ValueError(f"Insufficient {name} items")
