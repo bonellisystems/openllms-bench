@@ -1,0 +1,132 @@
+# Mac Studio quantization runs
+
+Use the same serving process, base checkpoint, prompt template and budget for each pack. The [runner](../benchmarks/mac_bench.py) talks to an already loaded OpenAI-compatible endpoint. It leaves model loading, cache policy and server settings under your control. Keep results under the ignored `results/` directory.
+
+## Start with ten requests
+
+From this repo on the Mac, with Git and [uv](https://docs.astral.sh/uv/) installed, run **one** command for the model currently loaded. These shortcuts use the [DeepSeek server](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-1214-Mac-Studio-M5-Ultra) on port 8080 or the [Qwen router](https://github.com/bonellisystems/Qwen4-35B-A3B-Mac-Studio-M5-Ultra/blob/main/router/qwen4_m5_router.py) on port 8895 at stock depth.
+
+```bash
+bash scripts/setup_mac.sh --smoke deepseek
+# Or, with the Qwen router running
+bash scripts/setup_mac.sh --smoke qwen
+```
+
+Setup installs Python 3.12 dependencies into `.venv-mac`, downloads public data and NLTK resources, checks local graders, then prints the report path. Plain `bash scripts/setup_mac.sh` does setup and checks without contacting a model. Docker is optional for all steps through the first comparison. Set `OPENLLMS_API_KEY` in your shell only if the endpoint requires it.
+
+Smoke uses four reasoning, two instruction, two CAD and two factual questions. It checks connectivity and answer handling. Inspect errors, missing usage, empty answers, truncations and timeouts before interpreting any score. Smoke metadata is deliberately marked unverified.
+
+## Compare two packs
+
+Run the following blocks in the same zsh or Bash session. Substitute the actual revisions, pack IDs and controls in the array and labels. Use a fresh output directory for each experiment. DeepSeek auto-selects the served ID if the server lists exactly one. Pass `--model` explicitly otherwise.
+
+```bash
+PY=.venv-mac/bin/python
+BENCH=benchmarks/mac_bench.py
+D=results/mac/pair-01
+SERVER=(--url http://127.0.0.1:8080/v1)
+# For Qwen, use this instead
+# SERVER=(--url http://127.0.0.1:8895/v1 --model qwen4-35b-a3b)
+STACK=(--engine 'engine@build' --base-revision 'model@base-sha'
+       --settings 'template@sha tokenizer@sha KV=fp16 depth=1 DP=1 routing=exact MTP=off prefix=off'
+       --effort off --concurrency 8 --temperature 0 --top-p 1)
+REF='reference@pack-sha'
+QUANT='candidate@pack-sha'
+
+# For custom URLs or model IDs, run the ten requests this way
+"$PY" "$BENCH" run --suite smoke "${SERVER[@]}" "${STACK[@]}" --pack "$REF" --out "$D/smoke"
+
+# Keep the reference loaded for both passes
+"$PY" "$BENCH" run --suite core,svg --repeat 2 "${SERVER[@]}" "${STACK[@]}" \
+  --pack "$REF" --out "$D/ref"
+open "$D/ref/report/index.html"
+```
+
+Use the first two passes to measure repeatability. Check which answers flip, how many outputs hit limits and whether the second pass benefits from a warm cache. If the server caches identical prompts, disable caching or reset it between separate runs. Record the actual cache policy. Repeat the warm-up after changing packs.
+
+```bash
+# Load the candidate from the same base revision first
+"$PY" "$BENCH" run --suite core,svg "${SERVER[@]}" "${STACK[@]}" \
+  --pack "$QUANT" --out "$D/quant"
+"$PY" "$BENCH" report "$D/ref/run-1" "$D/quant" --out "$D/comparison"
+open "$D/comparison/index.html"
+```
+
+The report links to a blind drawing ballot. Vote on all eight pairs before revealing labels, then print or save the result before closing the page. A single-run report previews its own images. Omniscience stays in review until graded below.
+
+For several candidates, append additional run directories before `--out`. Every comparison uses the first run as reference. Mismatched panels, budgets, worker images and judges stop the comparison. Use `--cross-model` to explicitly allow a different machine, engine, base revision or settings, for example Qwen versus DeepSeek. This measures complete systems. The runner records the labels you give it and cannot verify the weights behind an alias.
+
+## Choose how much to run
+
+| Suite or panel | Tasks | What is measured |
+|---|---:|---|
+| `smoke` | 10 | Short subset of core for setup |
+| `screen` | 64 | 16 each of FinQA calculations, CRUXEval output prediction, hard SuperGPQA physics and mechanics, and integer BBEH Mini problems |
+| `holdout` | 256 | 64 new items in each screen area |
+| `ifbench` / `ifbench-all` | 32 / 300 | [IFBench](https://github.com/allenai/IFBench/tree/36e538d6c7fd293a810c662db36f2e359f87855d) loose prompt pass and separate strict rate. The short panel varies the first constraint. This release contains 300 cases. |
+| `benchcad` / `benchcad-all` | 24 / 2,400 | [BenchCAD Code-QA](https://github.com/BenchCAD/BenchCAD-main) numeric magnitude ratio plus a signed correctness check. The short panel has one L3 or L4 question per part. Full QA clusters multiple questions per part, so the report omits independent-trial tests. |
+| `omniscience` / `omniscience-all` | 30 / 300 | [AA-Omniscience Public v1.1](https://huggingface.co/datasets/ArtificialAnalysis/AA-Omniscience-Public-v1.1), five per domain or the full public release |
+| `core` | 150 | Screen, short IFBench, Code-QA and Omniscience. 120 automatically scored, 30 requiring a fixed judge. |
+| `confirm` | 880 | Holdout, full IFBench, full public Omniscience and short Code-QA. Only the holdout is intentionally disjoint from core. |
+| `svg` | 8 | Pelican bicycle, tandem, clock, transit map, lighthouse, bar chart, interlocking rings and reflection |
+| `livecode` | 12 | [LiveCodeBench](https://huggingface.co/datasets/livecodebench/code_generation_lite) test6 AtCoder subset. Python 3.12 stdin programs, public and private cases, four seconds per case. |
+| `codeedit` | 10 | [BenchCAD CodeEdit](https://github.com/BenchCAD/BenchCAD-main/tree/83883c84424389e3f83bdb6c422286335f813088/CodeEdit), two edits per category across ten families, with target and output views |
+| `enterprise` | 12 | [EnterpriseOps-Gym](https://github.com/ServiceNow/EnterpriseOps-Gym) oracle tool sets, three each for calendar, email, drive and hybrid calendar/CSM. Pass requires all selected SQL state checks. |
+| `science-one` / `science` | 1 / 5 | [Terminal-Bench-Science 0.1](https://github.com/harbor-framework/terminal-bench-science/tree/v0.1.0) symbolic regression alone or with lake ice phenology, structural modes from video, foraging behavior and stellar motion |
+| `terminal` | 3 | [Terminal-Bench 4.1](https://github.com/harbor-framework/terminal-bench/tree/v4.1.0) cargo dispatch, musical harmony and production planning |
+| `all` | 456 | Core, holdout, SVG and all five Docker panels using the five-task science selection. One answer per prompt or one agent trial per task. |
+
+Comma-separated names combine panels. `all` is the standard local selection. The expanded `-all` datasets overlap their smaller selections. Keep those runs separate. The public tasks, custom budgets and local graders yield an OpenLLMs profile. Artificial Analysis scores use other splits and protocols. See the [crosswalk](open-evaluations.md) for coverage and access limits.
+
+## Judge factual answers
+
+Load a separate, fixed local grading model once both packs have answered. Replace the example matcher ID, revision and port. Each call writes one scored panel to a separate folder and preserves candidate generations. For `confirm` use `omniscience-all.json`.
+
+```bash
+JUDGE=(--url http://127.0.0.1:8081/v1 --judge-model 'matcher-id' --judge-revision 'matcher@sha')
+"$PY" "$BENCH" judge "$D/ref/run-1/omniscience.json" "${JUDGE[@]}" --out "$D/judged-ref"
+"$PY" "$BENCH" judge "$D/quant/omniscience.json" "${JUDGE[@]}" --out "$D/judged-quant"
+"$PY" "$BENCH" report "$D/judged-ref" "$D/judged-quant" --out "$D/factual"
+open "$D/factual/index.html"
+```
+
+The public grader prompt requests one label. Correct earns +1, wrong −1, partial or abstained 0. The net percentage uses all attempts. Cut, empty, filtered and timed-out responses remain visible and contribute zero. Malformed matcher replies block publication of that panel. Review changed labels against the answer key before citing a close result.
+
+## Run code, tools and scientific tasks
+
+Use Docker Desktop with Linux containers and amd64 emulation for the four EnterpriseOps images. The other panels build or pull Linux images. Budget several GB for images and datasets, including 1.31 GB of video for one science task. Downloads and builds use the network. Model-generated Python and shell commands run inside restricted, network-disabled containers without host mounts. The EnterpriseOps services bind to random loopback ports and use disposable synthetic databases. Run on an isolated Docker installation without sensitive credentials.
+
+Run the checks before measuring each new host or image build. They use **zero model requests**. The science and terminal controls may take a long time.
+
+```bash
+"$PY" "$BENCH" check --suite livecode,codeedit,enterprise,science-one
+"$PY" "$BENCH" check --suite terminal,science
+
+# With the reference loaded
+JOBS=livecode,codeedit,enterprise,science-one
+"$PY" "$BENCH" run --suite "$JOBS" "${SERVER[@]}" "${STACK[@]}" --pack "$REF" --out "$D/work-ref"
+# With the candidate loaded
+"$PY" "$BENCH" run --suite "$JOBS" "${SERVER[@]}" "${STACK[@]}" --pack "$QUANT" --out "$D/work-quant"
+"$PY" "$BENCH" report "$D/work-ref" "$D/work-quant" --out "$D/work"
+open "$D/work/index.html"
+```
+
+- LiveCodeBench checks a known solution, a wrong program and a syntax error. Expected answers stay outside the worker. A single wrong case fails the task.
+- CodeEdit exports the submitted program to STEP, then opens the solid in a second container with the hidden target. It uses the [upstream voxel grader](https://github.com/BenchCAD/BenchCAD-main/blob/83883c84424389e3f83bdb6c422286335f813088/benchcad_core/scoring/iou.py), the dataset baseline and CadQuery 2.8.0. The main continuous score is mean normalized improvement in voxel overlap. The local binary pass threshold is 95% improvement. Invalid geometry scores zero. Controls run ten reference programs and one unchanged program.
+- EnterpriseOps checks tool discovery and rejects a passing initial database. It scores the supplied state checks, which cannot establish the absence of every possible side effect.
+- Terminal tasks require both an unchanged workspace scoring 0 and the supplied solution scoring 1 in `check`. The agent sees the offline workspace. A separate verifier receives only declared files. The music task has two Python packages preinstalled for offline use.
+- The server must support native tool calls for agent panels. Agents run serially, up to 24 model turns and 900 seconds per task by default. Shell commands have 60 seconds each. For compute-heavy science, compare a separate pair with `--suite science --timeout 3600 --max-tokens 4096`. Record any limit hits.
+
+For a complete standard run, first use `check --suite all`, then run the command below for each pack with distinct output paths. Use the shorter blocks above while screening many variants.
+
+```bash
+"$PY" "$BENCH" run --suite all "${SERVER[@]}" "${STACK[@]}" --pack "$REF" --out "$D/all-ref"
+```
+
+## Read the result
+
+- Look first at the number solved and which tasks changed. Use the 256 fresh questions to check whether losses repeat. The exact McNemar p-values are unadjusted. The one-sided 95% loss bound assumes independent questions. Small samples can expose failures while leaving the ranking uncertain.
+- Compare wall time, p95 request time, solved tasks per hour and output tokens per solve. The tokens-per-solve numerator includes failed attempts. The shared-output columns restrict both packs to the same successful tasks. Missing usage displays a dash. Panel wall time excludes setup, image builds and offline grading. Agent time includes tools and verification. Grading and judge times are recorded separately where applicable.
+- Text defaults use 1,024 output tokens, IFBench 2,048, Omniscience 256, LiveCodeBench 4,096 and drawing or CAD editing 8,192. A thinking run uses at least 4,096 by default. `--effort off` requests no thinking. `--effort default` omits both controls. Check what your server actually honors. Apply any override to both sides.
+- Each output contains per-panel JSON, generation snapshots, and an offline `report/index.html`. The paired `comparison.json` lists changed IDs and shared-task efficiency. Save raw data locally. Answers, code, drawings and tool transcripts can contain sensitive or untrusted content. Inspect the aggregate report before sharing it.
+- Keep MAX SLO measurements separate. Use the [concurrency ladder](../benchmarks/bench_concurrency.py) and [Apple thermal checks](../thermal/macos_apple_silicon/) with the [fixed-load comparison protocol](quantization.md#blind-drawings-and-visual-stress). Eight SVG tasks cannot sustain hundreds of concurrent requests.

@@ -14,7 +14,7 @@ Start on **one machine that fits both packs**, using one server build. For Qwen,
 | 3 · application | A fixed set of IFBench, LiveCodeBench, stateful tools and scientific computing tasks below | Can the pack do real work within budget? |
 | 4 · load and visuals | Fixed c=1 and c=8, then the shared SLO limit, then each pack's own limit | How many acceptable results can this deployment actually deliver? |
 
-Stages 1–2 and the eight-drawing blind review below are implemented here. The external suites and the interactive scene tests are separate runs. The counts, caps and decision margins here are suggested starting values. Keep pilot, confirmation, production and saturation results separate.
+For stages 1–3, blind SVG voting and rendered CAD comparisons, use the [Mac Studio workflow](mac-studio.md). The lightweight runner below supports stages 1–2 and the drawings with HTTPX alone. The counts, caps and decision margins are suggested starting values. Keep pilot, confirmation, production and saturation results separate.
 
 ### Prepare once
 
@@ -134,7 +134,7 @@ The pack starts with [Simon Willison's pelican](https://github.com/simonw/pelica
 
 | Next visual test | What would distinguish the packs? |
 |---|---|
-| [BenchCAD](https://github.com/BenchCAD/BenchCAD-main) | Best next objective test. Start with CodeEdit for text endpoints, then Vision2Code on vision endpoints. Show the target and generated part at the same camera angles, with the voxel overlap score and failed geometry count. |
+| [BenchCAD](https://github.com/BenchCAD/BenchCAD-main) | The [Mac workflow](mac-studio.md) runs Code-QA and ten CodeEdit tasks on text endpoints. It shows the target and generated part from the same angle, voxel overlap and failed geometry counts. Vision2Code needs a separate vision endpoint. |
 | [AA-3D public briefs](https://artificialanalysis.ai/evaluations/aa-3d) plus [Voxel Race](https://github.com/ciru-ai/voxel-race) | Replay the same camera and inputs. Count builds, nonblank frames, functional interactions and blind preferences separately. The [AA protocol](https://artificialanalysis.ai/methodology/aa-3d) also checks render errors and minimum frame progress. |
 | [WebGen-Bench](https://github.com/mnluzimu/WebGen-Bench) | Compare a web app before and after scripted actions. Verify state change, keyboard flow and mobile overflow. Use local assertions where upstream grading needs a model. |
 | [HyperFrames](https://github.com/heygen-com/hyperframes) | Render a short product animation on a fixed clock. Compare frames at specified beats for clipping, correct data, motion continuity and legible text. |

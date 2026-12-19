@@ -8,6 +8,15 @@ Works against **any OpenAI-compatible `/v1` endpoint** (Basalt, Splash, TensorFo
 
 ## Comparing quantized weights
 
+**[Mac Studio benchmark runbook](docs/mac-studio.md)** · With Git and uv installed, run one of these from the repo on the Mac while the corresponding server is loaded.
+
+```bash
+bash scripts/setup_mac.sh --smoke deepseek  # localhost port 8080
+bash scripts/setup_mac.sh --smoke qwen      # stock depth on the router at port 8895
+```
+
+Each shortcut checks the graders and sends ten requests. The [Mac runner](benchmarks/mac_bench.py) then supports a 150-prompt core, 256 fresh confirmation questions, blind SVG voting, rendered BenchCAD edits and optional Docker tasks for coding, enterprise tools and terminal work. The offline HTML report shows paired changes, wall time and tokens spent on the same solved tasks.
+
 Start with the [paired quantization guide](docs/quantization.md) and the [public alternatives to 45 Artificial Analysis evaluations](docs/open-evaluations.md). The optional [comparison runner](benchmarks/quant_compare.py) uses 64 screening items, a separate 256-item confirmation panel and eight blind SVG comparisons. It reports per-area gains and losses, solved tasks/hour, output per solve and matched-task latency. These custom panels have separate scores from IQ v1/v2.
 
 ## Included Benchmarks & Standards
