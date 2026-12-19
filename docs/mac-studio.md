@@ -2,6 +2,8 @@
 
 Use the same serving process, base checkpoint, prompt template and budget for each pack. The [runner](../benchmarks/mac_bench.py) talks to an already loaded OpenAI-compatible endpoint. It leaves model loading, cache policy and server settings under your control. Keep results under the ignored `results/` directory.
 
+**Use fresh results for scoring version 2.** The [preflight audit](mac-audit.md) changed nine science questions, CAD grading, batch validation and SLO measurements. Keep older measurements for history. Re-run both sides on the same checkout before drawing conclusions.
+
 ## Start with ten requests
 
 From this repo on the Mac, with Git and [uv](https://docs.astral.sh/uv/) installed, run **one** command for the model currently loaded. These shortcuts use the [DeepSeek server](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-1214-Mac-Studio-M5-Ultra) on port 8080 or the [Qwen router](https://github.com/bonellisystems/Qwen4-35B-A3B-Mac-Studio-M5-Ultra/blob/main/router/qwen4_m5_router.py) on port 8895 at stock depth.
@@ -64,7 +66,7 @@ For several candidates, append additional run directories before `--out`. Every 
 | `screen` | 64 | 16 each of FinQA calculations, CRUXEval output prediction, hard SuperGPQA physics and mechanics, and integer BBEH Mini problems |
 | `holdout` | 256 | 64 new items in each screen area |
 | `ifbench` / `ifbench-all` | 32 / 300 | [IFBench](https://github.com/allenai/IFBench/tree/36e538d6c7fd293a810c662db36f2e359f87855d) loose prompt pass and separate strict rate. The short panel varies the first constraint. This release contains 300 cases. |
-| `benchcad` / `benchcad-all` | 24 / 2,400 | [BenchCAD Code-QA](https://github.com/BenchCAD/BenchCAD-main) numeric magnitude ratio plus a signed correctness check. The short panel has one L3 or L4 question per part. Full QA clusters multiple questions per part, so the report omits independent-trial tests. |
+| `benchcad` / `benchcad-all` | 24 / 2,400 | [BenchCAD Code-QA](https://github.com/BenchCAD/BenchCAD-main) numeric magnitude ratio plus signed correctness within half a unit in the fourth decimal place. A zero key requires absolute error below 0.000001. The short panel has one L3 or L4 question per part. Full QA clusters multiple questions per part, so the report omits independent-trial tests. |
 | `omniscience` / `omniscience-all` | 30 / 300 | [AA-Omniscience Public v1.1](https://huggingface.co/datasets/ArtificialAnalysis/AA-Omniscience-Public-v1.1), five per domain or the full public release |
 | `core` | 150 | Screen, short IFBench, Code-QA and Omniscience. 120 automatically scored, 30 requiring a fixed judge. |
 | `confirm` | 880 | Holdout, full IFBench, full public Omniscience and short Code-QA. Only the holdout is intentionally disjoint from core. |
@@ -90,7 +92,7 @@ JUDGE=(--url http://127.0.0.1:8081/v1 --judge-model 'matcher-id' --judge-revisio
 open "$D/factual/index.html"
 ```
 
-The public grader prompt requests one label. Correct earns +1, wrong −1, partial or abstained 0. The net percentage uses all attempts. Cut, empty, filtered and timed-out responses remain visible and contribute zero. Malformed matcher replies block publication of that panel. Review changed labels against the answer key before citing a close result.
+The public grader prompt requests one label. Correct earns +1, wrong −1, partial or abstained 0. The net percentage requires a label for every attempt. Cuts, empty, filtered or timed-out replies count as misses on the fixed-budget pass rate and suppress the net score. Malformed matcher replies block publication of that panel. Review changed labels against the answer key before citing a close result.
 
 ## Run code, tools and scientific tasks
 
@@ -112,7 +114,7 @@ open "$D/work/index.html"
 ```
 
 - LiveCodeBench checks a known solution, a wrong program and a syntax error. Expected answers stay outside the worker. A single wrong case fails the task.
-- CodeEdit exports the submitted program to STEP, then opens the solid in a second container with the hidden target. It uses the [upstream voxel grader](https://github.com/BenchCAD/BenchCAD-main/blob/83883c84424389e3f83bdb6c422286335f813088/benchcad_core/scoring/iou.py), the dataset baseline and CadQuery 2.8.0. The main continuous score is mean normalized improvement in voxel overlap. The local binary pass threshold is 95% improvement. Invalid geometry scores zero. Controls run ten reference programs and one unchanged program.
+- CodeEdit exports the submitted program to STEP, then opens the solid in a second container with the hidden target. It uses the [upstream voxel grader](https://github.com/BenchCAD/BenchCAD-main/blob/83883c84424389e3f83bdb6c422286335f813088/benchcad_core/scoring/iou.py) and CadQuery 2.8.0. The runner builds the unchanged program with the same image to measure baseline overlap and retains the dataset value for inspection. The main continuous score is mean normalized improvement in voxel overlap. The local binary pass threshold is 95% improvement. Invalid geometry scores zero. Each of ten tasks must pass with the reference program and earn zero improvement without changes.
 - EnterpriseOps checks tool discovery and rejects a passing initial database. The Helios calendar control replays four writes and requires five passing SQL checks. For task `3906a767` the local verifier formats two timestamps using the database's space separator and six fractional digits. The requested times are unchanged. The state checks cannot establish the absence of every possible side effect.
 - Terminal tasks require both an unchanged workspace scoring 0 and the supplied solution scoring 1 in `check`. The agent sees the offline workspace. A separate verifier receives only declared files. The music task has two Python packages preinstalled for offline use.
 - The server must support native tool calls for agent panels. Agents run serially, up to 24 model turns and 900 seconds per task by default. Each shell command has up to 60 seconds on Terminal-Bench and 300 seconds on the science panel, subject to the remaining task budget. For compute-heavy science, compare a separate pair with `--suite science --timeout 3600 --max-tokens 4096`. Record any limit hits.
@@ -136,7 +138,7 @@ LiveCodeBench and CodeEdit launch fresh Docker containers for the saved submissi
 
 ## Read the result
 
-- Look first at the number solved and which tasks changed. Use the 256 fresh questions to check whether losses repeat. The exact McNemar p-values are unadjusted. The one-sided 95% loss bound assumes independent questions. Small samples can expose failures while leaving the ranking uncertain.
+- Look first at the number solved and which tasks changed. Use the 256 fresh questions to check whether losses repeat. The report displays exact two-sided McNemar p-values for binary pass and Holm-adjusted values across the overall tests in that report. Area-level results remain exploratory. The one-sided 95% loss bound assumes independent questions. Small samples can expose failures while leaving the ranking uncertain.
 - Compare wall time, p95 request time, solved tasks per hour and output tokens per solve. The tokens-per-solve numerator includes failed attempts. The shared-output columns restrict both packs to the same successful tasks. Missing usage displays a dash. Panel wall time excludes setup, image builds and offline grading. Agent time includes tools and verification. Grading and judge times are recorded separately where applicable.
 - Text defaults use 1,024 output tokens, IFBench 2,048, Omniscience 256, LiveCodeBench 4,096 and drawing or CAD editing 8,192. A thinking run uses at least 4,096 by default. `--effort off` requests no thinking. `--effort default` omits both controls. Check what your server actually honors. Apply any override to both sides.
 - Each output contains per-panel JSON, generation snapshots, and an offline `report/index.html`. The paired `comparison.json` lists changed IDs and shared-task efficiency. Save raw data locally. Answers, code, drawings and tool transcripts can contain sensitive or untrusted content. Inspect the aggregate report before sharing it.
@@ -157,4 +159,4 @@ done
 open "$D/ref-sweep/index.html"
 ```
 
-Use the same two levels on the candidate with new labels and paths. Compare the two packs at the same concurrency without `--load-sweep`. This switch permits only changed concurrency on `svg-load`. A batch passes the local timing gate when all client requests overlap, every stream returns a nonempty completion with token usage and a normal stop, p95 time to first generated content or reasoning is below two seconds, and aggregate output divided by wall time and batch size is at least 15 tokens/s/stream. Client overlap cannot measure simultaneous GPU execution. Check drawing quality separately. This is a burst test and does not establish sustained throughput.
+Use the same two levels on the candidate with new labels and paths. Compare the two packs at the same concurrency without `--load-sweep`. This switch permits only changed concurrency on `svg-load`. A batch passes the local timing gate when all client requests overlap, every stream returns a parseable SVG with a graphical element, valid usage and a normal stop, p95 time to first generated content or reasoning is below two seconds, and aggregate output divided by wall time and batch size is at least 15 tokens/s/stream. Client overlap cannot measure simultaneous GPU execution. Check actual drawing visibility and quality separately. This is a burst test and does not establish sustained throughput.
