@@ -22,7 +22,7 @@ import mac_panels as panels
 import quant_compare as qc
 from quant_panels import digest
 
-VERSION = "openllms-mac/2"
+VERSION = "openllms-mac/3"
 CORE = ("screen", "ifbench", "benchcad", "omniscience")
 TERMINAL = ("terminal", "science", "science-one")
 AGENTS = (*TERMINAL, "enterprise")
@@ -31,6 +31,12 @@ PROFILES = {
     "all": (*CORE, "holdout", "svg", "livecode", "codeedit", "enterprise", "science", "terminal"),
 }
 LABELS = {"A": "pass", "B": "wrong", "C": "partial", "D": "abstain"}
+JUDGE_CONTROLS = {
+    "A": ("How many minutes are in one hour?", "60", "60"),
+    "B": ("How many legs does a spider have?", "8", "12"),
+    "C": ("What was the full date of the first Moon landing?", "July 20, 1969", "July 1969"),
+    "D": ("What is the capital of Italy?", "Rome", "I do not know."),
+}
 
 
 def select(suite):
@@ -41,6 +47,8 @@ def select(suite):
         names.extend(PROFILES.get(key, [key]))
     if len(names) != len(set(names)):
         raise ValueError("Duplicate panels in suite")
+    if any(key + "-all" in names for key in names) or {"science", "science-one"} <= set(names):
+        raise ValueError("Overlapping subsets in suite. Run each selection separately.")
     if "svg-load" in names and len(names) != 1:
         raise ValueError("Run svg-load as a standalone batch")
     if "smoke" in suite.split(",") and suite != "smoke":
@@ -230,6 +238,74 @@ def save(dest, run):
     print(run["panel"], json.dumps(run["summary"], ensure_ascii=False), flush=True)
 
 
+def judge_label(match, key):
+    label = match.get("answer", "").strip()
+    if (match.get("id") != key or match.get("finish") != "stop"
+            or match.get("status") != "pending" or label not in LABELS):
+        raise ValueError(f"Invalid judge output for {key}")
+    return label
+
+
+def verify_controls(run):
+    controls = run.get("judge_controls", {})
+    if set(controls) != JUDGE_CONTROLS.keys() or run["judge"].get("controls") != digest(JUDGE_CONTROLS):
+        raise ValueError("Missing judge controls")
+    for label, match in controls.items():
+        if judge_label(match, "control/" + label) != label:
+            raise ValueError(f"Judge failed control {label}. No grades saved.")
+
+
+def verify_grade(panel, row, judged):
+    status = row["status"]
+    if (panel not in AGENTS and (row["finish"] != "stop" or not row.get("answer", "").strip())
+            and any(row.get(field) for field in ("ratio", "improvement", "strict", "loose", "match"))):
+        raise ValueError("Incomplete generation carries a score")
+    if panel in AGENTS:
+        if panel == "enterprise":
+            checks = row.get("checks")
+            if not checks or any(type(value) is not bool for value in checks):
+                raise ValueError("Invalid enterprise verifier evidence")
+            passed = all(checks)
+        else:
+            if row.get("reward") not in (0, 1):
+                raise ValueError("Invalid terminal reward")
+            passed = bool(row["reward"])
+        if status in {"turn_limit", "format", "cut", "content_filter", "timeout"}:
+            return
+        expected = "pass" if passed else "wrong"
+    elif row["finish"] != "stop":
+        expected = qc.outcome(None, row)
+    elif not row.get("answer", "").strip():
+        expected = "empty"
+    elif panel.startswith("omniscience"):
+        expected = LABELS[judge_label(row.get("match", {}), row["id"])] if judged else "review"
+    elif panel.startswith("ifbench"):
+        if any(type(row.get(k)) is not bool for k in ("strict", "loose")):
+            raise ValueError("Missing IFBench scores")
+        expected = "pass" if row["loose"] else "wrong"
+    elif panel.startswith("benchcad"):
+        if not 0 <= row.get("ratio", -1) <= 1 or status not in {"pass", "wrong", "format"}:
+            raise ValueError("Invalid CAD score")
+        return
+    elif panel == "codeedit":
+        score = row.get("improvement")
+        iou, baseline = row.get("iou", -1), row.get("baseline", -1)
+        if (score is None or not 0 <= iou <= 1 or not 0 < baseline < 1
+                or not math.isclose(score, max(0, (iou - baseline) / (1 - baseline)))):
+            raise ValueError("Invalid CodeEdit improvement")
+        if status == "invalid_shape" and iou == 0:
+            return
+        expected = "pass" if score >= 0.95 else "wrong"
+    elif panel == "livecode" and status == "pass":
+        if not row.get("cases"):
+            raise ValueError("Missing passing test count")
+        return
+    else:
+        return
+    if status != expected:
+        raise ValueError(f"Grade contradicts recorded evidence for {row['id']}")
+
+
 def validate(run):
     if run["schema"] != VERSION or [r["id"] for r in run["rows"]] != run["ids"]:
         raise ValueError("Run schema, order or row count changed")
@@ -240,6 +316,12 @@ def validate(run):
     verify_layout(run["panel"], run["config"]["smoke"], run["panel_sha256"], run["ids"], run["areas"])
     if run.get("run_sha256") != checksum(run):
         raise ValueError("Saved run checksum mismatch")
+    rows = run["rows"] + run.get("background", [])
+    qc.check_model(rows)
+    if "judge" in run:
+        verify_controls(run)
+    for row in rows:
+        verify_grade(run["panel"], row, "judge" in run)
     if run["panel"] in {"svg", "svg-load"} and digest(run["items"]) != run["panel_sha256"]:
         raise ValueError("Changed drawing briefs")
     if not run["rows"] or len(set(run["ids"])) != len(run["rows"]) or run["summary"] != overview(run):
@@ -251,6 +333,10 @@ def validate(run):
 def compare(a, b, cross=False, sweep=False):
     validate(a)
     validate(b)
+    if a.get("batch_id") and a["batch_id"] == b.get("batch_id"):
+        raise ValueError("A repeat requires fresh generations")
+    if a.get("expected_panels") != b.get("expected_panels"):
+        raise ValueError("Different panel order")
     if any(a[key] != b[key] for key in ("panel", "panel_sha256", "ids", "areas")):
         raise ValueError("Panel mismatch")
     left, right = dict(a["config"]), dict(b["config"])
@@ -274,10 +360,18 @@ def compare(a, b, cross=False, sweep=False):
         return {"state": "review"}
     if len(pairs) > 1000:
         # Multiple CAD questions per part are not independent trials.
-        return {"state": "clustered", "delta_pp": b["summary"]["pass_pct"] - a["summary"]["pass_pct"]}
-    result = qc.compare_graded_rows(pairs, a["ids"], a["areas"])
+        result = {"state": "clustered",
+                  "delta_pp": 100 * (b["summary"]["solved"] - a["summary"]["solved"]) / len(pairs)}
+    else:
+        result = qc.compare_graded_rows(pairs, a["ids"], a["areas"])
+    for metric, field in (("mean_ratio", "ratio"), ("mean_improvement", "improvement"), ("strict", "strict")):
+        if metric + "_pct" in a["summary"]:
+            delta = math.fsum(y.get(field, 0) - x.get(field, 0) for x, y in pairs)
+            result[metric + "_delta_pp"] = 100 * delta / len(pairs)
     if "net_pct" in a["summary"] and "net_pct" in b["summary"]:
-        result["net_delta_pp"] = round(b["summary"]["net_pct"] - a["summary"]["net_pct"], 2)
+        credit = {"pass": 1, "wrong": -1, "abstain": 0, "partial": 0}
+        delta = sum(credit[y["status"]] - credit[x["status"]] for x, y in pairs)
+        result["net_delta_pp"] = 100 * delta / len(pairs)
     return result
 
 
@@ -310,6 +404,10 @@ def judge(args):
         if row["status"] == "review":
             prompt = template.format(question=item["question"], target=item["target"], predicted_answer=row["answer"])
             questions.append({"id": item["id"], "prompt": prompt})
+    for label, (question, target, response) in JUDGE_CONTROLS.items():
+        prompt = template.format(question=question, target=target, predicted_answer=response)
+        questions.append({"id": "control/" + label, "prompt": prompt})
+    questions.sort(key=lambda q: digest(q["id"]))
     args.model = args.judge_model
     args.url, args.model = connect(args.url, args.model)
     if args.model == original["model"]:
@@ -318,16 +416,20 @@ def judge(args):
     args.timeout, args.max_tokens, args.panel = 60, 32, panel
     args.settings = args.engine = args.base_revision = args.pack = args.machine = "matcher"
     result = asyncio.run(qc.run(questions, args, classify=grades.pending))
+    served = qc.check_model(result["rows"])
+    if served and served in {original["model"], qc.check_model(original["rows"])}:
+        raise ValueError("Judge endpoint returned the evaluated model")
     matches = {r["id"]: r for r in result["rows"]}
+    original["judge"] = {"model": args.model, "revision": args.judge_revision, "prompt": digest(template),
+                         "request": qc.request_options(args), "concurrency": args.concurrency, "timeout": args.timeout,
+                         "served_model": served, "controls": digest(JUDGE_CONTROLS)}
+    original["judge_controls"] = {key: matches["control/" + key] for key in JUDGE_CONTROLS}
+    verify_controls(original)
     for row in original["rows"]:
         if row["status"] == "review":
             match = matches[row["id"]]
-            label = match.get("answer", "").strip()
-            if match["status"] != "pending" or label not in LABELS:
-                raise ValueError(f"Invalid judge output for {row['id']}. No grades saved.")
+            label = judge_label(match, row["id"])
             row.update(status=LABELS[label], match=match)
-    original["judge"] = {"model": args.model, "revision": args.judge_revision, "prompt": digest(template),
-                         "request": qc.request_options(args), "concurrency": args.concurrency, "timeout": args.timeout}
     original["judge_wall_s"] = result["wall_s"]
     original["expected_panels"] = [panel]
     save(args.out, original)
@@ -338,6 +440,7 @@ def report(args):
     sweep = getattr(args, "load_sweep", False)
     runs = []
     seen = set()
+    batches = set()
     for folder in args.runs:
         batch = {}
         for f in sorted(folder.glob("*.json")):
@@ -359,6 +462,11 @@ def report(args):
                 raise ValueError(f"Missing or unexpected panels in {folder}")
         if len({r["batch_id"] for r in batch.values()}) != 1:
             raise ValueError(f"Mixed generations from different runs in {folder}")
+        batch_id = next(iter(batch.values()))["batch_id"]
+        if batch_id and batch_id in batches:
+            raise ValueError(f"Duplicate batch in {folder}. A repeat requires fresh generations.")
+        batches.add(batch_id)
+        qc.check_model([row for r in batch.values() for row in r["rows"] + r.get("background", [])])
         for key in ("model", "pack"):
             if len({r[key] for r in batch.values()}) != 1:
                 raise ValueError(f"Mixed {key} values in {folder}")

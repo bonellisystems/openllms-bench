@@ -52,16 +52,26 @@ def usage_counts(usage, max_tokens=None):
 
 def parse_reply(data, max_tokens=None):
     choices = data["choices"]
-    if len(choices) != 1:
+    if data.get("error") is not None or len(choices) != 1 or choices[0].get("index", 0) != 0:
         raise ValueError("Expected exactly one choice")
     choice = choices[0]
     finish = choice["finish_reason"]
+    if choice["message"].get("tool_calls") or choice["message"].get("function_call"):
+        raise ValueError("Unexpected tool call in a text response")
     content = choice["message"].get("content")
     if content is None:
         content = ""
     if not isinstance(content, str) or finish not in ("stop", "length", "max_tokens", "content_filter"):
         raise ValueError("Unsupported reply")
-    return {"finish": finish, "answer": content, **usage_counts(data.get("usage"), max_tokens)}
+    return {"finish": finish, "answer": content, "served_model": data.get("model"),
+            **usage_counts(data.get("usage"), max_tokens)}
+
+
+def check_model(rows):
+    models = {row["served_model"] for row in rows if row.get("served_model") is not None}
+    if len(models) > 1 or any(not isinstance(m, str) or not m.strip() for m in models):
+        raise ValueError("Inconsistent model IDs in server replies")
+    return next(iter(models), None)
 
 
 def outcome(item, row):
@@ -127,6 +137,7 @@ def validate_run(result):
     if result["schema"] != VERSION:
         raise ValueError("Wrong scoring version")
     validate_panel(result["panel"], result["items"])
+    check_model(result["rows"])
     if not math.isfinite(result["wall_s"]) or result["wall_s"] <= 0:
         raise ValueError("Invalid run duration")
     for item, row in zip(result["items"], result["rows"], strict=True):
@@ -199,6 +210,8 @@ def compare(ref, cand):
               "reference": summary(ref), "candidate": summary(cand)}
     if any(row["status"] == "error" for pair in pairs for row in pair):
         raise ValueError("Infrastructure or response errors. Inspect run files and repeat the full panel.")
+    if any(all(row["status"] == "timeout" for row in r["rows"]) for r in (ref, cand)):
+        raise ValueError("Every request timed out for a run")
     if ref["panel"] == "svg":
         return report
     report.update(compare_graded_rows(pairs, [i["id"] for i in ref["items"]], [i["area"] for i in ref["items"]]))

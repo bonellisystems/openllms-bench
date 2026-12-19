@@ -138,13 +138,20 @@ def render(batches, diffs, cross, path):
             html.append(drawings(runs, labels))
         comparison = []
         for i, diff in enumerate(diffs, 1):
-            if "overall" not in diff[panel]:
-                continue
             d = diff[panel]
+            if d.get("state") == "clustered":
+                html.append(f'<p>{i+1} vs 1 · Pass {d["delta_pp"]:+.2f} pp · '
+                            f'Magnitude ratio {d["mean_ratio_delta_pp"]:+.2f} pp. '
+                            'Several questions share a part. Paired significance tests withheld.</p>')
+            if "overall" not in d:
+                continue
             p, shared = d["overall"], d["both_solved"]
             delta = f'{p["delta_pp"]:+.2f} pp'
-            if "net_delta_pp" in d:
-                delta += f'<small>Net {d["net_delta_pp"]:+.2f} pp</small>'
+            for field, label in (("net_delta_pp", "Net"), ("strict_delta_pp", "Strict"),
+                                 ("mean_ratio_delta_pp", "Magnitude ratio"),
+                                 ("mean_improvement_delta_pp", "Normalized IoU")):
+                if field in d:
+                    delta += f'<small>{label} {d[field]:+.2f} pp</small>'
             comparison.append([f"{i+1} vs 1", delta, f'<span class="gain">{p["gains"]}</span>',
                                f'<span class="loss">{p["losses"]}</span>', p["both_pass"], f'{p["exact_mcnemar_p"]:.4g}',
                                f'{p["holm_p"]:.4g}',

@@ -9,7 +9,7 @@ import urllib.request
 from xml.etree import ElementTree
 from pathlib import Path
 
-VERSION = "openllms-paired/2"
+VERSION = "openllms-paired/3"
 # Original source files only. Do not publish the generated manifests or raw answers.
 SOURCES = {
     "finqa": (

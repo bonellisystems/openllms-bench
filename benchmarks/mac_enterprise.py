@@ -12,7 +12,7 @@ from contextlib import contextmanager
 import httpx
 
 from mac_panels import asset
-from quant_compare import usage_counts
+from quant_compare import check_model, usage_counts
 
 # Official project images currently ship amd64. Use Docker emulation on Apple Silicon.
 IMAGES = {
@@ -156,6 +156,7 @@ def agent(item, client, args, payload, tools, invoke):
     counts = {"input": 0, "output": 0, "reasoning": 0}
     start = time.perf_counter()
     status = "turn_limit"
+    served_model = None
     for turn in range(1, MAX_TURNS + 1):
         remaining = args.timeout - (time.perf_counter() - start)
         if remaining <= 0:
@@ -169,6 +170,7 @@ def agent(item, client, args, payload, tools, invoke):
             status = "timeout"
             break
         body = r.raise_for_status().json()
+        served_model = check_model([{"served_model": served_model}, {"served_model": body.get("model")}])
         if body.get("error") is not None or len(body["choices"]) != 1 or body["choices"][0].get("index", 0) != 0:
             raise ValueError("Expected exactly one agent choice")
         choice = body["choices"][0]
@@ -214,7 +216,7 @@ def agent(item, client, args, payload, tools, invoke):
     if status == "timeout":
         counts = dict.fromkeys(counts)
     return dict(counts, id=item["id"], seconds=time.perf_counter() - start, status=status,
-                turns=turn, transcript=messages[2:])
+                turns=turn, transcript=messages[2:], served_model=served_model)
 
 
 def trial(item, state, client, args, payload):
