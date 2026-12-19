@@ -11,7 +11,7 @@ from contextlib import contextmanager
 
 import httpx
 
-from mac_panels import asset
+from mac_panels import CALENDAR_CONTROL, asset
 
 # Official project images currently ship amd64. Use Docker emulation on Apple Silicon.
 IMAGES = {
@@ -197,6 +197,30 @@ def trial(item, state, client, args, payload):
     return row
 
 
+def calendar_control(item, services, mapping):
+    """Exercise real writes and positive SQL checks on a disposable synthetic calendar."""
+    def call(name, **arguments):
+        result = mapping[name].rpc("tools/call", {"name": name, "arguments": arguments})
+        if result.get("isError"):
+            raise RuntimeError(f"Calendar control failed at {name}")
+        return result["content"][0]["text"]
+
+    zone = "America/New_York"
+    key = json.loads(call("create_calendar", summary="Helios Innovation Roadmap", timeZone=zone,
+                          description="Strategy and roadmap milestones."))["id"]
+    call("patch_calendar", calendarId=key, location="New York HQ")
+    call("add_calendar_to_list", id=key, colorId="7", colorRgbFormat=True)
+    call("create_event", calendarId=key, summary="Helios Kickoff",
+         start={"dateTime": "2026-01-15T11:00:00", "timeZone": zone},
+         end={"dateTime": "2026-01-15T12:00:00", "timeZone": zone},
+         attendees=[{"displayName": "Alice Johnson", "email": "alice.manager@techcorp.com"},
+                    {"displayName": "Dave Brown", "email": "dave.brown@techcorp.com"}])
+    passed = checks(services, item)
+    if len(passed) != 5 or not all(passed):
+        raise ValueError(f"Calendar replay failed: {passed}")
+    print("Calendar control passed all five checks", flush=True)
+
+
 def run(items, args, payload, preflight=False):
     rows = []
     with (zipfile.ZipFile(asset("seeds", args.cache)) as archive, gyms() as urls,
@@ -205,7 +229,9 @@ def run(items, args, payload, preflight=False):
         for item in items:
             print("EnterpriseOps", item["id"], flush=True)
             state = setup(client, urls, archive, item)
-            if not preflight:
+            if preflight and item["id"] == "ops/" + CALENDAR_CONTROL:
+                calendar_control(item, state[0], state[1])
+            elif not preflight:
                 rows.append(trial(item, state, client, args, payload))
         elapsed = time.perf_counter() - start
     return rows, elapsed

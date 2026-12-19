@@ -20,6 +20,7 @@ IF_REV = "36e538d6c7fd293a810c662db36f2e359f87855d"
 AA = "ArtificialAnalysis/AA-Omniscience-Public-v1.1/resolve/1f9cbcec472000b28f9782205f1ef9498b45bd21/"
 GYM = "ServiceNow-AI/EnterpriseOps-Gym/resolve/c8e538eae8a6205294f0a86675fefdc1fac408f6/oracle/"
 CAD = "BenchCAD/BenchCAD/resolve/5919f578ab09ec283603a082fab07c7639ab56eb/"
+CALENDAR_CONTROL = "task_20251124_112741_995_0a0bf089_3906a767"
 SOURCES = {
     "ifbench": (f"https://raw.githubusercontent.com/allenai/IFBench/{IF_REV}/data/IFBench_test.jsonl",
                 "d2ada7da94a38cfe406351614c4e686846ed2da6d1b339db95fa5ead19554a4a"),
@@ -181,6 +182,15 @@ def enterprise(cache):
             for row in pq.read_table(asset(area, cache)).to_pylist():
                 servers = json.loads(row["gym_servers_config"])
                 checks = json.loads(row["verifiers"])
+                if row["task_id"] == CALENDAR_CONTROL:
+                    # This service stores naive timestamps as "YYYY-MM-DD HH:MM:SS.ffffff".
+                    # Keep the exact date and times. Compare like representations.
+                    rule = checks[3]["validation_config"]
+                    for hour in ("11", "12"):
+                        old = f"'2026-01-15T{hour}:00:00'"
+                        if old not in rule["query"]:
+                            raise ValueError("Unexpected calendar verifier")
+                        rule["query"] = rule["query"].replace(old, f"'2026-01-15 {hour}:00:00.000000'")
                 if area == "hybrid" and {s["mcp_server_name"] for s in servers} != {"gym-calendar", "sn-csm-server"}:
                     continue
                 if (not checks or any(s["seed_database_file"] not in db.namelist() for s in servers)
