@@ -1,4 +1,5 @@
-"""Offline aggregate dashboard. Never embed prompts, answers or tool transcripts."""
+"""Offline dashboard with image-only visual previews and aggregate text scores."""
+import base64
 from html import escape
 
 STYLE = """
@@ -16,6 +17,9 @@ small{display:block;color:#52617a}a{color:#175a9a}p{max-width:90ch}
 meter{width:96px;vertical-align:middle;accent-color:#147568;margin-right:10px}
 .loss{color:#a13c25}.gain{color:#086653}
 details{margin:1em 0} summary{cursor:pointer}footer{margin:2em auto}
+.parts{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px}
+figure{background:#fff;padding:10px;border-radius:8px;margin:0;width:min(340px,100%);box-sizing:border-box}
+img{width:100%;height:216px;object-fit:contain}figcaption{font-weight:600;overflow-wrap:anywhere}
 """
 
 
@@ -27,6 +31,32 @@ def table(headings, rows):
     headers = "".join(f"<th>{h}</th>" for h in headings)
     body = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for row in rows)
     return f"<section><table><thead><tr>{headers}</tr></thead><tbody>{body}</tbody></table></section>"
+
+
+def preview(data, title, caption):
+    picture = f'<img loading="lazy" src="data:image/svg+xml;base64,{escape(data)}" alt="Invalid drawing">' if data else ""
+    return f"<figure>{picture}<figcaption>{title}</figcaption><small>{caption}</small></figure>"
+
+
+def drawings(runs, labels):
+    if runs[0]["panel"] == "svg":
+        if len(runs) > 1:
+            return ""
+        items = []
+        for row in runs[0]["rows"]:
+            data = base64.b64encode(row["answer"].encode()).decode() if row["status"] == "review" else None
+            items.append(preview(data, escape(row["id"]), escape(row["status"])))
+        return '<div class="parts">' + "".join(items) + "</div>"
+    parts = ['<details open><summary>Geometry · target and generated parts</summary>']
+    for sample in zip(*(run["rows"] for run in runs), strict=True):
+        ref = sample[0]
+        parts.append(f'<p>{escape(ref["instruction"])}</p><div class="parts">')
+        parts.append(preview(ref["target_svg"], "Target", f'Original IoU {ref["baseline"]:.3f}'))
+        for row, name in zip(sample, labels, strict=True):
+            caption = f'{escape(row["status"])} · IoU {row["iou"]:.3f} · improvement {row["improvement"]:.1%}'
+            parts.append(preview(row.get("predicted_svg"), name, caption))
+        parts.append("</div>")
+    return "".join(parts) + "</details>"
 
 
 def render(batches, diffs, cross, path):
@@ -63,7 +93,8 @@ def render(batches, diffs, cross, path):
             if "pass_pct" in m:
                 score = (f'<meter min="0" max="100" value="{m["pass_pct"]}"></meter>'
                          f'<b>{m["solved"]}/{n}</b> · {m["pass_pct"]:.2f}%')
-                for metric, name in (("strict_pct", "strict"), ("mean_ratio_pct", "magnitude ratio"), ("net_pct", "net")):
+                for metric, name in (("strict_pct", "strict"), ("mean_ratio_pct", "magnitude ratio"),
+                                     ("net_pct", "net"), ("mean_improvement_pct", "mean normalized IoU")):
                     if metric in m:
                         score += f"<small>{m[metric]:.2f}% {name}</small>"
             rows.append([labels[i], score, num(m["wall_s"]), num(m["p95_s"]), num(m.get("solved_per_hour")),
@@ -75,6 +106,8 @@ def render(batches, diffs, cross, path):
         if panel == "svg":
             for i in range(1, len(runs)):
                 html.append(f'<p><a href="blind-{i}.html">Review eight drawing pairs · 1 vs {i+1}</a></p>')
+        if panel in ("codeedit", "svg"):
+            html.append(drawings(runs, labels))
         comparison = []
         for i, diff in enumerate(diffs, 1):
             if "overall" not in diff[panel]:

@@ -27,6 +27,11 @@ SOURCES = {
                     "f4fbdd1ddf906d16b39899f7aaf1c96375135ac8f12ab83dd1dd41997b5cc0d7"),
     "aa_templates": (AA + "README.md", "9590db711d360aa49c1aa86a71d234a7ae1715441eca5a1c3ad594e0522d954b"),
     "benchcad": (CAD + "QA/qa_2400.parquet", "a2a8d548d162cfe20c897079009e47353f31e7809e3170e176b08277e4ae870b"),
+    "codeedit": (CAD + "edit-bench/data/edit_bench-00000-of-00001.parquet",
+                 "99a6c8756eabee2b818518c8003b87025d2868e2e681f4bc31488f146b5513c4"),
+    "cad_iou": ("https://raw.githubusercontent.com/BenchCAD/BenchCAD-main/"
+                "83883c84424389e3f83bdb6c422286335f813088/benchcad_core/scoring/iou.py",
+                "a53c4d4c33849a2ba2ef9dd4a8f8d3d8ca7518b2e9960d86516491e1e758c64d"),
     "livecode": ("livecodebench/code_generation_lite/resolve/0fe84c3912ea0c4d4a78037083943e8f0c4dd505/test6.jsonl",
                  "bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5"),
     "seeds": ("https://raw.githubusercontent.com/ServiceNow/EnterpriseOps-Gym/271f2c357f763376997dfd16807fcde2474ae41b/gym_dbs.zip",
@@ -117,6 +122,25 @@ def benchcad(cache, full):
             break
 
 
+def codeedit(cache):
+    import pyarrow.parquet as pq
+    asset("cad_iou", cache)
+    table = pq.read_table(asset("codeedit", cache))
+    families, counts = set(), defaultdict(int)
+    for row in sorted(table.to_pylist(), key=lambda r: qp.digest(r["record_id"])):
+        group = row["category"]
+        if row["family"] in families or counts[group] == 2 or not 0.1 < row["iou"] < 0.9:
+            continue
+        families.add(row["family"])
+        counts[group] += 1
+        yield {"id": "edit/" + row["record_id"], "area": group, "instruction": row["instruction"],
+               "prompt": "Edit the CadQuery program as instructed. Output only complete Python code. "
+                         "Leave the final solid in result. show_object is available.\n\n" +
+                         row["instruction"] + "\n\n" + row["orig_code"],
+               "original": row["orig_code"], "reference": row["gt_code"],
+               "target": base64.b64encode(row["gt_step"]).decode(), "baseline": row["iou"]}
+
+
 def decode_cases(encoded):
     # The release wraps a JSON string in a pickle. Only read literal strings.
     # Never load an object or invoke any pickle opcode.
@@ -174,7 +198,7 @@ def enterprise(cache):
 
 COUNTS = {"screen": 64, "holdout": 256, "svg": 8, "ifbench": 32, "ifbench-all": 300,
           "omniscience": 30, "omniscience-all": 300, "benchcad": 24, "benchcad-all": 2400,
-          "livecode": 12, "enterprise": 12}
+          "livecode": 12, "enterprise": 12, "codeedit": 10}
 
 
 def build(panel, cache):
@@ -185,6 +209,8 @@ def build(panel, cache):
         items = list(livecode(cache))
     elif panel == "enterprise":
         items = list(enterprise(cache))
+    elif panel == "codeedit":
+        items = list(codeedit(cache))
     else:
         func = {"ifbench": ifbench, "omniscience": omniscience, "benchcad": benchcad}[panel.split("-")[0]]
         items = list(func(cache, panel.endswith("-all")))

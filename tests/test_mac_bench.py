@@ -18,6 +18,7 @@ import mac_bench as mb
 import mac_enterprise
 import mac_grading
 import mac_panels
+import mac_report
 import quant_compare as qc
 
 
@@ -68,10 +69,29 @@ class MacBench(unittest.TestCase):
         self.assertNotIn("pass_pct", summary)
 
     def test_coverage(self):
-        self.assertTrue({"ifbench", "omniscience", "benchcad", "livecode", "enterprise",
+        self.assertTrue({"ifbench", "omniscience", "benchcad", "codeedit", "livecode", "enterprise",
                          "science", "terminal", "svg"} <= set(mb.select("all")))
+        self.assertEqual(sum(mac_panels.COUNTS[key] for key in mb.select("core")), 150)
         with self.assertRaises(ValueError):
             mb.select("core,screen")
+
+    def test_cad_report(self):
+        row = dict(instruction="<tag>", target_svg="YWJj", baseline=0.2, iou=1, improvement=1,
+                   status="pass", seconds=.1, predicted_svg="YWJj")
+        failed = dict(row, status="cut", iou=0, improvement=0, predicted_svg=None)
+        run = dict(panel="codeedit", pack="p", model="m", wall_s=.4, rows=[row, failed])
+        report = mb.overview(run)
+        self.assertEqual(report["mean_improvement_pct"], 50)
+        self.assertEqual(report["solved"], 1)
+        html = mac_report.drawings([run], ["1"])
+        self.assertNotIn("<tag>", html)
+        self.assertEqual(html.count("data:image/svg+xml;base64,"), 3)
+
+    def test_single_svg_review_cannot_inline_a_submission(self):
+        row = dict(id="1", status="review", answer="<script>alert('oops')</script>")
+        html = mac_report.drawings([dict(panel="svg", rows=[row])], ["1"])
+        self.assertNotIn("<script>", html)
+        self.assertIn("data:image/svg+xml;base64,", html)
 
     def test_matched_report(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
@@ -105,6 +125,9 @@ class MacBench(unittest.TestCase):
             other["config"]["concurrency"] = 1
             with self.assertRaises(ValueError):
                 mb.compare(r, other, True)
+            other["rows"][0]["seconds"] = -1
+            with self.assertRaisesRegex(ValueError, "duration"):
+                mb.validate(other)
             other["rows"].clear()
             with self.assertRaises(ValueError):
                 mb.validate(other)

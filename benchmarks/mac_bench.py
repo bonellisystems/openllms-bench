@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import collections
 import copy
 import json
+import math
 import os
 import platform
 import subprocess
@@ -27,7 +27,7 @@ TERMINAL = ("terminal", "science", "science-one")
 AGENTS = (*TERMINAL, "enterprise")
 PROFILES = {
     "smoke": CORE, "core": CORE, "confirm": ("holdout", "ifbench-all", "omniscience-all", "benchcad"),
-    "all": (*CORE, "holdout", "svg", "livecode", "enterprise", "science", "terminal"),
+    "all": (*CORE, "holdout", "svg", "livecode", "codeedit", "enterprise", "science", "terminal"),
 }
 LABELS = {"A": "pass", "B": "wrong", "C": "partial", "D": "abstain"}
 
@@ -57,7 +57,8 @@ def options(args, panel):
     opts = copy.copy(args)
     opts.panel = panel
     key = panel.removesuffix("-all")
-    default = {"livecode": 4096, "svg": 8192, "ifbench": 2048, "omniscience": 256}.get(key, 1024)
+    default = {"livecode": 4096, "svg": 8192, "codeedit": 8192,
+               "ifbench": 2048, "omniscience": 256}.get(key, 1024)
     opts.max_tokens = args.max_tokens or (default if args.effort == "off" else max(4096, default))
     opts.timeout = args.timeout or (900 if panel in AGENTS else max(120, opts.max_tokens // 10))
     if panel in AGENTS:
@@ -97,6 +98,8 @@ def overview(run):
             summary["strict_pct"] = round(100 * sum(r.get("strict", False) for r in rows) / len(rows), 2)
         if name.startswith("benchcad"):
             summary["mean_ratio_pct"] = round(100 * sum(r.get("ratio", 0) for r in rows) / len(rows), 2)
+        if name == "codeedit":
+            summary["mean_improvement_pct"] = round(100 * sum(r.get("improvement", 0) for r in rows) / len(rows), 2)
     return summary
 
 
@@ -126,9 +129,20 @@ def execute(items, opts, smoke):
                           settings=opts.settings, concurrency=opts.concurrency, timeout_s=opts.timeout,
                           request=payload, smoke=smoke, **extra)}
     qc.write(opts.out / "generations" / (opts.panel + ".json"), run)
+    if opts.panel == "codeedit":
+        import mac_cad
+        run["config"]["worker"] = mac_cad.build()
+        run["config"]["scorer"] = panels.SOURCES["cad_iou"][1]
     start = time.perf_counter()
     for item, row in zip(items, rows, strict=True):
-        grades.grade(opts.panel, item, row)
+        if opts.panel == "codeedit":
+            pending = row["status"] == "pending"
+            result = mac_cad.grade(item, row["answer"] if pending else "", run["config"]["worker"], opts.cache)
+            if not pending:
+                result["status"] = row["status"]
+            row.update(result)
+        else:
+            grades.grade(opts.panel, item, row)
     run["grade_s"] = time.perf_counter() - start
     if opts.panel == "svg":
         run["items"] = items
@@ -144,6 +158,10 @@ def save(dest, run):
 def validate(run):
     if run["schema"] != VERSION or [r["id"] for r in run["rows"]] != run["ids"]:
         raise ValueError("Run schema, order or row count changed")
+    if len(run["areas"]) != len(run["ids"]) or not math.isfinite(run["wall_s"]) or run["wall_s"] <= 0:
+        raise ValueError("Invalid area count or duration")
+    if any(not 0 <= row["seconds"] <= run["wall_s"] for row in run["rows"]):
+        raise ValueError("Invalid task duration")
     if not run["rows"] or len(set(run["ids"])) != len(run["rows"]) or run["summary"] != overview(run):
         raise ValueError("Invalid or stale results")
     if run["summary"]["state"] == "invalid":
@@ -153,7 +171,7 @@ def validate(run):
 def compare(a, b, cross=False):
     validate(a)
     validate(b)
-    if a["panel"] != b["panel"] or a["panel_sha256"] != b["panel_sha256"] or a["ids"] != b["ids"]:
+    if any(a[key] != b[key] for key in ("panel", "panel_sha256", "ids", "areas")):
         raise ValueError("Panel mismatch")
     left, right = dict(a["config"]), dict(b["config"])
     if cross:
@@ -228,6 +246,12 @@ def report(args):
                 batch[run["panel"]] = run
         if not batch:
             raise ValueError(f"No runs in {folder}")
+        for key in ("model", "pack"):
+            if len({r[key] for r in batch.values()}) != 1:
+                raise ValueError(f"Mixed {key} values in {folder}")
+        for key in ("machine", "engine", "settings", "base_revision", "smoke"):
+            if len({r["config"][key] for r in batch.values()}) != 1:
+                raise ValueError(f"Mixed {key} values in {folder}")
         runs.append(batch)
     if any(r.keys() != runs[0].keys() for r in runs):
         raise ValueError("Missing panels. Compare matching run directories.")
@@ -312,6 +336,9 @@ def main():
                     mac_enterprise.run(items, args, {}, preflight=True)
                 elif panel == "livecode":
                     grades.check_worker(items)
+                elif panel == "codeedit":
+                    import mac_cad
+                    mac_cad.check(items, args.cache)
                 else:
                     grades.check_local(panel, items)
                 print("Controls passed", panel)
