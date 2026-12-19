@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import uuid
+from functools import lru_cache
 
 from mac_enterprise import docker
 from mac_panels import asset
@@ -56,7 +57,11 @@ def load(which):
 target, preview = load('target')
 if iou_step_vs_step(target, target) != 1:
     raise ValueError("Grader failed target self-comparison")
-out = {'target_svg':preview, 'iou':0, 'improvement':0, 'status':'invalid_shape'}
+original, _ = load('original')
+baseline = iou_step_vs_step(original, target)
+if not 0 < baseline < 1:
+    raise ValueError("Original part failed calibration")
+out = {'target_svg':preview, 'baseline':baseline, 'iou':0, 'improvement':0, 'status':'invalid_shape'}
 if data['predicted']:
     try:
         prediction, drawing = load('predicted')
@@ -64,7 +69,7 @@ if data['predicted']:
         pass
     else:
         iou = iou_step_vs_step(prediction, target)
-        score = norm_iou(iou, data['baseline'])
+        score = norm_iou(iou, baseline)
         out.update(predicted_svg=drawing, iou=iou, improvement=score,
                    status='pass' if score >= 0.95 else 'wrong')
 print(json.dumps(out))
@@ -98,13 +103,21 @@ def worker(image, script, data):
     return json.loads(proc.stdout)
 
 
+@lru_cache(maxsize=10)
+def original_step(image, source):
+    value = worker(image, EXPORT, source)
+    if not value:
+        raise ValueError("Original CAD program failed on this worker")
+    return value
+
+
 def grade(item, answer, image, cache):
     block = re.fullmatch(r"\s*```(?:python3?|py)?\s*\n(.*?)\n```\s*", answer, re.S | re.I)
     predicted = worker(image, EXPORT, block[1] if block else answer) if answer.strip() else None
     scorer = asset("cad_iou", cache).read_text("utf8")
     result = worker(image, scorer + "\n" + VERIFY, {"target": item["target"], "predicted": predicted,
-                                                    "baseline": item["baseline"]})
-    return dict(result, instruction=item["instruction"], baseline=item["baseline"])
+                                                    "original": original_step(image, item["original"])})
+    return dict(result, instruction=item["instruction"], dataset_baseline=item["baseline"])
 
 
 def check(items, cache):
@@ -114,5 +127,6 @@ def check(items, cache):
         print(item["id"], result["status"], result["improvement"], flush=True)
         if result["status"] != "pass":
             raise ValueError(f"CAD oracle failed for {item['id']}")
-    if grade(items[0], items[0]["original"], image, cache)["status"] != "wrong":
-        raise ValueError("Unchanged CAD program passed")
+        control = grade(item, item["original"], image, cache)
+        if control["status"] != "wrong" or control["improvement"] != 0:
+            raise ValueError(f"Unchanged CAD program failed calibration for {item['id']}")

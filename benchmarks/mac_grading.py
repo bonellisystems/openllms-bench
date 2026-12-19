@@ -106,7 +106,7 @@ def cad_grade(item, response):
     ratio = round(min(a, b) / max(a, b), 4) if b else float(a < 1e-6)
     # The release rounds numeric keys to at most four places. Keep the sign
     # for our local binary metric and the upstream magnitude ratio separately.
-    correct = abs(pred - expected) <= 0.000050000001
+    correct = abs(pred - expected) <= 0.000050000001 if b else a < 1e-6
     return {"ratio": ratio, "status": "pass" if correct else "wrong"}
 
 

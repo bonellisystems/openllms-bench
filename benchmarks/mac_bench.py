@@ -11,6 +11,7 @@ import os
 import platform
 import subprocess
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -146,6 +147,8 @@ def execute(items, opts, smoke):
         extra["worker"] = grades.PYTHON
     # Preserve the generations before external grading. Keep answers and prompts local.
     run = {"schema": VERSION, "panel": opts.panel, "panel_sha256": digest(items), "started": started,
+           "expected_panels": select(getattr(opts, "suite", opts.panel)),
+           "batch_id": getattr(opts, "batch_id", None),
            "model": opts.model, "pack": opts.pack, "wall_s": wall, "rows": rows,
            "ids": [x["id"] for x in items], "areas": [x["area"] for x in items],
            "config": dict(machine=opts.machine, engine=opts.engine, base_revision=opts.base_revision,
@@ -202,7 +205,7 @@ def replay(path, cache):
     score(fresh, items, cache)
     if fresh["config"] != original["config"]:
         raise ValueError("Grader changed since the original run")
-    fields = ("status", "strict", "loose", "cases", "first_failed_case", "ratio", "iou", "improvement")
+    fields = ("status", "strict", "loose", "cases", "first_failed_case", "ratio", "iou", "baseline", "improvement")
     changed = [a["id"] for a, b in zip(original["rows"], fresh["rows"], strict=True)
                if any(a.get(k) != b.get(k) for k in fields)]
     if changed:
@@ -272,7 +275,19 @@ def compare(a, b, cross=False, sweep=False):
     if len(pairs) > 1000:
         # Multiple CAD questions per part are not independent trials.
         return {"state": "clustered", "delta_pp": b["summary"]["pass_pct"] - a["summary"]["pass_pct"]}
-    return qc.compare_graded_rows(pairs, a["ids"], a["areas"])
+    result = qc.compare_graded_rows(pairs, a["ids"], a["areas"])
+    if "net_pct" in a["summary"] and "net_pct" in b["summary"]:
+        result["net_delta_pp"] = round(b["summary"]["net_pct"] - a["summary"]["net_pct"], 2)
+    return result
+
+
+def adjust_paired_tests(comparisons):
+    """Holm step-down across the overall paired tests in one report."""
+    tests = [panel["overall"] for batch in comparisons for panel in batch.values() if "overall" in panel]
+    adjusted = 0.0
+    for i, test in enumerate(sorted(tests, key=lambda x: x["exact_mcnemar_p"])):
+        adjusted = max(adjusted, min(1.0, (len(tests) - i) * test["exact_mcnemar_p"]))
+        test.update(holm_p=adjusted, family_size=len(tests))
 
 
 def judge(args):
@@ -311,8 +326,10 @@ def judge(args):
             if match["status"] != "pending" or label not in LABELS:
                 raise ValueError(f"Invalid judge output for {row['id']}. No grades saved.")
             row.update(status=LABELS[label], match=match)
-    original["judge"] = {"model": args.model, "revision": args.judge_revision, "prompt": digest(template)}
+    original["judge"] = {"model": args.model, "revision": args.judge_revision, "prompt": digest(template),
+                         "request": qc.request_options(args), "concurrency": args.concurrency, "timeout": args.timeout}
     original["judge_wall_s"] = result["wall_s"]
+    original["expected_panels"] = [panel]
     save(args.out, original)
 
 
@@ -337,6 +354,11 @@ def report(args):
                 batch[run["panel"]] = run
         if not batch:
             raise ValueError(f"No runs in {folder}")
+        for r in batch.values():
+            if set(r["expected_panels"]) != batch.keys():
+                raise ValueError(f"Missing or unexpected panels in {folder}")
+        if len({r["batch_id"] for r in batch.values()}) != 1:
+            raise ValueError(f"Mixed generations from different runs in {folder}")
         for key in ("model", "pack"):
             if len({r[key] for r in batch.values()}) != 1:
                 raise ValueError(f"Mixed {key} values in {folder}")
@@ -353,6 +375,7 @@ def report(args):
             ref = runs[0][name]
             diffs[name] = compare(ref, run, args.cross_model, sweep)
         comparisons.append(diffs)
+    adjust_paired_tests(comparisons)
     args.out.mkdir(parents=True, exist_ok=False)
     if "svg" in runs[0] or "svg-load" in runs[0]:
         from quant_gallery import gallery
@@ -424,6 +447,7 @@ def main():
         args.out.mkdir(parents=True, exist_ok=False)
         print(f"Serving {args.model} | {platform.system()} {platform.machine()} client")
     for rep in range(getattr(args, "repeat", 1)):
+        args.batch_id = uuid.uuid4().hex
         for panel in names:
             items = prepare(panel, args)
             print(f"{panel} | {len(items)} tasks | {digest(items)}", flush=True)
@@ -453,7 +477,7 @@ def main():
             run = execute(items, opts, "smoke" in args.suite.split(","))
             save(opts.out, run)
             if run["summary"]["state"] == "invalid":
-                raise ValueError("Infrastructure errors. Inspect the saved rows.")
+                raise ValueError("Infrastructure errors or every request timed out. Inspect the saved rows.")
     if args.command == "run":
         folders = [args.out] if args.repeat == 1 else [args.out / f"run-{i+1}" for i in range(args.repeat)]
         report(argparse.Namespace(runs=folders, cross_model=False, out=args.out / "report"))

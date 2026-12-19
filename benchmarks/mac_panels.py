@@ -131,6 +131,9 @@ def codeedit(cache):
     families, counts = set(), defaultdict(int)
     for row in sorted(table.to_pylist(), key=lambda r: qp.digest(r["record_id"])):
         group = row["category"]
+        if row["record_id"] == "spline_hub_extrude_f130":
+            # The supplied original throws a BRep construction error on CadQuery 2.8.
+            continue
         if row["family"] in families or counts[group] == 2 or not 0.1 < row["iou"] < 0.9:
             continue
         families.add(row["family"])
@@ -221,7 +224,7 @@ PANEL_DIGESTS = {
     "benchcad-all": "18b7dab22ce520bb3143d5d47e2b93475399fecdaa8b0f696bbce8a71b354f95",
     "enterprise": "a1310569e9f835b08c7df3a641b6d6288ee85537fcd1153b302c7a7ecbf9f03a",
     "livecode": "944efdbf71f80c93f872fd96fb0db431a07d533fea39b74a9d279212e8b93750",
-    "codeedit": "1b74bbe103237e2c11eccd325c46bc8e242e15af1d58abea35d09904cce2ed9e",
+    "codeedit": "d9715d26a0756ea4c4db834d8577a9fbe959529bc5efe4b4483498693e4794a4",
 }
 
 
@@ -243,7 +246,7 @@ LAYOUTS = {
     "benchcad-all": "bcec863c8b4a3442d12fe101a00ff1b270b6e4232cf56a713e287be91bac409a",
     "livecode": "2b6836f613d85af8dd8c566615f53afa1af57ffad020dbcac8b1ef6730c183e1",
     "enterprise": "4b2b87b04adb6fc08065d555faec8fbaa3ce5d21f280fdbe253252ea55fd6ac6",
-    "codeedit": "3bf3a454f2808a28657de5ec179ccc4140fd6f23f69760ee4e3d2d1e7f7eeaf2",
+    "codeedit": "5f351aa2d28c2293fac7c3a5460d0a7b35a2c0494133414e36dd26f35f7ef56f",
     "terminal": "8a878cbe27ec6b795ab08049543424b33047f9f70c951467f14b709b467ca985",
     "science": "3ca1491948d926afd7bc4ba910bd56d64715366cbf8ce2965731f08fb7a8c606",
     "science-one": "3552d9375e81f62f80af7d3f31ac174bd5d822ea1f6caaf152e0cf740accaf64",

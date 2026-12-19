@@ -47,10 +47,12 @@ class DataQuality(unittest.TestCase):
 
 
 class Integrity(unittest.TestCase):
-    def make_run(self):
+    @staticmethod
+    def make_run():
         items = qp.prepare("svg", Path("."))
         run = dict(schema=mb.VERSION, model="stub", pack="base", panel="svg",
                    panel_sha256=mb.digest(items), items=items, wall_s=2, grade_s=0,
+                   expected_panels=["svg"], batch_id="drawing-fixture",
                    config=dict(smoke=False, concurrency=8, engine="e", settings="s",
                                base_revision="a", machine="m", timeout_s=10,
                                request=dict(temperature=0, top_p=1, max_tokens=10)),
@@ -172,3 +174,73 @@ class Measurement(unittest.TestCase):
             self.assertNotEqual(qp.grade({"area":"svg","target":None}, body), "review")
         self.assertEqual(qp.grade({"area":"svg","target":None},
                                  '<svg xmlns="http://www.w3.org/2000/svg"><circle r="7"/></svg>'), "review")
+
+
+class GraderControls(unittest.TestCase):
+    def test_cad_control_requires_zero_credit_for_unchanged_code(self):
+        import mac_cad
+        # A small positive normalized score still carries partial credit in the aggregate.
+        items = [{"id":"task", "original":"unchanged", "reference":"fixed"}]
+        with patch.object(mac_cad, "build", return_value="local-image"), patch.object(
+                mac_cad, "grade", side_effect=[{"status":"pass","improvement":1},
+                                              {"status":"wrong","improvement":0.000299}]):
+            with self.assertRaises(ValueError):
+                mac_cad.check(items, None)
+
+    def test_holm_adjusts_across_panels_and_candidates(self):
+        # Three ordered tests. The second adjusted p-value cannot drop below the first.
+        contrasts = [{"a":{"overall":{"exact_mcnemar_p":.02}}, "b":{"state":"review"}},
+                     {"a":{"overall":{"exact_mcnemar_p":.4}}, "b":{"overall":{"exact_mcnemar_p":.025}}}]
+        self.assertTrue(hasattr(mb, "adjust_paired_tests"))
+        mb.adjust_paired_tests(contrasts)
+        self.assertEqual(contrasts[0]["a"]["overall"]["holm_p"], .06)
+        self.assertEqual(contrasts[1]["b"]["overall"]["holm_p"], .06)
+        self.assertEqual(contrasts[1]["a"]["overall"]["holm_p"], .4)
+
+    def test_one_loss_on_twelve_pairs_leaves_a_wide_bound(self):
+        # 12/12 vs 11/12 has only one discordance. A tie on the test
+        # statistic doesn't mean a tight upper bound on actual regressions.
+        pair = ({"status": "pass"}, {"status":"pass"})
+        summary = qc.paired([pair]*11 + [({"status":"pass"},{"status":"wrong"})])
+        self.assertEqual(summary["exact_mcnemar_p"], 1)
+        self.assertAlmostEqual(summary["loss_rate_upper95_pct_iid"], 33.867, places=2)
+
+    def test_single_event_has_no_measurable_decode_interval(self):
+        import io
+        payload = b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"completion_tokens":2}}\n\ndata: [DONE]\n'
+        with patch.object(ladder.urllib.request, "urlopen", return_value=io.BytesIO(payload)):
+            result = ladder.one_stream("http://example.invalid", "stub", 1)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["decode_s"], 0)
+
+
+class RunBoundaries(unittest.TestCase):
+    def test_missing_whole_panel_stops_reporting(self):
+        run = Integrity.make_run()
+        run["expected_panels"] = ["svg", "livecode"]
+        mb.finalize(run)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            qc.write(root/"svg.json", run)
+            with self.assertRaises(ValueError):
+                mb.report(SimpleNamespace(runs=[root], out=root/"report", cross_model=False))
+
+
+class EdgeConditions(unittest.TestCase):
+    def test_exact_zero_cannot_pass_and_have_zero_magnitude_credit(self):
+        value = grading.cad_grade({"target":0}, "0.00004")
+        self.assertEqual(value, {"status":"wrong", "ratio":0})
+
+    def test_omitted_usage_is_not_an_estimate(self):
+        run = dict(model="x", pack="p", wall_s=2, panel="screen", rows=[
+            dict(status="pass", seconds=1, output=5), dict(status="wrong", seconds=1)])
+        self.assertIsNone(mb.overview(run)["output_per_solve"])
+
+    def test_judging_time_is_accounted_for_in_the_dashboard(self):
+        import mac_report
+        run = Integrity.make_run()
+        run.update(panel="omniscience", judge={"model":"matcher", "revision":"r"}, judge_wall_s=12.50)
+        with tempfile.TemporaryDirectory() as td:
+            report = Path(td)/"report.html"
+            mac_report.render([{"omniscience":run}], [], False, report)
+            self.assertIn("12.50",report.read_text("utf8"))

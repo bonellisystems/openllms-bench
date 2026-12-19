@@ -67,6 +67,8 @@ def render(batches, diffs, cross, path):
     if first["panel"] == "svg-load":
         title = "Visual load comparison" if not cross else "Visual load · different systems"
     html = ['<!doctype html><html lang="en"><meta charset="utf-8">',
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; '
+            'style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">',
             '<meta name="viewport" content="width=device-width,initial-scale=1">',
             f'<title>OpenLLMs · {title}</title><style>{STYLE}</style>',
             f'<nav><header><h1>OpenLLMs · {title}</h1>',
@@ -85,10 +87,20 @@ def render(batches, diffs, cross, path):
         n = len(runs[0]["rows"])
         config = runs[0]["config"]
         req = config["request"]
-        concurrency = "See batch sizes below" if panel == "svg-load" else f"Concurrency {int(config['concurrency'])}"
+        concurrency = "See batch sizes below" if panel == "svg-load" else f"Concurrency cap {int(config['concurrency'])}"
         html.append(f"<h2>{escape(panel)} · {n} tasks</h2><p>{concurrency} · "
                     f"{req['max_tokens']:,} tokens per request · {escape(str(req.get('reasoning_effort','default')))}"
-                    f" effort · temperature {req['temperature']} · {config['timeout_s']}s limit</p>")
+                    f" effort · temperature {float(req['temperature'])} · top p {float(req['top_p'])} · "
+                    f"{int(config['timeout_s'])}s limit</p>")
+        if "judge" in runs[0]:
+            judge = runs[0]["judge"]
+            html.append(f'<p>Judge {escape(judge["model"])} · {escape(judge["revision"])}</p>')
+        if any(r["summary"]["budget_misses"] for r in runs):
+            html.append('<p class="loss">Some attempts hit a limit. The pass rate includes these misses. '
+                        'Inspect the failure counts before attributing differences to the weights.</p>')
+        if panel.startswith("omniscience") and "judge" in runs[0] and any(
+                "net_pct" not in r["summary"] for r in runs):
+            html.append('<p>Net score withheld where some attempts have no judge label.</p>')
         rows = []
         for i, result in enumerate(runs):
             m = result["summary"]
@@ -100,8 +112,9 @@ def render(batches, diffs, cross, path):
                                      ("net_pct", "net"), ("mean_improvement_pct", "mean normalized IoU")):
                     if metric in m:
                         score += f"<small>{m[metric]:.2f}% {name}</small>"
+            grading = num(result["grade_s"] + result.get("judge_wall_s", 0))
             rows.append([labels[i], score, num(m["wall_s"]), num(m["p95_s"]), num(m.get("solved_per_hour")),
-                         num(m["output_tokens"]), num(m.get("output_per_solve")), num(result["grade_s"])])
+                         num(m["output_tokens"]), num(m.get("output_per_solve")), grading])
         html.append(table(["Pack", "Pass", "Wall s", "p95 s", "Solved/h", "Output tokens", "Tokens/solve", "Grading s"], rows))
         for i, run in enumerate(runs):
             stats = run["summary"]["outcomes"]
@@ -129,12 +142,16 @@ def render(batches, diffs, cross, path):
                 continue
             d = diff[panel]
             p, shared = d["overall"], d["both_solved"]
-            comparison.append([f"{i+1} vs 1", f'{p["delta_pp"]:+.2f} pp', f'<span class="gain">{p["gains"]}</span>',
+            delta = f'{p["delta_pp"]:+.2f} pp'
+            if "net_delta_pp" in d:
+                delta += f'<small>Net {d["net_delta_pp"]:+.2f} pp</small>'
+            comparison.append([f"{i+1} vs 1", delta, f'<span class="gain">{p["gains"]}</span>',
                                f'<span class="loss">{p["losses"]}</span>', p["both_pass"], f'{p["exact_mcnemar_p"]:.4g}',
+                               f'{p["holm_p"]:.4g}',
                                f'{p["loss_rate_upper95_pct_iid"]:.2f}%', num(shared["reference"]["output_tokens"]),
                                num(shared["candidate"]["output_tokens"])])
         if comparison:
-            html.append(table(["Pair", "Delta", "Gained", "Lost", "Both", "Exact p", "Loss upper 95%",
+            html.append(table(["Pair", "Pass delta", "Gained", "Lost", "Both", "Exact p", "Holm p", "Loss upper 95%",
                                "Shared output 1", "Shared output other"], comparison))
         if panel in ("screen", "holdout") or panel.startswith("omniscience") or panel == "enterprise":
             groups = []
@@ -149,5 +166,6 @@ def render(batches, diffs, cross, path):
                         table(["Area", *labels], groups) + "</details>")
     html.append("<footer>Wall time excludes offline grading. Agent runs include tool and verifier work. "
                 "A dash means unavailable. Shared output covers mutual solves. The loss bound assumes independent "
-                "tasks. Exact p-values are unadjusted. <a href='comparison.json'>Download paired details</a></footer></main></html>")
+                "tasks. Holm adjusts the overall pass tests in this report. Per-area tests are exploratory. "
+                "<a href='comparison.json'>Download paired details</a></footer></main></html>")
     path.write_text("\n".join(html), encoding="utf-8")
