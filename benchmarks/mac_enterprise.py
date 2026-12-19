@@ -165,6 +165,10 @@ def agent(item, client, args, payload, tools, invoke):
             status = "finished" if choice["finish_reason"] == "stop" else "format"
             break
         for call in calls:
+            remaining = args.timeout - (time.perf_counter() - start)
+            if remaining <= 0:
+                status = "timeout"
+                break
             fn = call["function"]
             try:
                 arguments = json.loads(fn["arguments"])
@@ -174,7 +178,7 @@ def agent(item, client, args, payload, tools, invoke):
             if not isinstance(arguments, dict) or key not in {tool["function"]["name"] for tool in tools}:
                 result = {"error": "Invalid tool or arguments"}
             else:
-                result = invoke(key, arguments, args.timeout - (time.perf_counter() - start))
+                result = invoke(key, arguments, remaining)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
     if time.perf_counter() - start > args.timeout:
         status = "timeout"

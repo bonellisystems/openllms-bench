@@ -72,7 +72,7 @@ For several candidates, append additional run directories before `--out`. Every 
 | `livecode` | 12 | [LiveCodeBench](https://huggingface.co/datasets/livecodebench/code_generation_lite) test6 AtCoder subset. Python 3.12 stdin programs, public and private cases, four seconds per case. |
 | `codeedit` | 10 | [BenchCAD CodeEdit](https://github.com/BenchCAD/BenchCAD-main/tree/83883c84424389e3f83bdb6c422286335f813088/CodeEdit), two edits per category across ten families, with target and output views |
 | `enterprise` | 12 | [EnterpriseOps-Gym](https://github.com/ServiceNow/EnterpriseOps-Gym) oracle tool sets, three each for calendar, email, drive and hybrid calendar/CSM. Pass requires all selected SQL state checks. |
-| `science-one` / `science` | 1 / 5 | [Terminal-Bench-Science 0.1](https://github.com/harbor-framework/terminal-bench-science/tree/v0.1.0) symbolic regression alone or with lake ice phenology, structural modes from video, foraging behavior and stellar motion |
+| `science-one` / `science` | 1 / 5 | [Terminal-Bench-Science 0.1](https://github.com/harbor-framework/terminal-bench-science/tree/v0.1.0) symbolic regression alone or with lake ice phenology, structural modes from video, foraging behavior and variable-star classification |
 | `terminal` | 3 | [Terminal-Bench 4.1](https://github.com/harbor-framework/terminal-bench/tree/v4.1.0) cargo dispatch, musical harmony and production planning |
 | `all` | 456 | Core, holdout, SVG and all five Docker panels using the five-task science selection. One answer per prompt or one agent trial per task. |
 
@@ -115,13 +115,24 @@ open "$D/work/index.html"
 - CodeEdit exports the submitted program to STEP, then opens the solid in a second container with the hidden target. It uses the [upstream voxel grader](https://github.com/BenchCAD/BenchCAD-main/blob/83883c84424389e3f83bdb6c422286335f813088/benchcad_core/scoring/iou.py), the dataset baseline and CadQuery 2.8.0. The main continuous score is mean normalized improvement in voxel overlap. The local binary pass threshold is 95% improvement. Invalid geometry scores zero. Controls run ten reference programs and one unchanged program.
 - EnterpriseOps checks tool discovery and rejects a passing initial database. The Helios calendar control replays four writes and requires five passing SQL checks. For task `3906a767` the local verifier formats two timestamps using the database's space separator and six fractional digits. The requested times are unchanged. The state checks cannot establish the absence of every possible side effect.
 - Terminal tasks require both an unchanged workspace scoring 0 and the supplied solution scoring 1 in `check`. The agent sees the offline workspace. A separate verifier receives only declared files. The music task has two Python packages preinstalled for offline use.
-- The server must support native tool calls for agent panels. Agents run serially, up to 24 model turns and 900 seconds per task by default. Shell commands have 60 seconds each. For compute-heavy science, compare a separate pair with `--suite science --timeout 3600 --max-tokens 4096`. Record any limit hits.
+- The server must support native tool calls for agent panels. Agents run serially, up to 24 model turns and 900 seconds per task by default. Each shell command has up to 60 seconds on Terminal-Bench and 300 seconds on the science panel, subject to the remaining task budget. For compute-heavy science, compare a separate pair with `--suite science --timeout 3600 --max-tokens 4096`. Record any limit hits.
 
 For a complete standard run, first use `check --suite all`, then run the command below for each pack with distinct output paths. Use the shorter blocks above while screening many variants.
 
 ```bash
 "$PY" "$BENCH" run --suite all "${SERVER[@]}" "${STACK[@]}" --pack "$REF" --out "$D/all-ref"
 ```
+
+## Replay saved answers
+
+Recheck deterministic panels without calling the model. The original files remain unchanged. The replay verifies the task selection, regrades every answer and exits with the IDs of any mismatching rows.
+
+```bash
+"$PY" "$BENCH" replay "$D/quant/screen.json" "$D/quant/ifbench.json" "$D/quant/benchcad.json"
+"$PY" "$BENCH" replay "$D/work-quant/livecode.json" "$D/work-quant/codeedit.json"
+```
+
+LiveCodeBench and CodeEdit launch fresh Docker containers for the saved submissions. Replaying draws, semantic judgments or actions in mutable services is outside this command. Regrading is a check of scorer repeatability. A separate generation run is needed to measure model repeatability.
 
 ## Read the result
 

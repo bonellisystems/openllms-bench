@@ -19,7 +19,7 @@ SETS = {
         "earth-sciences/geosciences/mendota-ice-phenology",
         "engineering-sciences/civil-engineering/rolling-shutter-oma",
         "life-sciences/neuroscience/foraging-cognitive-model",
-        "physical-sciences/astronomy/rv-astrometry-fitting",
+        "physical-sciences/astronomy/variable-star-vetting",
     ]),
     "terminal": ("terminal-bench", "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440", [
         "cargo-flight-dispatch", "music-harmony", "production-planning",
@@ -50,7 +50,12 @@ def prepare(panel, cache):
         git("checkout", "-q", "--detach", rev)
     if git("rev-parse", "HEAD") != rev or git("status", "--porcelain", "--ignored", "--", "tasks"):
         raise ValueError(f"Modified task checkout at {repo}. Use a fresh --cache.")
+    missing = ["tasks/" + path for path in paths if not (repo / "tasks" / path / "task.toml").is_file()]
+    if missing:
+        git("sparse-checkout", "add", *missing)
     items = []
+    # The science controls include CPU work that exceeds one minute on a local host.
+    command_s = 300 if panel.startswith("science") else 60
     for path in paths[:1] if panel.endswith("-one") else paths:
         task = repo / "tasks" / path
         for f in task.rglob("*"):
@@ -61,7 +66,8 @@ def prepare(panel, cache):
             raise ValueError("Expected separate verifier")
         items.append({"id": name + "/" + task.name, "area": path.split("/")[0], "revision": rev,
                       "path": name + "/tasks/" + path, "prompt": (task / "instruction.md").read_text("utf8"),
-                      "system": "Solve the task inside the offline workspace using shell. Each command has 60s. "
+                      "command_s": command_s,
+                      "system": f"Solve the task inside the offline workspace using shell. Each command has {command_s}s. "
                                 "When done, finish with a short final message. You have 24 turns."})
     return items
 
@@ -133,7 +139,7 @@ def trial(item, args, client, payload, mode, images):
             if not isinstance(command, str) or "\x00" in command:
                 return {"error": "Expected a shell command"}
             # Bound both execution time and the output returned to the model.
-            sec = max(1, min(int(remaining), 60))
+            sec = max(1, min(int(remaining), item["command_s"]))
             cmd = ["docker", "exec", work, "bash", "-c",
                    'timeout -k 2 "$1" bash -c "$2" 2>&1 | head -c 16000; exit ${PIPESTATUS[0]}',
                    "_", str(sec), command]
@@ -148,11 +154,14 @@ def trial(item, args, client, payload, mode, images):
             row = agent(item, client, args, payload, TOOLS, invoke)
         docker("exec", verifier, "mkdir", "-p", "/logs/verifier")
         row["artifacts"] = {path: transfer(work, verifier, path) for path in config["artifacts"]}
-        subprocess.run(["docker", "exec", verifier, "bash", "/tests/test.sh"],
-                       timeout=config["verifier"]["timeout_sec"], stdout=subprocess.DEVNULL, check=True)
+        test = subprocess.run(["docker", "exec", verifier, "bash", "/tests/test.sh"],
+                              timeout=config["verifier"]["timeout_sec"], stdout=subprocess.DEVNULL)
         reward = float(docker("exec", verifier, "cat", "/logs/verifier/reward.txt"))
         if reward not in (0, 1):
             raise ValueError("Expected binary verifier")
+        # This upstream test.sh explicitly exits 1 after writing a negative reward.
+        if not (task.name == "rolling-shutter-oma" and test.returncode == 1 and reward == 0):
+            test.check_returncode()
         if row["status"] == "finished":
             row["status"] = "pass" if reward else "wrong"
         row.update(reward=reward, images=images, seconds=time.perf_counter() - start)
