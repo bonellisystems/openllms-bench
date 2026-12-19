@@ -39,7 +39,7 @@ def preview(data, title, caption):
 
 
 def drawings(runs, labels):
-    if runs[0]["panel"] == "svg":
+    if runs[0]["panel"] in ("svg", "svg-load"):
         if len(runs) > 1:
             return ""
         items = []
@@ -64,6 +64,8 @@ def render(batches, diffs, cross, path):
     first = next(iter(batches[0].values()))
     if first["config"]["smoke"]:
         title = "Smoke test · pipeline checks only"
+    if first["panel"] == "svg-load":
+        title = "Visual load comparison" if not cross else "Visual load · different systems"
     html = ['<!doctype html><html lang="en"><meta charset="utf-8">',
             '<meta name="viewport" content="width=device-width,initial-scale=1">',
             f'<title>OpenLLMs · {title}</title><style>{STYLE}</style>',
@@ -83,7 +85,8 @@ def render(batches, diffs, cross, path):
         n = len(runs[0]["rows"])
         config = runs[0]["config"]
         req = config["request"]
-        html.append(f"<h2>{escape(panel)} · {n} tasks</h2><p>Concurrency {config['concurrency']} · "
+        concurrency = "See batch sizes below" if panel == "svg-load" else f"Concurrency {int(config['concurrency'])}"
+        html.append(f"<h2>{escape(panel)} · {n} tasks</h2><p>{concurrency} · "
                     f"{req['max_tokens']:,} tokens per request · {escape(str(req.get('reasoning_effort','default')))}"
                     f" effort · temperature {req['temperature']} · {config['timeout_s']}s limit</p>")
         rows = []
@@ -103,10 +106,22 @@ def render(batches, diffs, cross, path):
         for i, run in enumerate(runs):
             stats = run["summary"]["outcomes"]
             html.append(f'<small>{i+1} · ' + " · ".join(f"{escape(k)} {v}" for k, v in sorted(stats.items())) + "</small>")
-        if panel == "svg":
+        if panel == "svg-load":
+            html.append("<p>The eight fixed briefs above share a batch with color variants. "
+                        "The following measures cover every stream. Peak is client-side overlap. "
+                        "A timing pass still needs visual review.</p>")
+            loads = []
+            for i, run in enumerate(runs):
+                m = run["summary"]["load"]
+                loads.append([labels[i], m["streams"], m["peak_client_requests"], m["incomplete"],
+                              num(m["batch_output_tokens"]), num(m["p95_ttft_s"]), num(m["per_stream_wall_tps"]),
+                              "Pass" if m["slo_pass"] else "Fail"])
+            html.append(table(["Pack", "Requested", "Peak", "Incomplete", "Batch tokens", "p95 TTFT s",
+                               "tok/s/stream", "SLO"], loads))
+        if panel in ("svg", "svg-load"):
             for i in range(1, len(runs)):
                 html.append(f'<p><a href="blind-{i}.html">Review eight drawing pairs · 1 vs {i+1}</a></p>')
-        if panel in ("codeedit", "svg"):
+        if panel in ("codeedit", "svg", "svg-load"):
             html.append(drawings(runs, labels))
         comparison = []
         for i, diff in enumerate(diffs, 1):

@@ -35,11 +35,13 @@ LABELS = {"A": "pass", "B": "wrong", "C": "partial", "D": "abstain"}
 def select(suite):
     names = []
     for key in suite.split(","):
-        if key not in (*panels.COUNTS, *TERMINAL, *PROFILES):
+        if key not in (*panels.COUNTS, *TERMINAL, *PROFILES, "svg-load"):
             raise ValueError(f"Unknown suite {key!r}")
         names.extend(PROFILES.get(key, [key]))
     if len(names) != len(set(names)):
         raise ValueError("Duplicate panels in suite")
+    if "svg-load" in names and len(names) != 1:
+        raise ValueError("Run svg-load as a standalone batch")
     return names
 
 
@@ -47,7 +49,7 @@ def prepare(panel, args):
     if panel in TERMINAL:
         import mac_terminal
         return mac_terminal.prepare(panel, args.cache)
-    items = panels.build(panel, args.cache)
+    items = panels.build("svg" if panel == "svg-load" else panel, args.cache)
     if "smoke" in args.suite.split(",") and panel in CORE:
         items = items[:4 if panel == "screen" else 2]
     return items
@@ -57,7 +59,7 @@ def options(args, panel):
     opts = copy.copy(args)
     opts.panel = panel
     key = panel.removesuffix("-all")
-    default = {"livecode": 4096, "svg": 8192, "codeedit": 8192,
+    default = {"livecode": 4096, "svg": 8192, "svg-load": 8192, "codeedit": 8192,
                "ifbench": 2048, "omniscience": 256}.get(key, 1024)
     opts.max_tokens = args.max_tokens or (default if args.effort == "off" else max(4096, default))
     opts.timeout = args.timeout or (900 if panel in AGENTS else max(120, opts.max_tokens // 10))
@@ -84,6 +86,12 @@ def overview(run):
     summary = qc.summary(run)
     name, rows = run["panel"], run["rows"]
     counts = summary["outcomes"]
+    if name == "svg-load":
+        import mac_load
+        for key in ("solved", "solved_per_hour", "output_per_solve", "wall_output_tps"):
+            summary.pop(key, None)
+        summary.update(state="review", load=mac_load.metrics(run))
+        return summary
     failed = any(k in counts for k in ("error", "pending"))
     if failed or name == "svg" or "review" in counts or (name.startswith("omniscience") and "judge" not in run):
         for key in ("solved", "solved_per_hour", "output_per_solve"):
@@ -107,7 +115,11 @@ def execute(items, opts, smoke):
     payload = qc.request_options(opts)
     started = datetime.now(timezone.utc).isoformat()
     extra = {}
-    if opts.panel in AGENTS:
+    if opts.panel == "svg-load":
+        import mac_load
+        rows, background, wall = asyncio.run(mac_load.run(items, opts, payload))
+        extra["background_policy"] = mac_load.POLICY
+    elif opts.panel in AGENTS:
         if opts.panel == "enterprise":
             import mac_enterprise
             rows, wall = mac_enterprise.run(items, opts, payload)
@@ -128,6 +140,8 @@ def execute(items, opts, smoke):
            "config": dict(machine=opts.machine, engine=opts.engine, base_revision=opts.base_revision,
                           settings=opts.settings, concurrency=opts.concurrency, timeout_s=opts.timeout,
                           request=payload, smoke=smoke, **extra)}
+    if opts.panel == "svg-load":
+        run["background"] = background
     qc.write(opts.out / "generations" / (opts.panel + ".json"), run)
     if opts.panel == "codeedit":
         import mac_cad
@@ -144,7 +158,7 @@ def execute(items, opts, smoke):
         else:
             grades.grade(opts.panel, item, row)
     run["grade_s"] = time.perf_counter() - start
-    if opts.panel == "svg":
+    if opts.panel in ("svg", "svg-load"):
         run["items"] = items
     return run
 
@@ -168,12 +182,17 @@ def validate(run):
         raise ValueError("Run contains infrastructure errors")
 
 
-def compare(a, b, cross=False):
+def compare(a, b, cross=False, sweep=False):
     validate(a)
     validate(b)
     if any(a[key] != b[key] for key in ("panel", "panel_sha256", "ids", "areas")):
         raise ValueError("Panel mismatch")
     left, right = dict(a["config"]), dict(b["config"])
+    if sweep:
+        if a["panel"] != "svg-load":
+            raise ValueError("--load-sweep only applies to svg-load runs")
+        left.pop("concurrency")
+        right.pop("concurrency")
     if cross:
         for key in ("engine", "base_revision", "machine", "settings"):
             left.pop(key)
@@ -234,6 +253,7 @@ def judge(args):
 
 def report(args):
     import mac_report
+    sweep = getattr(args, "load_sweep", False)
     runs = []
     for folder in args.runs:
         batch = {}
@@ -260,14 +280,16 @@ def report(args):
         diffs = {}
         for name, run in batch.items():
             ref = runs[0][name]
-            diffs[name] = compare(ref, run, args.cross_model)
+            diffs[name] = compare(ref, run, args.cross_model, sweep)
         comparisons.append(diffs)
     args.out.mkdir(parents=True, exist_ok=False)
-    if "svg" in runs[0]:
+    if "svg" in runs[0] or "svg-load" in runs[0]:
         from quant_gallery import gallery
+        name = "svg" if "svg" in runs[0] else "svg-load"
         for i, batch in enumerate(runs[1:], start=1):
-            gallery(runs[0]["svg"], batch["svg"], args.out / f"blind-{i}.html")
-    qc.write(args.out / "comparison.json", {"cross_model": args.cross_model, "versus_first": comparisons})
+            gallery(runs[0][name], batch[name], args.out / f"blind-{i}.html")
+    qc.write(args.out / "comparison.json", {"cross_model": args.cross_model, "load_sweep": sweep,
+                                              "versus_first": comparisons})
     mac_report.render(runs, comparisons, args.cross_model, args.out / "index.html")
     print(args.out / "index.html")
 
@@ -293,6 +315,7 @@ def main():
         if name == "report":
             cmd.add_argument("runs", type=Path, nargs="+")
             cmd.add_argument("--cross-model", action="store_true")
+            cmd.add_argument("--load-sweep", action="store_true", help="Compare svg-load at different concurrencies")
         if name == "run":
             cmd.add_argument("--model", default="auto")
             cmd.add_argument("--pack", required=True)
@@ -316,6 +339,8 @@ def main():
         return judge(args)
     names = select(args.suite)
     if args.command == "run":
+        if "svg-load" in names and args.concurrency < 8:
+            parser.error("svg-load needs at least eight concurrent requests")
         if not 0 <= args.temperature <= 2 or not 0 < args.top_p <= 1:
             parser.error("Invalid sampling")
         args.url, args.model = connect(args.url, args.model)
@@ -339,6 +364,8 @@ def main():
                 elif panel == "codeedit":
                     import mac_cad
                     mac_cad.check(items, args.cache)
+                elif panel == "svg-load":
+                    grades.check_local("svg", items)
                 else:
                     grades.check_local(panel, items)
                 print("Controls passed", panel)

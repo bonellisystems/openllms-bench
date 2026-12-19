@@ -113,7 +113,7 @@ open "$D/work/index.html"
 
 - LiveCodeBench checks a known solution, a wrong program and a syntax error. Expected answers stay outside the worker. A single wrong case fails the task.
 - CodeEdit exports the submitted program to STEP, then opens the solid in a second container with the hidden target. It uses the [upstream voxel grader](https://github.com/BenchCAD/BenchCAD-main/blob/83883c84424389e3f83bdb6c422286335f813088/benchcad_core/scoring/iou.py), the dataset baseline and CadQuery 2.8.0. The main continuous score is mean normalized improvement in voxel overlap. The local binary pass threshold is 95% improvement. Invalid geometry scores zero. Controls run ten reference programs and one unchanged program.
-- EnterpriseOps checks tool discovery and rejects a passing initial database. It scores the supplied state checks, which cannot establish the absence of every possible side effect.
+- EnterpriseOps checks tool discovery and rejects a passing initial database. The Helios calendar control replays four writes and requires five passing SQL checks. For task `3906a767` the local verifier formats two timestamps using the database's space separator and six fractional digits. The requested times are unchanged. The state checks cannot establish the absence of every possible side effect.
 - Terminal tasks require both an unchanged workspace scoring 0 and the supplied solution scoring 1 in `check`. The agent sees the offline workspace. A separate verifier receives only declared files. The music task has two Python packages preinstalled for offline use.
 - The server must support native tool calls for agent panels. Agents run serially, up to 24 model turns and 900 seconds per task by default. Shell commands have 60 seconds each. For compute-heavy science, compare a separate pair with `--suite science --timeout 3600 --max-tokens 4096`. Record any limit hits.
 
@@ -129,4 +129,21 @@ For a complete standard run, first use `check --suite all`, then run the command
 - Compare wall time, p95 request time, solved tasks per hour and output tokens per solve. The tokens-per-solve numerator includes failed attempts. The shared-output columns restrict both packs to the same successful tasks. Missing usage displays a dash. Panel wall time excludes setup, image builds and offline grading. Agent time includes tools and verification. Grading and judge times are recorded separately where applicable.
 - Text defaults use 1,024 output tokens, IFBench 2,048, Omniscience 256, LiveCodeBench 4,096 and drawing or CAD editing 8,192. A thinking run uses at least 4,096 by default. `--effort off` requests no thinking. `--effort default` omits both controls. Check what your server actually honors. Apply any override to both sides.
 - Each output contains per-panel JSON, generation snapshots, and an offline `report/index.html`. The paired `comparison.json` lists changed IDs and shared-task efficiency. Save raw data locally. Answers, code, drawings and tool transcripts can contain sensitive or untrusted content. Inspect the aggregate report before sharing it.
-- Keep MAX SLO measurements separate. Use the [concurrency ladder](../benchmarks/bench_concurrency.py) and [Apple thermal checks](../thermal/macos_apple_silicon/) with the [fixed-load comparison protocol](quantization.md#blind-drawings-and-visual-stress). Eight SVG tasks cannot sustain hundreds of concurrent requests.
+
+## Test drawings under load
+
+First find the passing concurrency for each pack with the [concurrency ladder](../benchmarks/bench_concurrency.py). Use the lower passing value for a controlled comparison. Repeat at each pack's own ceiling for capacity planning. Monitor the [Apple thermal checks](../thermal/macos_apple_silicon/) separately.
+
+The standalone `svg-load` panel places eight fixed visual briefs at evenly spaced positions within one concurrent batch. Other streams draw color variants of those briefs. The ballot compares just the eight fixed prompts. The load table includes **every** stream. A large batch can consume substantial memory and time. Use 16 as a pipeline check, then replace it with the measured level. Each batch must have at least eight streams.
+
+```bash
+LEVEL=16
+for N in 8 "$LEVEL"; do
+  "$PY" "$BENCH" run --suite svg-load "${SERVER[@]}" "${STACK[@]}" --pack "$REF" \
+    --concurrency "$N" --out "$D/ref-c$N"
+done
+"$PY" "$BENCH" report "$D/ref-c8" "$D/ref-c$LEVEL" --load-sweep --out "$D/ref-sweep"
+open "$D/ref-sweep/index.html"
+```
+
+Use the same two levels on the candidate with new labels and paths. Compare the two packs at the same concurrency without `--load-sweep`. This switch permits only changed concurrency on `svg-load`. A batch passes the local timing gate when all client requests overlap, every stream returns a nonempty completion with token usage and a normal stop, p95 time to first generated content or reasoning is below two seconds, and aggregate output divided by wall time and batch size is at least 15 tokens/s/stream. Client overlap cannot measure simultaneous GPU execution. Check drawing quality separately. This is a burst test and does not establish sustained throughput.

@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 import mac_bench as mb
 import mac_enterprise
 import mac_grading
+import mac_load
 import mac_panels
 import mac_report
 import quant_compare as qc
@@ -37,6 +38,18 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         self.server.calls.append(body)
+        if body.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for event in [
+                {"choices": [{"delta": {"role": "assistant"}}]},
+                {"choices": [{"delta": {"content": "<svg/>"}, "finish_reason": "stop"}]},
+                {"choices": [], "usage": {"completion_tokens": 20, "prompt_tokens": 80}},
+            ]:
+                self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         self.send({"choices": [{"message": {"role": "assistant", "content": "1"}, "finish_reason": "stop"}],
                    "usage": {"completion_tokens": 3, "prompt_tokens": 4}})
 
@@ -92,6 +105,48 @@ class MacBench(unittest.TestCase):
         html = mac_report.drawings([dict(panel="svg", rows=[row])], ["1"])
         self.assertNotIn("<script>", html)
         self.assertIn("data:image/svg+xml;base64,", html)
+
+    def test_batch_metrics_require_a_complete_stream(self):
+        rows = [dict(id=str(i), output=20, offset_s=0, seconds=1, ttft_s=.25, status="review") for i in range(8)]
+        run = dict(rows=rows, background=[], config={"concurrency": 8}, wall_s=1)
+        self.assertTrue(mac_load.metrics(run)["slo_pass"])
+        rows[0]["status"] = "cut"
+        self.assertFalse(mac_load.metrics(run)["slo_pass"])
+        rows[0]["status"] = "review"
+        rows[0]["ttft_s"] = None
+        self.assertFalse(mac_load.metrics(run)["slo_pass"])
+        rows[0]["ttft_s"] = 0.3
+        rows[0]["output"] = None
+        self.assertFalse(mac_load.metrics(run)["slo_pass"])
+
+    def test_visual_load_sweep(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
+        server.calls = []
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        address = f"http://127.0.0.1:{server.server_port}/v1"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            items = mac_panels.build("svg", root)
+            batches = []
+            for n in (8, 12):
+                args = SimpleNamespace(panel="svg-load", engine="a", settings="b", max_tokens=32, timeout=10,
+                                       machine="test", base_revision="v1", pack="pack", model="model",
+                                       url=address, effort="off", top_p=1, temperature=0, concurrency=n, out=root/str(n))
+                r = mb.execute(items, args, False)
+                r["summary"] = mb.overview(r)
+                self.assertEqual(r["summary"]["load"]["batch_output_tokens"], 20 * n)
+                self.assertEqual([row["id"] for row in r["rows"]], [item["id"] for item in items])
+                self.assertTrue(all(row["answer"] == "<svg/>" for row in r["rows"]))
+                qc.write(args.out/"svg-load.json", r)
+                batches.append(r)
+            with self.assertRaises(ValueError):
+                mb.compare(*batches)
+            self.assertEqual(len(server.calls), 20)
+            mb.report(SimpleNamespace(runs=[root/"8", root/"12"], cross_model=False, load_sweep=True, out=root/"report"))
+            self.assertTrue((root/"report/blind-1.html").exists())
+            self.assertIn("p95 TTFT", (root/"report/index.html").read_text("utf8"))
 
     def test_matched_report(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
