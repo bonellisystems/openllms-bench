@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Zero-dependency stdlib HTTP server for the OpenLLMs Dashboard & 5-Rig HTTP /v1 Orchestrator.
+
+Usage:
+  python -m dashboard.server --host 127.0.0.1 --port 8765
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import queue
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from benchmarks.frontier_scorecard import _paired_holdout_diff, _read_json
+from dashboard.config import RigRegistry, probe_all_rigs
+from dashboard.exporter import export_retina_card_json, export_wave_markdown
+from dashboard.orchestrator import PRESETS, STAGES, Orchestrator, build_leaderboard
+from dashboard.state import DashboardStore
+
+DASHBOARD_DIR = Path(__file__).resolve().parent
+STATIC_INDEX = DASHBOARD_DIR / "static" / "index.html"
+AA_REF_PATH = DASHBOARD_DIR / "aa_reference_2026_12_19.json"
+DEFAULT_DB_PATH = DASHBOARD_DIR.parent / "results" / "dashboard" / "state.db"
+
+
+class _DashboardState:
+    def __init__(
+        self,
+        *,
+        rigs_path: str | Path | None = None,
+        db_path: str | Path | None = None,
+        runs_root: str | Path | None = None,
+        stage_executor: Any = None,
+    ) -> None:
+        self.registry = RigRegistry(rigs_path)
+        self.store = DashboardStore(db_path or DEFAULT_DB_PATH)
+        self.orchestrator = Orchestrator(
+            self.registry, self.store, runs_root=runs_root, stage_executor=stage_executor
+        )
+        self.shutdown_event = threading.Event()
+
+
+def _compare_runs(store: DashboardStore, ref: str, cand: str) -> tuple[int, dict[str, Any]]:
+    r_doc = store.get_run(ref)
+    c_doc = store.get_run(cand)
+    if not r_doc or not c_doc:
+        return 404, {"detail": "Reference or candidate run not found"}
+    r_pillars = (r_doc.get("summary") or {}).get("pillars") or {}
+    c_pillars = (c_doc.get("summary") or {}).get("pillars") or {}
+    all_pids = sorted(set(r_pillars.keys()) | set(c_pillars.keys()))
+    pillar_deltas: dict[str, Any] = {}
+    for pid in all_pids:
+        rv = (r_pillars.get(pid) or {}).get("score_pct")
+        cv = (c_pillars.get(pid) or {}).get("score_pct")
+        delta = (
+            round(float(cv) - float(rv), 2)
+            if isinstance(rv, (int, float)) and isinstance(cv, (int, float))
+            else None
+        )
+        pillar_deltas[pid] = {"reference": rv, "candidate": cv, "delta_pp": delta}
+
+    paired_holdout = None
+    r_rps = (r_doc.get("summary") or {}).get("receipt_paths") or {}
+    c_rps = (c_doc.get("summary") or {}).get("receipt_paths") or {}
+    r_hp = r_rps.get("quant_holdout") or r_rps.get("holdout_json")
+    c_hp = c_rps.get("quant_holdout") or c_rps.get("holdout_json")
+    if r_hp and c_hp and Path(r_hp).is_file() and Path(c_hp).is_file():
+        try:
+            paired_holdout = _paired_holdout_diff(_read_json(r_hp), _read_json(c_hp))  # type: ignore[arg-type]
+        except Exception as exc:
+            paired_holdout = {"error": str(exc)}
+
+    return 200, {
+        "reference": {"id": r_doc["id"], "model": r_doc["model"], "pack": r_doc["pack"], "transport": r_doc["transport"]},
+        "candidate": {"id": c_doc["id"], "model": c_doc["model"], "pack": c_doc["pack"], "transport": c_doc["transport"]},
+        "pillar_deltas": pillar_deltas,
+        "paired_holdout": paired_holdout,
+    }
+
+
+def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
+    registry = state.registry
+    store = state.store
+    orch = state.orchestrator
+
+    class DashboardHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_bytes(self, code: int, content_type: str, data: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length < 0 or length > 4 * 1024 * 1024:
+                raise ValueError("Invalid Content-Length")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            obj = json.loads(raw.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("JSON body must be an object")
+            return obj
+
+        def _handle_sse(self) -> None:
+            q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=256)
+
+            def _cb(msg: dict[str, Any]) -> None:
+                try:
+                    q.put_nowait(msg)
+                except queue.Full:
+                    pass
+
+            orch.subscribe(_cb)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                hello = json.dumps({"kind": "hello", "locks": orch.locks.snapshot()})
+                self.wfile.write(f"data: {hello}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                while not state.shutdown_event.is_set():
+                    try:
+                        msg = q.get(timeout=1.0)
+                        self.wfile.write(f"data: {json.dumps(msg)}\n\n".encode("utf-8"))
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                orch.unsubscribe(_cb)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            qs = parse_qs(parsed.query)
+
+            def _q(name: str, default: str = "") -> str:
+                vals = qs.get(name)
+                return vals[0] if vals else default
+
+            if path == "/":
+                if not STATIC_INDEX.is_file():
+                    self._send_json(404, {"detail": "Dashboard UI not found"})
+                    return
+                self._send_bytes(200, "text/html; charset=utf-8", STATIC_INDEX.read_bytes())
+                return
+
+            if path == "/api/presets":
+                self._send_json(200, {"presets": PRESETS, "stages": STAGES})
+                return
+
+            if path == "/api/rigs":
+                self._send_json(200, {"rigs": registry.list_rigs(), "locks": orch.locks.snapshot()})
+                return
+
+            if path == "/api/rigs/health":
+                rigs = registry.list_rigs()
+                health = asyncio.run(probe_all_rigs(rigs))
+                self._send_json(200, {"health": health, "locks": orch.locks.snapshot()})
+                return
+
+            if path == "/api/runs":
+                status = _q("status") or None
+                try:
+                    limit = max(1, min(500, int(_q("limit", "100"))))
+                except ValueError:
+                    self._send_json(400, {"detail": "Invalid limit"})
+                    return
+                self._send_json(200, {"runs": store.list_runs(status=status, limit=limit), "locks": orch.locks.snapshot()})
+                return
+
+            if path == "/api/leaderboard":
+                inc_aa = _q("include_aa_ref").lower() in ("1", "true", "yes")
+                out: dict[str, Any] = {"rows": build_leaderboard(store)}
+                if inc_aa and AA_REF_PATH.is_file():
+                    out["aa_reference"] = json.loads(AA_REF_PATH.read_text(encoding="utf-8"))
+                self._send_json(200, out)
+                return
+
+            if path == "/api/compare":
+                ref = _q("ref")
+                cand = _q("cand")
+                if not ref or not cand:
+                    self._send_json(400, {"detail": "Both ref and cand query parameters are required"})
+                    return
+                code, body = _compare_runs(store, ref, cand)
+                self._send_json(code, body)
+                return
+
+            if path == "/api/events":
+                self._handle_sse()
+                return
+
+            parts = [unquote(p) for p in path.split("/") if p]
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "runs":
+                rec = store.get_run(parts[2])
+                if not rec:
+                    self._send_json(404, {"detail": "Run not found"})
+                    return
+                self._send_json(200, {"run": rec})
+                return
+
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" and parts[3] == "logs":
+                try:
+                    tail = max(1, min(2000, int(_q("tail", "200"))))
+                except ValueError:
+                    self._send_json(400, {"detail": "Invalid tail"})
+                    return
+                try:
+                    self._send_json(200, orch.read_logs(parts[2], stage=_q("stage"), tail=tail))
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"detail": str(exc)})
+                return
+
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" and parts[3] == "export":
+                rec = store.get_run(parts[2])
+                if not rec:
+                    self._send_json(404, {"detail": "Run not found"})
+                    return
+                if _q("format", "markdown") == "retina_json":
+                    self._send_json(200, export_retina_card_json(rec))
+                    return
+                frontier = [r for r in store.list_runs(limit=100) if r.get("is_frontier_baseline")]
+                self._send_json(200, export_wave_markdown(rec, frontier_runs=frontier))
+                return
+
+            self._send_json(404, {"detail": "Not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._send_json(400, {"detail": str(exc)})
+                return
+
+            if path == "/api/rigs":
+                try:
+                    saved = registry.upsert_rig(body)
+                except ValueError as exc:
+                    self._send_json(400, {"detail": str(exc)})
+                    return
+                self._send_json(200, {"rig": saved})
+                return
+
+            if path == "/api/runs":
+                try:
+                    if body.get("rig_ids"):
+                        created = orch.submit_batch(body)
+                        self._send_json(200, {"runs": created, "locks": orch.locks.snapshot()})
+                        return
+                    created_one = orch.submit_run(body)
+                    self._send_json(200, {"runs": [created_one], "run": created_one, "locks": orch.locks.snapshot()})
+                except ValueError as exc:
+                    self._send_json(400, {"detail": str(exc)})
+                return
+
+            if path == "/api/export/wave":
+                cur_id = str(body.get("current_id") or "")
+                cur = store.get_run(cur_id)
+                if not cur:
+                    self._send_json(404, {"detail": "current_id run not found"})
+                    return
+                prev = store.get_run(str(body["prev_id"])) if body.get("prev_id") else None
+                base = store.get_run(str(body["baseline_id"])) if body.get("baseline_id") else None
+                frontier = [r for r in store.list_runs(limit=100) if r.get("is_frontier_baseline")]
+                if body.get("format") == "retina_json":
+                    self._send_json(200, export_retina_card_json(cur))
+                    return
+                self._send_json(200, export_wave_markdown(cur, prev_run=prev, baseline_run=base, frontier_runs=frontier))
+                return
+
+            if path == "/api/import":
+                scan_dir = str(body.get("path") or "results")
+                try:
+                    imp = orch.import_existing_results(scan_dir)
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send_json(400, {"detail": str(exc)})
+                    return
+                self._send_json(200, {"imported_count": len(imp), "runs": imp})
+                return
+
+            parts = [unquote(p) for p in path.split("/") if p]
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" and parts[3] == "cancel":
+                rec = orch.cancel_run(parts[2])
+                if not rec:
+                    self._send_json(404, {"detail": "Run not found"})
+                    return
+                self._send_json(200, {"run": rec, "locks": orch.locks.snapshot()})
+                return
+
+            self._send_json(404, {"detail": "Not found"})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            parts = [unquote(p) for p in path.split("/") if p]
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "rigs":
+                try:
+                    body = self._read_json_body()
+                    body["id"] = parts[2]
+                    saved = registry.upsert_rig(body)
+                except ValueError as exc:
+                    self._send_json(400, {"detail": str(exc)})
+                    return
+                self._send_json(200, {"rig": saved})
+                return
+            self._send_json(404, {"detail": "Not found"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path.rstrip("/") or "/"
+            parts = [unquote(p) for p in path.split("/") if p]
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "rigs":
+                ok = registry.delete_rig(parts[2])
+                if not ok:
+                    self._send_json(404, {"detail": "Rig not found"})
+                    return
+                self._send_json(200, {"deleted": parts[2]})
+                return
+            self._send_json(404, {"detail": "Not found"})
+
+    return DashboardHandler
+
+
+class _DashboardHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class DashboardServerHandle:
+    """In-process lifecycle handle for the stdlib OpenLLMs Dashboard HTTP server."""
+
+    def __init__(
+        self,
+        *,
+        rigs_path: str | Path | None = None,
+        db_path: str | Path | None = None,
+        runs_root: str | Path | None = None,
+        stage_executor: Any = None,
+        host: str = "127.0.0.1",
+        port: int = 0,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self._state = _DashboardState(
+            rigs_path=rigs_path,
+            db_path=db_path,
+            runs_root=runs_root,
+            stage_executor=stage_executor,
+        )
+        self.registry = self._state.registry
+        self.store = self._state.store
+        self.orchestrator = self._state.orchestrator
+        self._server: _DashboardHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        if self._server is None:
+            raise RuntimeError("Dashboard server has not been started")
+        return f"http://{self.host}:{self._server.server_address[1]}"
+
+    def start(self) -> str:
+        self._server = _DashboardHTTPServer((self.host, self.port), _make_handler(self._state))
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self.base_url
+
+    def stop(self) -> None:
+        self._state.shutdown_event.set()
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+        self.store.close()
+
+    def __enter__(self) -> str:
+        return self.start()
+
+    def __exit__(self, *_: Any) -> None:
+        self.stop()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="OpenLLMs Visual Live Progress Dashboard Server (stdlib)")
+    ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    ap.add_argument("--rigs", default="", help="Optional custom rigs JSON path")
+    ap.add_argument("--db", default="", help="Optional custom SQLite DB path")
+    args = ap.parse_args()
+
+    handle = DashboardServerHandle(
+        rigs_path=args.rigs or None,
+        db_path=args.db or None,
+        host=args.host,
+        port=args.port,
+    )
+    url = handle.start()
+    print(f"OpenLLMs Dashboard listening on {url}", flush=True)
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        handle.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

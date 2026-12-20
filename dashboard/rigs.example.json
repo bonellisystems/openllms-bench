@@ -1,0 +1,195 @@
+{
+  "schema": "openllms-rigs/1.0",
+  "rigs": [
+    {
+      "id": "spark-1",
+      "label": "DGX Spark #1",
+      "kind": "local_rig",
+      "provider": "local",
+      "auth_mode": "none",
+      "base_url": "http://127.0.0.1:8081/v1",
+      "api_key_env": "",
+      "max_concurrent_runs": 1,
+      "notes": "Replace with your node HTTP /v1 URL in gitignored dashboard/local_rigs.json"
+    },
+    {
+      "id": "spark-2",
+      "label": "DGX Spark #2",
+      "kind": "local_rig",
+      "provider": "local",
+      "auth_mode": "none",
+      "base_url": "http://127.0.0.1:8082/v1",
+      "api_key_env": "",
+      "max_concurrent_runs": 1,
+      "notes": "Replace with your node HTTP /v1 URL in gitignored dashboard/local_rigs.json"
+    },
+    {
+      "id": "spark-3",
+      "label": "DGX Spark #3",
+      "kind": "local_rig",
+      "provider": "local",
+      "auth_mode": "none",
+      "base_url": "http://127.0.0.1:8083/v1",
+      "api_key_env": "",
+      "max_concurrent_runs": 1,
+      "notes": "Replace with your node HTTP /v1 URL in gitignored dashboard/local_rigs.json"
+    },
+    {
+      "id": "spark-4",
+      "label": "DGX Spark #4",
+      "kind": "local_rig",
+      "provider": "local",
+      "auth_mode": "none",
+      "base_url": "http://127.0.0.1:8084/v1",
+      "api_key_env": "",
+      "max_concurrent_runs": 1,
+      "notes": "Replace with your node HTTP /v1 URL in gitignored dashboard/local_rigs.json"
+    },
+    {
+      "id": "mac-studio",
+      "label": "Mac Studio M5 Ultra",
+      "kind": "local_rig",
+      "provider": "local",
+      "auth_mode": "none",
+      "base_url": "http://127.0.0.1:8895/v1",
+      "api_key_env": "",
+      "max_concurrent_runs": 1,
+      "notes": "Replace with your Mac Studio HTTP /v1 URL in gitignored dashboard/local_rigs.json"
+    },
+    {
+      "id": "spark-4x",
+      "label": "4x DGX Spark Cluster",
+      "kind": "local_cluster",
+      "provider": "local",
+      "auth_mode": "none",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "members": ["spark-1", "spark-2", "spark-3", "spark-4"],
+      "api_key_env": "",
+      "max_concurrent_runs": 1,
+      "notes": "Locks spark-1..4 automatically while running"
+    },
+    {
+      "id": "spark-2x-a",
+      "label": "2x DGX Spark Pair A",
+      "kind": "local_cluster",
+      "provider": "local",
+      "auth_mode": "none",
+      "base_url": "http://127.0.0.1:8090/v1",
+      "members": ["spark-1", "spark-2"],
+      "api_key_env": "",
+      "max_concurrent_runs": 1,
+      "notes": "Locks spark-1 and spark-2 automatically"
+    },
+    {
+      "id": "spark-2x-b",
+      "label": "2x DGX Spark Pair B",
+      "kind": "local_cluster",
+      "provider": "local",
+      "auth_mode": "none",
+      "base_url": "http://127.0.0.1:8091/v1",
+      "members": ["spark-3", "spark-4"],
+      "api_key_env": "",
+      "max_concurrent_runs": 1,
+      "notes": "Locks spark-3 and spark-4 automatically"
+    },
+    {
+      "id": "anthropic-api",
+      "label": "Anthropic API",
+      "kind": "cloud_api",
+      "provider": "anthropic",
+      "auth_mode": "api_key",
+      "base_url": "",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "default_model": "claude-opus-5-5",
+      "max_concurrent_runs": 2
+    },
+    {
+      "id": "google-api",
+      "label": "Google Gemini API",
+      "kind": "cloud_api",
+      "provider": "google",
+      "auth_mode": "api_key",
+      "base_url": "",
+      "api_key_env": "GEMINI_API_KEY",
+      "default_model": "gemini-4-neon",
+      "max_concurrent_runs": 2
+    },
+    {
+      "id": "google-vertex-oauth",
+      "label": "Google Vertex AI (OAuth ADC)",
+      "kind": "cloud_api",
+      "provider": "google",
+      "auth_mode": "oauth_adc",
+      "base_url": "",
+      "api_key_env": "",
+      "default_model": "gemini-4-neon",
+      "max_concurrent_runs": 2
+    },
+    {
+      "id": "openai-api",
+      "label": "OpenAI API",
+      "kind": "cloud_api",
+      "provider": "openai",
+      "auth_mode": "api_key",
+      "base_url": "",
+      "api_key_env": "OPENAI_API_KEY",
+      "default_model": "gpt-6.3-astra",
+      "max_concurrent_runs": 2
+    },
+    {
+      "id": "xai-api",
+      "label": "xAI API",
+      "kind": "cloud_api",
+      "provider": "xai",
+      "auth_mode": "api_key",
+      "base_url": "",
+      "api_key_env": "XAI_API_KEY",
+      "default_model": "grok-4.7",
+      "max_concurrent_runs": 2
+    },
+    {
+      "id": "openrouter-api",
+      "label": "OpenRouter Gateway",
+      "kind": "cloud_api",
+      "provider": "openrouter",
+      "auth_mode": "api_key",
+      "base_url": "",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "default_model": "",
+      "max_concurrent_runs": 2
+    },
+    {
+      "id": "cli-claude",
+      "label": "Claude CLI (Headless)",
+      "kind": "cli_headless",
+      "provider": "cli-claude",
+      "auth_mode": "cli_headless",
+      "base_url": "",
+      "api_key_env": "",
+      "default_model": "opus",
+      "max_concurrent_runs": 1
+    },
+    {
+      "id": "cli-gemini",
+      "label": "Gemini CLI (Headless)",
+      "kind": "cli_headless",
+      "provider": "cli-gemini",
+      "auth_mode": "cli_headless",
+      "base_url": "",
+      "api_key_env": "",
+      "default_model": "",
+      "max_concurrent_runs": 1
+    },
+    {
+      "id": "cli-codex",
+      "label": "Codex CLI (Headless)",
+      "kind": "cli_headless",
+      "provider": "cli-codex",
+      "auth_mode": "cli_headless",
+      "base_url": "",
+      "api_key_env": "",
+      "default_model": "",
+      "max_concurrent_runs": 1
+    }
+  ]
+}

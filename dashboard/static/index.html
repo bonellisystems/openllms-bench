@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenLLMs Command Center — Live Progress & Fleet Orchestrator</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0e1526;
+    --panel-2: #131c33;
+    --border: #202d4d;
+    --text: #e6ecf8;
+    --muted: #8fa1c7;
+    --accent: #38bdf8;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #f43f5e;
+    --purple: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 15% 0%, #0f1b38 0%, var(--bg) 52%);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    min-height: 100vh;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 22px;
+    background: rgba(14, 21, 38, 0.92);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    backdrop-filter: blur(8px);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand h1 { margin: 0; font-size: 16px; letter-spacing: 0.2px; }
+  .brand span { color: var(--muted); font-size: 12px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--muted); }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.warn { background: var(--amber); }
+  .dot.bad { background: var(--red); }
+  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pill {
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    font-family: var(--mono);
+    color: var(--text);
+  }
+  .pill.green { border-color: rgba(16,185,129,.4); color: #6ee7b7; }
+  .pill.amber { border-color: rgba(245,158,11,.4); color: #fcd34d; }
+  .pill.purple { border-color: rgba(167,139,250,.4); color: #c4b5fd; }
+  .pill.red { border-color: rgba(244,63,94,.4); color: #fda4af; }
+  .pill.cyan { border-color: rgba(56,189,248,.4); color: #7dd3fc; }
+  button {
+    cursor: pointer;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    transition: background .15s, border-color .15s;
+  }
+  button:hover { border-color: var(--accent); background: #182544; }
+  button.primary { background: linear-gradient(90deg, #0284c7, #6366f1); border-color: transparent; color: #fff; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { border-color: rgba(244,63,94,.45); color: #fda4af; }
+  nav.tabs {
+    display: flex;
+    gap: 4px;
+    padding: 0 22px;
+    background: rgba(14,21,38,.7);
+    border-bottom: 1px solid var(--border);
+  }
+  nav.tabs button {
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    padding: 11px 16px;
+    color: var(--muted);
+  }
+  nav.tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
+  main { padding: 18px 22px 48px; max-width: 1520px; margin: 0 auto; }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.9px; color: var(--muted); margin: 18px 0 10px; }
+  .rig-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(235px, 1fr)); gap: 10px; }
+  .rig-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .rig-card.locked { border-color: rgba(56,189,248,.65); box-shadow: inset 0 0 0 1px rgba(56,189,248,.2); }
+  .rig-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .rig-title { font-weight: 700; font-size: 13px; }
+  .rig-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all; }
+  .run-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    margin-bottom: 10px;
+  }
+  .run-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .stages-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; margin-top: 10px; }
+  .stage-box { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+  .bar-bg { height: 7px; border-radius: 99px; background: #0a1020; overflow: hidden; margin: 6px 0 4px; }
+  .bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #06b6d4, #10b981); transition: width .25s ease; }
+  .bar-fill.failed { background: var(--red); }
+  .bar-fill.queued { background: var(--muted); }
+  pre.log-box {
+    background: #060911;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    max-height: 260px;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #cbd5e1;
+    white-space: pre-wrap;
+    margin-top: 8px;
+  }
+  .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  .table-wrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  th { background: var(--panel-2); color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+  tr.aa-ref td { background: rgba(245,158,11,.06); color: #fde68a; }
+  tr:hover td { background: rgba(56,189,248,.05); }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-top: 14px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(2,6,16,.78);
+    display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: min(760px, 100%); max-height: 90vh; overflow: auto; padding: 18px;
+  }
+  .modal h3 { margin: 0 0 12px; font-size: 15px; }
+  label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.4px; }
+  input, select, textarea {
+    width: 100%; background: #080d19; border: 1px solid var(--border); color: var(--text);
+    border-radius: 7px; padding: 7px 9px; font-size: 12px; font-family: inherit;
+  }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; margin-bottom: 10px; }
+  .check-item { display: flex; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font-size: 12px; }
+  .check-item input { width: auto; }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); }
+  .empty { padding: 24px; text-align: center; color: var(--muted); background: var(--panel); border: 1px dashed var(--border); border-radius: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="sseDot" class="dot"></span>
+    <div>
+      <h1>OpenLLMs Command Center</h1>
+      <span>Multi-Rig HTTP /v1 Orchestrator · Frontier IQ v3 · Cloud API / OAuth / CLI Provenance</span>
+    </div>
+  </div>
+  <div class="header-right">
+    <span id="rigCountPill" class="pill cyan">0/5 Local Rigs Active</span>
+    <span id="queuePill" class="pill">0 Queued</span>
+    <button onclick="probeHealth()">Probe Health</button>
+    <button onclick="openConfigModal()">Configure Rigs</button>
+    <button class="primary" onclick="openLaunchModal()">+ Launch Assessment</button>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="active" data-tab="fleet" onclick="switchTab('fleet')">Fleet & Live Progress</button>
+  <button data-tab="leaderboard" onclick="switchTab('leaderboard')">Leaderboard & Frontier Compare</button>
+  <button data-tab="export" onclick="switchTab('export')">Wave Exporter & OpSec Audit</button>
+</nav>
+
+<main>
+  <!-- TAB 1: FLEET & LIVE PROGRESS -->
+  <section id="tab-fleet" class="tab-pane active">
+    <h2>Local Rigs (5 Nodes)</h2>
+    <div id="localRigsGrid" class="rig-grid"></div>
+
+    <h2>Multi-Node Clusters</h2>
+    <div id="clusterRigsGrid" class="rig-grid"></div>
+
+    <h2>Cloud APIs, OAuth ADC & Official CLI Targets</h2>
+    <div id="cloudRigsGrid" class="rig-grid"></div>
+
+    <div class="toolbar" style="margin-top:20px; justify-content:space-between;">
+      <h2 style="margin:0;">Active & Recent Assessments</h2>
+      <div style="display:flex; gap:8px;">
+        <button onclick="importExisting()">Import Saved Results/</button>
+        <button onclick="refreshAll()">Refresh</button>
+      </div>
+    </div>
+    <div id="runsList"></div>
+  </section>
+
+  <!-- TAB 2: LEADERBOARD & FRONTIER COMPARE -->
+  <section id="tab-leaderboard" class="tab-pane">
+    <div class="toolbar">
+      <button id="fltAll" class="primary" onclick="setLeaderFilter('all')">All</button>
+      <button id="fltLocal" onclick="setLeaderFilter('local')">Local Models & Quants</button>
+      <button id="fltFrontier" onclick="setLeaderFilter('frontier')">Frontier Baselines</button>
+      <label class="check-item" style="margin:0; text-transform:none; letter-spacing:0;">
+        <input type="checkbox" id="showAaRef" onchange="loadLeaderboard()"> Include AA Published Reference (2026-12-19, read-only)
+      </label>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model / Pack</th>
+            <th>Transport</th>
+            <th>Headroom v3 (6P)</th>
+            <th>Det (5P)</th>
+            <th>IQ v2</th>
+            <th>IFBench (300)</th>
+            <th>Omniscience</th>
+            <th>Holdout (256)</th>
+            <th>BBEH</th>
+            <th>LiveBench</th>
+            <th>MuSR</th>
+            <th>GPQA</th>
+            <th>BFCL (leaks)</th>
+            <th>Solo tok/s</th>
+          </tr>
+        </thead>
+        <tbody id="leaderboardBody"></tbody>
+      </table>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <h2 style="margin-top:0;">Speed vs. Frontier Headroom Scatter</h2>
+        <div id="scatterWrap"></div>
+      </div>
+      <div class="panel">
+        <h2 style="margin-top:0;">Paired Quant / Model Diff Drawer</h2>
+        <div class="form-grid">
+          <div>
+            <label>Reference Run</label>
+            <select id="cmpRef"></select>
+          </div>
+          <div>
+            <label>Candidate Run</label>
+            <select id="cmpCand"></select>
+          </div>
+        </div>
+        <button class="primary" onclick="runCompare()">Compare Runs</button>
+        <div id="compareResult" style="margin-top:12px;"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: WAVE EXPORTER & OPSEC -->
+  <section id="tab-export" class="tab-pane">
+    <div class="panel" style="margin-top:0;">
+      <div class="form-grid" style="grid-template-columns: repeat(3, 1fr);">
+        <div><label>Baseline Run</label><select id="expBase"></select></div>
+        <div><label>Previous Wave Run</label><select id="expPrev"></select></div>
+        <div><label>Current Wave Run</label><select id="expCur"></select></div>
+      </div>
+      <div class="toolbar">
+        <button class="primary" onclick="generateExport('markdown')">Generate Wave Markdown</button>
+        <button onclick="generateExport('retina_json')">Generate Retina Card v3.1 JSON</button>
+        <button onclick="copyExport()">Copy Output</button>
+        <button onclick="downloadExport()">Download</button>
+        <span id="opsecBadge" class="pill">OpSec: Not scanned</span>
+      </div>
+      <pre id="exportPreview" class="log-box" style="max-height:520px;">Select a run and generate an export.</pre>
+    </div>
+  </section>
+</main>
+
+<!-- LAUNCH MODAL -->
+<div id="launchModal" class="modal-backdrop">
+  <div class="modal">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <h3 style="margin:0;">Launch Parallel Assessment(s)</h3>
+      <button onclick="closeModal('launchModal')">Close</button>
+    </div>
+    <label>Select Target Rig(s), Cluster(s), Cloud APIs, or CLIs (multi-select for parallel batch)</label>
+    <div id="launchRigsChecks" class="check-grid"></div>
+    <div class="form-grid">
+      <div>
+        <label>Preset Suite</label>
+        <select id="launchPreset" onchange="applyPresetStages()"></select>
+      </div>
+      <div>
+        <label>Model ID (override or cloud model name)</label>
+        <input id="launchModel" placeholder="e.g. DeepSeek-V4.1-Flash or claude-opus-5-5">
+      </div>
+    </div>
+    <label>Stages (customizable)</label>
+    <div id="launchStagesChecks" class="check-grid"></div>
+    <div class="form-grid">
+      <div><label>Pack / Quant Label</label><input id="launchPack" placeholder="e.g. Q8_0 / BF16 / Cloud-Stock"></div>
+      <div><label>Wave Slug</label><input id="launchWave" placeholder="e.g. w24"></div>
+      <div><label>Effort</label><select id="launchEffort"><option value="off">off</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="max">max</option><option value="default">default</option></select></div>
+      <div><label>Temperature</label><input id="launchTemp" type="number" step="0.1" value="0.0"></div>
+      <div><label>Concurrency</label><input id="launchConc" type="number" min="1" value="16"></div>
+      <div style="display:flex; align-items:flex-end;">
+        <label class="check-item" style="width:100%; margin:0; text-transform:none; letter-spacing:0;">
+          <input type="checkbox" id="launchFrontier"> Pin as Frontier Cloud Baseline
+        </label>
+      </div>
+    </div>
+    <div class="form-grid">
+      <div><label>Optional Omniscience Judge URL</label><input id="launchJudgeUrl" placeholder="http://127.0.0.1:8895/v1"></div>
+      <div><label>Optional Omniscience Judge Model</label><input id="launchJudgeModel" placeholder="separate fixed judge model"></div>
+    </div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
+      <button onclick="closeModal('launchModal')">Cancel</button>
+      <button class="primary" onclick="submitLaunch()">Launch Selected</button>
+    </div>
+  </div>
+</div>
+
+<!-- CONFIG MODAL -->
+<div id="configModal" class="modal-backdrop">
+  <div class="modal">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <h3 style="margin:0;">Configure Rigs & Cloud Targets (Saved to gitignored local_rigs.json)</h3>
+      <button onclick="closeModal('configModal')">Close</button>
+    </div>
+    <div class="form-grid">
+      <div><label>Rig ID</label><input id="cfgId" placeholder="spark-1"></div>
+      <div><label>Label</label><input id="cfgLabel" placeholder="DGX Spark #1"></div>
+      <div>
+        <label>Kind</label>
+        <select id="cfgKind"><option value="local_rig">local_rig</option><option value="local_cluster">local_cluster</option><option value="cloud_api">cloud_api</option><option value="cli_headless">cli_headless</option></select>
+      </div>
+      <div>
+        <label>Provider</label>
+        <select id="cfgProvider"><option value="local">local</option><option value="openai">openai</option><option value="anthropic">anthropic</option><option value="google">google</option><option value="xai">xai</option><option value="openrouter">openrouter</option><option value="openai-compat">openai-compat</option><option value="cli-claude">cli-claude</option><option value="cli-gemini">cli-gemini</option><option value="cli-codex">cli-codex</option></select>
+      </div>
+      <div>
+        <label>Auth Mode</label>
+        <select id="cfgAuth"><option value="none">none</option><option value="api_key">api_key</option><option value="oauth_adc">oauth_adc</option><option value="bearer_oauth">bearer_oauth</option><option value="cli_headless">cli_headless</option></select>
+      </div>
+      <div><label>HTTP /v1 Base URL</label><input id="cfgUrl" placeholder="http://127.0.0.1:8081/v1"></div>
+      <div><label>API Key Env Var Name (never raw key)</label><input id="cfgEnv" placeholder="ANTHROPIC_API_KEY"></div>
+      <div><label>Cluster Members (comma-separated)</label><input id="cfgMembers" placeholder="spark-1,spark-2,spark-3,spark-4"></div>
+    </div>
+    <div style="display:flex; gap:8px; justify-content:flex-end; margin-bottom:14px;">
+      <button class="primary" onclick="saveRig()">Save / Update Target</button>
+    </div>
+    <div id="cfgExistingList"></div>
+  </div>
+</div>
+
+<script>
+let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md' };
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtPct(v) { return (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(1) + '%' : '—'; }
+function fmtNum(v, sfx='') { return (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(1) + sfx : '—'; }
+function transportBadge(t) {
+  const cls = t === 'api-native' ? 'green' : t === 'oauth-adc' || t === 'oauth-bearer' ? 'purple' : t === 'cli-headless' ? 'amber' : 'cyan';
+  return `<span class="pill ${cls}">${esc(t || 'http-v1')}</span>`;
+}
+function statusBadge(s) {
+  const cls = s === 'done' ? 'green' : s === 'running' || s === 'scoring' ? 'cyan' : s === 'failed' ? 'red' : s === 'cancelled' ? 'amber' : '';
+  return `<span class="pill ${cls}">${esc(s)}</span>`;
+}
+
+function switchTab(id) {
+  document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + id));
+  if (id === 'leaderboard') loadLeaderboard();
+  if (id === 'export') populateRunSelects();
+}
+function openModal(id) { document.getElementById(id).classList.add('open'); }
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+async function api(url, opts) {
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+  return data;
+}
+
+async function refreshAll() {
+  const [rData, pData, runData] = await Promise.all([api('/api/rigs'), api('/api/presets'), api('/api/runs')]);
+  STATE.rigs = rData.rigs || [];
+  STATE.locks = rData.locks || { node_locks: {}, active_by_rig: {} };
+  STATE.presets = pData.presets || {};
+  STATE.stages = pData.stages || {};
+  STATE.runs = runData.runs || [];
+  renderRigs();
+  renderRuns();
+  populateRunSelects();
+}
+
+async function probeHealth() {
+  const data = await api('/api/rigs/health');
+  STATE.health = data.health || {};
+  STATE.locks = data.locks || STATE.locks;
+  renderRigs();
+}
+
+function renderRigCard(rig) {
+  const h = STATE.health[rig.id] || {};
+  const lockedBy = STATE.locks.node_locks?.[rig.id] || (STATE.locks.active_by_rig?.[rig.id] || [])[0] || '';
+  const dotCls = h.status === 'online' || h.status === 'configured' || h.status === 'ready' ? 'ok'
+    : h.status === 'degraded' || h.status === 'needs_key' || h.status === 'needs_auth' ? 'warn'
+    : h.status === 'offline' || h.status === 'missing_cli' ? 'bad' : '';
+  const sub = rig.kind === 'local_cluster' ? `members: ${(rig.members || []).join(', ')}` : (rig.base_url || rig.api_key_env || rig.provider);
+  const modelsLine = (h.models || []).length ? `loaded: ${h.models.join(', ')}` : (h.detail || rig.auth_mode);
+  return `<div class="rig-card ${lockedBy ? 'locked' : ''}">
+    <div class="rig-top">
+      <div class="rig-title"><span class="dot ${dotCls}" style="margin-right:6px;"></span>${esc(rig.label)}</div>
+      ${lockedBy ? `<span class="pill cyan">BUSY</span>` : `<span class="pill">${esc(h.status || 'idle')}</span>`}
+    </div>
+    <div class="rig-meta">${esc(sub)}</div>
+    <div class="rig-meta">${esc(modelsLine)}</div>
+    ${lockedBy ? `<div class="rig-meta" style="color:#7dd3fc;">Lock: ${esc(lockedBy)}</div>` : ''}
+  </div>`;
+}
+
+function renderRigs() {
+  const local = STATE.rigs.filter(r => r.kind === 'local_rig');
+  const clusters = STATE.rigs.filter(r => r.kind === 'local_cluster');
+  const cloud = STATE.rigs.filter(r => r.kind === 'cloud_api' || r.kind === 'cli_headless');
+  document.getElementById('localRigsGrid').innerHTML = local.map(renderRigCard).join('') || '<div class="empty">No local rigs configured.</div>';
+  document.getElementById('clusterRigsGrid').innerHTML = clusters.map(renderRigCard).join('') || '<div class="empty">No clusters configured.</div>';
+  document.getElementById('cloudRigsGrid').innerHTML = cloud.map(renderRigCard).join('') || '<div class="empty">No cloud or CLI targets configured.</div>';
+  const busyLocal = local.filter(r => STATE.locks.node_locks?.[r.id]).length;
+  const queued = STATE.runs.filter(r => r.status === 'queued').length;
+  document.getElementById('rigCountPill').textContent = `${busyLocal}/${local.length} Local Rigs Active`;
+  document.getElementById('queuePill').textContent = `${queued} Queued`;
+}
+
+function renderRuns() {
+  const box = document.getElementById('runsList');
+  if (!STATE.runs.length) {
+    box.innerHTML = '<div class="empty">No assessments yet. Click <b>+ Launch Assessment</b> to kick off parallel runs across your 5 rigs or cloud baselines.</div>';
+    return;
+  }
+  box.innerHTML = STATE.runs.map(r => {
+    const stages = r.stage_progress || [];
+    const stageHtml = stages.map(st => {
+      const pct = st.total > 0 ? Math.min(100, Math.round((st.completed / st.total) * 100)) : (st.status === 'done' ? 100 : 0);
+      const fillCls = st.status === 'failed' ? 'failed' : st.status === 'queued' ? 'queued' : '';
+      return `<div class="stage-box">
+        <div style="display:flex; justify-content:space-between; font-size:11px;">
+          <b>${esc(st.stage)}</b><span class="mono">${st.completed}/${st.total || '?'} (${pct}%)</span>
+        </div>
+        <div class="bar-bg"><div class="bar-fill ${fillCls}" style="width:${pct}%"></div></div>
+        <div class="rig-meta">${esc(st.status)} ${st.score_pct != null ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${st.tps != null ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}</div>
+      </div>`;
+    }).join('');
+    const canCancel = r.status === 'queued' || r.status === 'running' || r.status === 'scoring';
+    const logContent = STATE.openLogs[r.id] || '';
+    return `<div class="run-card">
+      <div class="run-header">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <b>${esc(r.pack)}</b>
+          <span class="muted mono">${esc(r.model)}</span>
+          <span class="pill">${esc(r.rig_id)}</span>
+          ${transportBadge(r.transport)}
+          ${statusBadge(r.status)}
+          ${r.is_frontier_baseline ? '<span class="pill amber">FRONTIER BASELINE</span>' : ''}
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button onclick="toggleLogs('${esc(r.id)}')">Logs</button>
+          ${canCancel ? `<button class="danger" onclick="cancelRun('${esc(r.id)}')">Cancel</button>` : ''}
+        </div>
+      </div>
+      ${r.error ? `<div class="rig-meta" style="color:#fda4af; margin-top:6px;">${esc(r.error)}</div>` : ''}
+      ${stageHtml ? `<div class="stages-grid">${stageHtml}</div>` : ''}
+      ${logContent ? `<pre class="log-box">${esc(logContent)}</pre>` : ''}
+    </div>`;
+  }).join('');
+}
+
+async function toggleLogs(runId) {
+  if (STATE.openLogs[runId]) { delete STATE.openLogs[runId]; renderRuns(); return; }
+  const data = await api(`/api/runs/${runId}/logs?tail=160`);
+  const chunks = Object.entries(data.logs || {}).map(([k, v]) => `=== ${k} ===\n${v}`);
+  STATE.openLogs[runId] = chunks.join('\n\n') || '(no logs yet)';
+  renderRuns();
+}
+
+async function cancelRun(runId) {
+  await api(`/api/runs/${runId}/cancel`, { method: 'POST' });
+  await refreshAll();
+}
+
+async function importExisting() {
+  try {
+    const res = await api('/api/import', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path: 'results' }) });
+    alert(`Imported ${res.imported_count} saved receipt(s).`);
+    await refreshAll();
+    loadLeaderboard();
+  } catch (e) { alert('Import failed: ' + e.message); }
+}
+
+function setLeaderFilter(f) {
+  STATE.filter = f;
+  document.getElementById('fltAll').classList.toggle('primary', f === 'all');
+  document.getElementById('fltLocal').classList.toggle('primary', f === 'local');
+  document.getElementById('fltFrontier').classList.toggle('primary', f === 'frontier');
+  renderLeaderboard();
+}
+
+async function loadLeaderboard() {
+  const inc = document.getElementById('showAaRef').checked;
+  const data = await api(`/api/leaderboard?include_aa_ref=${inc}`);
+  STATE.leaderboard = data.rows || [];
+  STATE.aaRef = data.aa_reference || null;
+  renderLeaderboard();
+  renderScatter();
+}
+
+function renderLeaderboard() {
+  let rows = STATE.leaderboard.slice();
+  if (STATE.filter === 'local') rows = rows.filter(r => !r.is_frontier_baseline);
+  if (STATE.filter === 'frontier') rows = rows.filter(r => r.is_frontier_baseline);
+  const tb = document.getElementById('leaderboardBody');
+  const p = (r, k) => r.pillars?.[k]?.score_pct;
+  let html = rows.map(r => {
+    const bfcl = r.pillars?.bfcl_v3 || r.pillars?.bfcl_smoke;
+    const bfclStr = bfcl ? `${fmtPct(bfcl.score_pct)} (${bfcl.dsml_leaks ?? 0})` : '—';
+    const omni = r.pillars?.omniscience_all;
+    const omniStr = omni ? `${fmtPct(omni.score_pct)}` : '—';
+    return `<tr>
+      <td><b>${esc(r.pack)}</b> ${r.is_frontier_baseline ? '<span class="pill amber">F</span>' : ''}<div class="muted mono" style="font-size:10px;">${esc(r.model)} · ${esc(r.rig_id)}</div></td>
+      <td>${transportBadge(r.transport)}</td>
+      <td><b>${fmtPct(r.headroom_v3)}</b></td>
+      <td>${fmtPct(r.headroom_det_5p)}</td>
+      <td>${fmtPct(r.continuity_v2)}</td>
+      <td>${fmtPct(p(r, 'ifbench_all'))}</td>
+      <td>${omniStr}</td>
+      <td>${fmtPct(p(r, 'quant_holdout'))}</td>
+      <td>${fmtPct(p(r, 'bbeh_extra_hard'))}</td>
+      <td>${fmtPct(p(r, 'livebench'))}</td>
+      <td>${fmtPct(p(r, 'musr_deductive'))}</td>
+      <td>${fmtPct(p(r, 'gpqa_diamond'))}</td>
+      <td>${bfclStr}</td>
+      <td>${fmtNum(r.solo_off_median_tps)}</td>
+    </tr>`;
+  }).join('');
+
+  if (STATE.aaRef && STATE.aaRef.benchmarks) {
+    const byId = Object.fromEntries(STATE.aaRef.benchmarks.map(b => [b.id, b]));
+    html += `<tr class="aa-ref">
+      <td><b>AA Top Published Ref</b><div style="font-size:10px;">${esc(STATE.aaRef.source)}</div></td>
+      <td><span class="pill amber">REF ONLY</span></td>
+      <td>—</td><td>—</td><td>—</td>
+      <td>${fmtPct(byId.ifbench_all?.score_pct)}</td>
+      <td>${fmtPct(byId.omniscience_all?.score_pct)}</td>
+      <td>—</td><td>—</td><td>—</td><td>—</td>
+      <td>${fmtPct(byId.gpqa_diamond?.score_pct)}</td>
+      <td>—</td><td>—</td>
+    </tr>`;
+  }
+  tb.innerHTML = html || `<tr><td colspan="14" style="text-align:center; padding:22px; color:var(--muted);">No scored runs yet.</td></tr>`;
+}
+
+function renderScatter() {
+  const wrap = document.getElementById('scatterWrap');
+  const pts = STATE.leaderboard.filter(r => {
+    const y = r.headroom_v3 ?? r.headroom_det_5p ?? r.continuity_v2;
+    return typeof y === 'number';
+  });
+  if (!pts.length) { wrap.innerHTML = '<div class="empty">Run or import scored assessments to render the scatter plot.</div>'; return; }
+  const W = 540, H = 260, P = 36;
+  const maxX = Math.max(20, ...pts.map(p => p.solo_off_median_tps || 0)) * 1.15;
+  const sx = v => P + (Math.min(maxX, v || 0) / maxX) * (W - 2 * P);
+  const sy = v => H - P - (Math.max(0, Math.min(100, v)) / 100) * (H - 2 * P);
+  const refs = pts.filter(p => p.is_frontier_baseline).map(p => {
+    const yv = p.headroom_v3 ?? p.headroom_det_5p ?? p.continuity_v2;
+    const yy = sy(yv);
+    return `<line x1="${P}" y1="${yy}" x2="${W-P}" y2="${yy}" stroke="#f59e0b" stroke-dasharray="5,4" opacity="0.65"/>
+            <text x="${W-P-2}" y="${yy-4}" text-anchor="end" fill="#fcd34d" font-size="10">${esc(p.pack)} ${yv.toFixed(1)}%</text>`;
+  }).join('');
+  const dots = pts.filter(p => !p.is_frontier_baseline).map(p => {
+    const yv = p.headroom_v3 ?? p.headroom_det_5p ?? p.continuity_v2;
+    return `<circle cx="${sx(p.solo_off_median_tps || 0)}" cy="${sy(yv)}" r="6" fill="#38bdf8" stroke="#0b1220" stroke-width="1.5"/>
+            <text x="${sx(p.solo_off_median_tps || 0)+8}" y="${sy(yv)+3}" fill="#e6ecf8" font-size="10">${esc(p.pack)}</text>`;
+  }).join('');
+  wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%; height:auto; background:#080d1a; border-radius:8px;">
+    <line x1="${P}" y1="${H-P}" x2="${W-P}" y2="${H-P}" stroke="#334155"/>
+    <line x1="${P}" y1="${P}" x2="${P}" y2="${H-P}" stroke="#334155"/>
+    <text x="${W/2}" y="${H-8}" text-anchor="middle" fill="#8fa1c7" font-size="10">Solo c=1 Median tok/s</text>
+    <text x="12" y="${H/2}" transform="rotate(-90 12 ${H/2})" text-anchor="middle" fill="#8fa1c7" font-size="10">Score (%)</text>
+    ${refs}${dots}
+  </svg>`;
+}
+
+function populateRunSelects() {
+  const opts = '<option value="">— none —</option>' + STATE.runs.map(r => `<option value="${esc(r.id)}">${esc(r.pack)} (${esc(r.model)} · ${esc(r.rig_id)})</option>`).join('');
+  for (const id of ['cmpRef', 'cmpCand', 'expBase', 'expPrev', 'expCur']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const prev = el.value;
+    el.innerHTML = opts;
+    if (prev) el.value = prev;
+  }
+}
+
+async function runCompare() {
+  const ref = document.getElementById('cmpRef').value;
+  const cand = document.getElementById('cmpCand').value;
+  const out = document.getElementById('compareResult');
+  if (!ref || !cand) { out.innerHTML = '<div class="muted">Pick both runs.</div>'; return; }
+  try {
+    const d = await api(`/api/compare?ref=${encodeURIComponent(ref)}&cand=${encodeURIComponent(cand)}`);
+    const rows = Object.entries(d.pillar_deltas || {}).map(([k, v]) => {
+      const dl = typeof v.delta_pp === 'number' ? ((v.delta_pp >= 0 ? '+' : '') + v.delta_pp.toFixed(2) + ' pp') : '—';
+      return `<tr><td>${esc(k)}</td><td>${fmtPct(v.reference)}</td><td>${fmtPct(v.candidate)}</td><td><b>${dl}</b></td></tr>`;
+    }).join('');
+    let ph = '';
+    if (d.paired_holdout && d.paired_holdout.overall) {
+      const o = d.paired_holdout.overall;
+      ph = `<div class="pill cyan" style="display:inline-block; margin-bottom:8px;">Paired Holdout: Δ=${o.delta_pp.toFixed(2)} pp CI95 [${o.delta_ci95_pp[0]}, ${o.delta_ci95_pp[1]}] · McNemar p=${o.exact_mcnemar_p.toExponential(2)} · gains=${o.gains} losses=${o.losses} · cond loss=${o.conditional_loss_pct ?? 'n/a'}%</div>`;
+    }
+    out.innerHTML = ph + `<div class="table-wrap"><table><thead><tr><th>Pillar</th><th>Ref</th><th>Cand</th><th>Delta</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  } catch (e) { out.innerHTML = `<span class="pill red">${esc(e.message)}</span>`; }
+}
+
+async function generateExport(fmt) {
+  const cur = document.getElementById('expCur').value;
+  if (!cur) { alert('Select a Current Wave Run.'); return; }
+  const res = await api('/api/export/wave', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      baseline_id: document.getElementById('expBase').value || null,
+      prev_id: document.getElementById('expPrev').value || null,
+      current_id: cur,
+      format: fmt,
+    }),
+  });
+  const text = fmt === 'retina_json' ? JSON.stringify(res.card, null, 2) : res.markdown;
+  STATE.lastExportText = text;
+  STATE.lastExportExt = fmt === 'retina_json' ? 'json' : 'md';
+  document.getElementById('exportPreview').textContent = text;
+  const badge = document.getElementById('opsecBadge');
+  badge.textContent = `OpSec Hits: ${res.opsec_hit_count}`;
+  badge.className = 'pill ' + (res.opsec_hit_count === 0 ? 'green' : 'red');
+}
+function copyExport() { navigator.clipboard?.writeText(STATE.lastExportText || ''); }
+function downloadExport() {
+  if (!STATE.lastExportText) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([STATE.lastExportText], { type: 'text/plain' }));
+  a.download = `openllms-wave-export.${STATE.lastExportExt}`;
+  a.click();
+}
+
+function openLaunchModal() {
+  document.getElementById('launchRigsChecks').innerHTML = STATE.rigs.map(r =>
+    `<label class="check-item"><input type="checkbox" class="lr-rig" value="${esc(r.id)}"> ${esc(r.label)}</label>`
+  ).join('');
+  document.getElementById('launchPreset').innerHTML = Object.entries(STATE.presets).map(([k, v]) =>
+    `<option value="${esc(k)}">${esc(v.label)}</option>`
+  ).join('');
+  document.getElementById('launchStagesChecks').innerHTML = Object.entries(STATE.stages).map(([k, v]) =>
+    `<label class="check-item"><input type="checkbox" class="lr-stage" value="${esc(k)}"> ${esc(v.label)}</label>`
+  ).join('');
+  applyPresetStages();
+  openModal('launchModal');
+}
+function applyPresetStages() {
+  const pk = document.getElementById('launchPreset').value;
+  const set = new Set(STATE.presets[pk]?.stages || []);
+  document.querySelectorAll('.lr-stage').forEach(cb => cb.checked = set.has(cb.value));
+}
+async function submitLaunch() {
+  const rig_ids = Array.from(document.querySelectorAll('.lr-rig:checked')).map(cb => cb.value);
+  const stages = Array.from(document.querySelectorAll('.lr-stage:checked')).map(cb => cb.value);
+  if (!rig_ids.length) { alert('Select at least one target rig.'); return; }
+  if (!stages.length) { alert('Select at least one stage.'); return; }
+  const payload = {
+    rig_ids,
+    preset: document.getElementById('launchPreset').value,
+    stages,
+    model: document.getElementById('launchModel').value.trim(),
+    pack: document.getElementById('launchPack').value.trim(),
+    wave: document.getElementById('launchWave').value.trim(),
+    is_frontier_baseline: document.getElementById('launchFrontier').checked,
+    options: {
+      effort: document.getElementById('launchEffort').value,
+      temperature: parseFloat(document.getElementById('launchTemp').value || '0'),
+      concurrency: parseInt(document.getElementById('launchConc').value || '16', 10),
+      judge_url: document.getElementById('launchJudgeUrl').value.trim(),
+      judge_model: document.getElementById('launchJudgeModel').value.trim(),
+    },
+  };
+  try {
+    await api('/api/runs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    closeModal('launchModal');
+    await refreshAll();
+  } catch (e) { alert('Launch failed: ' + e.message); }
+}
+
+function openConfigModal() {
+  renderConfigList();
+  openModal('configModal');
+}
+function renderConfigList() {
+  document.getElementById('cfgExistingList').innerHTML = `<div class="table-wrap"><table><thead><tr><th>ID</th><th>Kind</th><th>Provider</th><th>URL / Env</th><th></th></tr></thead><tbody>` +
+    STATE.rigs.map(r => `<tr>
+      <td class="mono">${esc(r.id)}</td><td>${esc(r.kind)}</td><td>${esc(r.provider)}</td>
+      <td class="mono">${esc(r.base_url || r.api_key_env || '')}</td>
+      <td><button class="danger" onclick="deleteRig('${esc(r.id)}')">Delete</button></td>
+    </tr>`).join('') + `</tbody></table></div>`;
+}
+async function saveRig() {
+  const membersRaw = document.getElementById('cfgMembers').value.trim();
+  const payload = {
+    id: document.getElementById('cfgId').value.trim(),
+    label: document.getElementById('cfgLabel').value.trim(),
+    kind: document.getElementById('cfgKind').value,
+    provider: document.getElementById('cfgProvider').value,
+    auth_mode: document.getElementById('cfgAuth').value,
+    base_url: document.getElementById('cfgUrl').value.trim(),
+    api_key_env: document.getElementById('cfgEnv').value.trim(),
+    members: membersRaw ? membersRaw.split(',').map(s => s.trim()).filter(Boolean) : [],
+  };
+  try {
+    await api('/api/rigs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    await refreshAll();
+    renderConfigList();
+  } catch (e) { alert('Save failed: ' + e.message); }
+}
+async function deleteRig(id) {
+  await api(`/api/rigs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  await refreshAll();
+  renderConfigList();
+}
+
+function connectSSE() {
+  const es = new EventSource('/api/events');
+  const dot = document.getElementById('sseDot');
+  es.onopen = () => dot.className = 'dot ok';
+  es.onerror = () => dot.className = 'dot warn';
+  es.onmessage = () => refreshAll();
+}
+
+refreshAll().then(() => { probeHealth(); connectSSE(); });
+</script>
+</body>
+</html>

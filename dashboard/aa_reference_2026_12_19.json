@@ -1,0 +1,80 @@
+{
+  "source": "Artificial Analysis Published Reference (2026-12-19, read-only)",
+  "reference_file": "Artificial-Analysis-Benchmarks-Reference-2026-12-19.md",
+  "disclaimer": "Published external reference scores only. Never blended into locally measured OpenLLMs composites or paired tests.",
+  "benchmarks": [
+    {
+      "id": "ifbench_all",
+      "label": "IFBench",
+      "top_model": "Grok 4.3 (Medium)",
+      "score_pct": 83.3,
+      "metric": "prompt-loose acc",
+      "headroom": "high"
+    },
+    {
+      "id": "omniscience_all",
+      "label": "AA-Omniscience v1.1",
+      "top_model": "Claude Fable 5.2 (Max, Default Fallback)",
+      "score_pct": 67.0,
+      "accuracy_pct": 79.0,
+      "metric": "AA Omniscience Index",
+      "headroom": "high"
+    },
+    {
+      "id": "gpqa_diamond",
+      "label": "GPQA Diamond",
+      "top_model": "GPT-6 Astra (Xhigh)",
+      "score_pct": 96.3,
+      "metric": "accuracy",
+      "headroom": "low"
+    },
+    {
+      "id": "mmlu_pro",
+      "label": "MMLU-Pro",
+      "top_model": "Gemini 3 Pro Preview (High)",
+      "score_pct": 89.8,
+      "metric": "accuracy",
+      "headroom": "low"
+    },
+    {
+      "id": "aime2025",
+      "label": "AIME 2025",
+      "top_model": "GPT-5.2 (Xhigh)",
+      "score_pct": 99.0,
+      "metric": "accuracy",
+      "headroom": "saturated"
+    },
+    {
+      "id": "terminal_bench_4_1",
+      "label": "Terminal-Bench 4.1",
+      "top_model": "Kimi K3.1 Pro",
+      "score_pct": 68.2,
+      "metric": "task pass@1",
+      "headroom": "high"
+    },
+    {
+      "id": "terminal_bench_science",
+      "label": "Terminal-Bench-Science 0.1",
+      "top_model": "GPT-6.3 Astra (Max)",
+      "score_pct": 82.9,
+      "metric": "task pass@1",
+      "headroom": "high"
+    },
+    {
+      "id": "enterprise_ops",
+      "label": "EnterpriseOps-Gym-AA",
+      "top_model": "Claude Fable 5 (Max, Opus 4.8 Fallback)",
+      "score_pct": 51.1,
+      "metric": "task success rate",
+      "headroom": "high"
+    },
+    {
+      "id": "hle_diamond",
+      "label": "HLE-Diamond",
+      "top_model": "Claude Fable 5.2 (Max, Default Fallback)",
+      "score_pct": 80.2,
+      "metric": "accuracy",
+      "headroom": "high"
+    }
+  ]
+}
