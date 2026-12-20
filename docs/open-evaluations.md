@@ -6,7 +6,7 @@ For a pack decision, start with the [paired quantization screen](quantization.md
 
 ## What can be reconstructed
 
-Following [REA's evidence workflow](https://github.com/morluto/rea), trace each reported number to the public protocol, upstream tasks, harness and grader. The published methodology supplies the arithmetic. No inspection of private systems is needed. The [v5.1 index](https://artificialanalysis.ai/evaluations/artificial-analysis-intelligence-index) uses **nine evaluations**. Four domains each receive 25 points. All other current rows below are separate diagnostics.
+Each row below traces Artificial Analysis's published methodology to its upstream dataset, open harness, and grader. The published methodology supplies the weighting arithmetic (`4 × 25%` categories across **nine evaluations** in [Intelligence Index v5.1](https://artificialanalysis.ai/evaluations/artificial-analysis-intelligence-index)); all other current rows below are separate diagnostics. Run `python benchmarks/aa_harness.py matrix`, `check`, `plan`, or `normalize` to inspect exact public/private coverage (`25%` full public, `15%` partial public, `15%` gated public, `45%` private) and emit reproducible Harbor + `mini-swe-agent`, `Stirrup`, `mac_bench.py`, and `aa-agentperf-local` commands.
 
 The weights below are points out of 100. Each component is a fraction from 0 to 1. The count after × is independent attempts per task. Average first-attempt outcomes over repeats for pass@1. A best-of-three score and the proportion passing all three attempts answer different questions.
 
@@ -69,6 +69,7 @@ The private tasks, judge configurations and reference population prevent an exac
 
 ## Choose a harness by what it measures
 
+- Use [`benchmarks/aa_harness.py`](../benchmarks/aa_harness.py) (`check`, `plan`, `normalize`) to verify local prerequisites and emit AA-aligned command plans for Harbor, Stirrup, `mac_bench.py`, and `aa-agentperf-local` without fabricating a composite AA v5.1 index when private evaluations are absent.
 - Keep [Inspect](https://inspect.aisi.org.uk/) and [Inspect Evals](https://github.com/UKGovernmentBEIS/inspect_evals) for established single-turn tasks. Preserve sample logs and scorer names. The current IQ script deletes temporary logs unless passed `--log-dir`.
 - Use [Harbor](https://github.com/harbor-framework/harbor) with pinned tasks, agent and separate verifier environments for terminal work. Run the reference solution repeatedly and a no-op negative control on each host architecture before accepting a task. Check image manifests for ARM64 on Spark and Apple Silicon. If a task needs x86, run the same isolated x86 worker for both servers and disclose the network hop.
 - [Stirrup](https://github.com/ArtificialAnalysis/Stirrup) is AA's open agent framework for many work tasks. It doesn't supply the hidden tasks or turn a judge-based test into an offline verifier.

@@ -4,7 +4,7 @@ Use this when choosing between packs of the **same checkpoint**. Start with the 
 
 ## The first experiment
 
-Use fresh `openllms-paired/3` manifests and run files. The [second audit](mac-audit-2.md) replaced eight ambiguous BBEH items while preserving the 64/256 split. The runner checks saved timings and answers against a checksum and rejects a comparison of a run with its own copy.
+Use fresh `openllms-paired/4` manifests and run files. Version 4 replaced one incorrect SuperGPQA physics key and five broken FinQA items (preserving the 64/256 split), accepted indented `FINAL:` lines, blocked nested `<style>` `@import` bypasses, and added Bonett–Price paired 95% confidence intervals, conditional loss rate (`losses / reference_passes`), floor-saturation flags, overflow-safe binomial upper bounds, and conservative nearest-rank percentiles. The runner checks saved timings and answers against a checksum and rejects a comparison of a run with its own copy.
 
 Start on **one machine that fits both packs**, using one server build. For Qwen, first compare a single stock-depth reference against one candidate on a Spark or the Mac. For DeepSeek, keep the 1214 revision fixed on the four Sparks or the Mac. Establish reference-versus-reference variability first. Repeat the reference after testing the candidate to catch drift. When machines or engines change, label the result as a system comparison.
 
@@ -115,7 +115,7 @@ Freeze task IDs, upstream commits, cached data hashes, runtime images, seeds, ve
 
 Report this as a profile with sample counts. Eight terminal tasks can find concrete failures but cannot establish fine ordering. For greater sensitivity, accumulate independent tasks over releases and rerun the reference on newly added items. Keep fully automated and human-reviewed results distinct.
 
-Existing IQ v1/v2 results stay historical. In [iq_standard.py](../benchmarks/iq_standard.py) the first metric can be selected if the preferred name is absent, unscored components can drop out of the composite, and the fast and full panels differ. Save `--log-dir` per run, verify actual scorer names and denominators, and never reconstruct matched accuracy from aggregate percentages. Treat the existing local execution sandbox as trusted-host execution. Run generated code in disposable isolated workers with no credentials, private mounts or network access.
+Existing IQ v1/v2 results stay historical. In [iq_standard.py](../benchmarks/iq_standard.py), code-execution tasks now default to `--sandbox docker` (requiring explicit `--allow-unsafe-local-sandbox` for `--sandbox local`), multi-scorer metrics no longer clobber bare keys, `--effort` records `effort_sent` explicitly, and incomplete runs withhold `composite_index` and exit non-zero. Save `--log-dir` per run, verify actual scorer names and denominators, and never reconstruct matched accuracy from aggregate percentages.
 
 ## Blind drawings and visual stress
 
