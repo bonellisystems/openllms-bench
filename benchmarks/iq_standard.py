@@ -1084,10 +1084,21 @@ def main() -> int:
             effort_map = {"off": "none"}
             gen_kwargs["reasoning_effort"] = effort_map.get(args.effort.lower(), args.effort)
 
+        try:
+            gen_cfg = GenerateConfig(**gen_kwargs)
+        except Exception:
+            if "reasoning_effort" not in gen_kwargs:
+                raise
+            eff_val = gen_kwargs.pop("reasoning_effort")
+            eb = dict(gen_kwargs.get("extra_body") or {})
+            eb["reasoning_effort"] = eff_val
+            gen_kwargs["extra_body"] = eb
+            gen_cfg = GenerateConfig(**gen_kwargs)
+
         model_kwargs: dict[str, Any] = {
             "stream": use_stream,
             "client_timeout": float(args.timeout),
-            "config": GenerateConfig(**gen_kwargs),
+            "config": gen_cfg,
         }
         if target["base_url"]:
             model_kwargs["base_url"] = target["base_url"]

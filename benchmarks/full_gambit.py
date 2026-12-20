@@ -57,6 +57,8 @@ def main() -> int:
     ap.add_argument("--effort", default="off")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--concurrency", type=int, default=4, help="Parallel item concurrency for supported suites")
+    ap.add_argument("--visuals-dir", default="", help="Directory to save generated HTML/3D/Voxel visual artifacts")
     ap.add_argument("--timeout", type=int, default=180)
     ap.add_argument("--fast", action="store_true", help="Run capped fast subset per suite")
     ap.add_argument("--no-template-kwargs", action="store_true")
@@ -99,11 +101,15 @@ def main() -> int:
 
     bridge_ctx = None
     try:
+        eff_concurrency = max(1, int(args.concurrency or 1))
         if tgt["needs_bridge"]:
+            bridge_max_c = 2 if tgt["bridge_mode"].startswith("cli-") else max(4, eff_concurrency)
+            if tgt["bridge_mode"].startswith("cli-"):
+                eff_concurrency = min(eff_concurrency, 2)
             bridge_ctx = BridgeHandle(
                 tgt["bridge_mode"],
                 default_model=args.model,
-                max_concurrency=2 if tgt["bridge_mode"].startswith("cli-") else 4,
+                max_concurrency=bridge_max_c,
                 timeout_s=args.timeout,
                 api_key_env=args.api_key_env,
                 auth_mode=args.auth_mode,
@@ -127,12 +133,15 @@ def main() -> int:
             effort=args.effort,
             temperature=args.temperature,
             max_tokens=args.max_tokens,
+            max_connections=max(16, eff_concurrency),
             no_template_kwargs=args.no_template_kwargs or (not tgt["send_template_kwargs"]),
         ) as client:
             for sid in stage_ids:
                 runner = get_stage_runner(sid)
                 meta = GAMBIT_CATALOG[sid]
                 total_hint = meta["fast_n"] if args.fast else meta["default_n"]
+                dest = Path(args.out) if (len(stage_ids) == 1 and args.out) else (Path(args.out_dir or ".") / f"{sid}.json")
+                vis_dir = Path(args.visuals_dir) if args.visuals_dir else (dest.parent / "visuals")
                 emitter.emit(sid, status="running", pillar=sid, completed=0, total=total_hint, message=f"Starting {meta['name']}")
 
                 def _cb(ev: dict[str, Any], _s=sid) -> None:
@@ -148,11 +157,18 @@ def main() -> int:
                         errors=int(ev.get("errors") or 0),
                     )
 
-                result = runner(client, fast=args.fast, cache_dir=cache_dir, judge_client=judge_client, on_progress=_cb)
+                result = runner(
+                    client,
+                    fast=args.fast,
+                    cache_dir=cache_dir,
+                    judge_client=judge_client,
+                    concurrency=eff_concurrency,
+                    visuals_dir=vis_dir,
+                    on_progress=_cb,
+                )
                 result["model"] = args.model
                 result["provider"] = args.provider
                 result["transport"] = tgt["transport"]
-                dest = Path(args.out) if (len(stage_ids) == 1 and args.out) else (Path(args.out_dir or ".") / f"{sid}.json")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
                 s = result["summary"]

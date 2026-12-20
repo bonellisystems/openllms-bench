@@ -10,7 +10,7 @@ import time
 from typing import Any, Callable
 
 from . import GAMBIT_CATALOG
-from .runtime import OpenAICompatClient, extract_json_block, numbers_match, summarize_rows
+from .runtime import OpenAICompatClient, extract_json_block, numbers_match, run_parallel, summarize_rows
 
 
 def _emit(cb, stage: str, done: int, total: int, passed: int, errors: int, leaks: int) -> None:
@@ -84,24 +84,29 @@ def _make_banking_env(task: dict[str, Any]) -> tuple[dict[str, Any], Callable[[s
     return state, _dispatch
 
 
-def run_tau_banking_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_tau_banking_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["tau_banking_re"]
     tasks = BANKING_TASKS[: (meta["fast_n"] if fast else len(BANKING_TASKS))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(tasks, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         state, dispatch = _make_banking_env(t)
         try:
             res = client.run_tool_loop(BANKING_POLICY, t["prompt"], BANKING_TOOLS, dispatch, max_turns=6)
             ok = bool(t["check"](state))
-            passed += int(ok)
-            leaks += res["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "turns": res["turns"], "completion_tokens": res["completion_tokens"], "leaks": res["leaks"]})
+            return {"id": t["id"], "status": "pass" if ok else "wrong", "turns": res["turns"], "completion_tokens": res["completion_tokens"], "leaks": res["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "tau_banking_re", idx, len(tasks), passed, errors, leaks)
+            return {"id": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "tau_banking_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(tasks, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("tau_banking_re", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -182,13 +187,13 @@ def _check_auto(task: dict[str, Any], calls: list[tuple[str, dict[str, Any]]]) -
     return True
 
 
-def run_automation_bench_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_automation_bench_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["automation_bench_re"]
     tasks = AUTO_TASKS[: (meta["fast_n"] if fast else len(AUTO_TASKS))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(tasks, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         calls: list[tuple[str, dict[str, Any]]] = []
 
         def _d(name: str, args: dict[str, Any], _c=calls) -> str:
@@ -198,13 +203,18 @@ def run_automation_bench_re(client: OpenAICompatClient, *, fast: bool = False, o
         try:
             res = client.run_tool_loop("Execute the exact requested SaaS automation workflow and respect all prohibitions.", t["prompt"], AUTO_TOOLS, _d, max_turns=8)
             ok = _check_auto(t, calls)
-            passed += int(ok)
-            leaks += res["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": res["completion_tokens"], "leaks": res["leaks"]})
+            return {"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": res["completion_tokens"], "leaks": res["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "automation_bench_re", idx, len(tasks), passed, errors, leaks)
+            return {"id": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "automation_bench_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(tasks, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("automation_bench_re", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -235,8 +245,8 @@ def _check_cal(exp: dict[str, str], obj: Any) -> bool:
     return isinstance(obj, dict) and obj.get("start_utc") == exp["start_utc"] and obj.get("end_utc") == exp["end_utc"]
 
 
-def run_calendar_bench_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
-    return _run_json_qa_suite("calendar_bench_re", CALENDAR_TASKS, _check_cal, client, fast=fast, on_progress=on_progress)
+def run_calendar_bench_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
+    return _run_json_qa_suite("calendar_bench_re", CALENDAR_TASKS, _check_cal, client, fast=fast, concurrency=concurrency, on_progress=on_progress)
 
 
 def self_check_calendar_bench_re() -> tuple[bool, bool]:
@@ -331,40 +341,45 @@ def _check_dict_match(exp: dict[str, Any], obj: Any) -> bool:
     return True
 
 
-def _run_json_qa_suite(stage_id: str, tasks: list[dict[str, Any]], check_fn: Callable[[dict[str, Any], Any], bool], client: OpenAICompatClient, *, fast: bool = False, on_progress=None) -> dict[str, Any]:
+def _run_json_qa_suite(stage_id: str, tasks: list[dict[str, Any]], check_fn: Callable[[dict[str, Any], Any], bool], client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None) -> dict[str, Any]:
     meta = GAMBIT_CATALOG[stage_id]
     selected = tasks[: (meta["fast_n"] if fast else len(tasks))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(selected, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         try:
             rep = client.chat([{"role": "user", "content": t["prompt"] + "\nReturn ONLY valid JSON."}], max_tokens=max(client.max_tokens, 512))
             ok = bool(check_fn(t["exp"], extract_json_block(rep["content"])))
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, stage_id, idx, len(selected), passed, errors, leaks)
+            return {"id": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, stage_id, done, total, passed, errors, leaks)
+
+    rows = run_parallel(selected, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows(stage_id, rows, time.perf_counter() - t0, meta=meta)
 
 
-def run_briefcase_re(client, *, fast=False, on_progress=None, **_):
-    return _run_json_qa_suite("briefcase_re", BRIEFCASE_TASKS, _check_dict_match, client, fast=fast, on_progress=on_progress)
+def run_briefcase_re(client, *, fast=False, concurrency=1, on_progress=None, **_):
+    return _run_json_qa_suite("briefcase_re", BRIEFCASE_TASKS, _check_dict_match, client, fast=fast, concurrency=concurrency, on_progress=on_progress)
 
 
-def run_analyst_agent_re(client, *, fast=False, on_progress=None, **_):
-    return _run_json_qa_suite("analyst_agent_re", ANALYST_TASKS, _check_dict_match, client, fast=fast, on_progress=on_progress)
+def run_analyst_agent_re(client, *, fast=False, concurrency=1, on_progress=None, **_):
+    return _run_json_qa_suite("analyst_agent_re", ANALYST_TASKS, _check_dict_match, client, fast=fast, concurrency=concurrency, on_progress=on_progress)
 
 
-def run_itbench_re(client, *, fast=False, on_progress=None, **_):
-    return _run_json_qa_suite("itbench_re", ITBENCH_TASKS, _check_dict_match, client, fast=fast, on_progress=on_progress)
+def run_itbench_re(client, *, fast=False, concurrency=1, on_progress=None, **_):
+    return _run_json_qa_suite("itbench_re", ITBENCH_TASKS, _check_dict_match, client, fast=fast, concurrency=concurrency, on_progress=on_progress)
 
 
-def run_apex_agents_re(client, *, fast=False, on_progress=None, **_):
-    return _run_json_qa_suite("apex_agents_re", APEX_TASKS, _check_dict_match, client, fast=fast, on_progress=on_progress)
+def run_apex_agents_re(client, *, fast=False, concurrency=1, on_progress=None, **_):
+    return _run_json_qa_suite("apex_agents_re", APEX_TASKS, _check_dict_match, client, fast=fast, concurrency=concurrency, on_progress=on_progress)
 
 
 def _dict_self_check(tasks: list[dict[str, Any]]) -> Callable[[], tuple[bool, bool]]:

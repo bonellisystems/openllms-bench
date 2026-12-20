@@ -235,6 +235,8 @@ def build_cli_command(
             cmd.extend(["--model", model])
         if system_prompt:
             cmd.extend(["--system-prompt", system_prompt])
+        if effort == "minimal":
+            effort = "low"
         if effort and effort in ("low", "medium", "high", "xhigh", "max"):
             cmd.extend(["--effort", effort])
         return cmd

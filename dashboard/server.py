@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import queue
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +20,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from benchmarks.frontier_scorecard import _paired_holdout_diff, _read_json
+from benchmarks.quant_panels import svg_status
 from dashboard.config import (
     RigRegistry,
     get_env_status,
@@ -95,6 +98,70 @@ def _compare_runs(store: DashboardStore, ref: str, cand: str) -> tuple[int, dict
     }
 
 
+def _collect_run_visuals(run_dir: Path, run_id: str) -> list[dict[str, Any]]:
+    """Collect saved 3D/Voxel/Code2Video HTML worlds and validated Pelican/SVG drawings for a run."""
+    items: list[dict[str, Any]] = []
+    vis_root = run_dir / "visuals"
+    if vis_root.is_dir():
+        for stage_dir in sorted(p for p in vis_root.iterdir() if p.is_dir()):
+            stage = stage_dir.name
+            meta_by_id: dict[str, dict[str, Any]] = {}
+            stage_json = run_dir / f"{stage}.json"
+            if stage_json.is_file():
+                try:
+                    doc = json.loads(stage_json.read_text(encoding="utf-8"))
+                    for r in doc.get("rows") or []:
+                        if isinstance(r, dict) and r.get("id"):
+                            meta_by_id[str(r["id"])] = r
+                except Exception:
+                    pass
+            for html_file in sorted(stage_dir.glob("*.html")):
+                vid = html_file.stem
+                meta = meta_by_id.get(vid) or {}
+                items.append({
+                    "kind": "html_3d",
+                    "stage": stage,
+                    "id": vid,
+                    "title": str(meta.get("title") or vid),
+                    "theme": str(meta.get("theme") or ""),
+                    "status": str(meta.get("status") or "saved"),
+                    "completion_tokens": meta.get("completion_tokens"),
+                    "url": f"/api/runs/{run_id}/visuals/{stage}/{html_file.name}",
+                })
+
+    for svg_json in (run_dir / "mac_svg_visual" / "svg.json", run_dir / "svg.json"):
+        if not svg_json.is_file():
+            continue
+        try:
+            doc = json.loads(svg_json.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        briefs = {
+            str(it.get("id")): str(it.get("prompt") or "").splitlines()[0]
+            for it in (doc.get("items") or [])
+            if isinstance(it, dict) and it.get("id")
+        }
+        for row in doc.get("rows") or []:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            rid = str(row["id"])
+            ans = str(row.get("answer") or "")
+            is_valid = svg_status(ans) == "review"
+            entry: dict[str, Any] = {
+                "kind": "svg",
+                "stage": "svg_visual",
+                "id": rid,
+                "title": briefs.get(rid) or rid,
+                "status": str(row.get("status") or ("review" if is_valid else "invalid_svg")),
+                "completion_tokens": row.get("output"),
+                "seconds": row.get("seconds"),
+                "svg_b64": base64.b64encode(ans.strip().encode("utf-8")).decode("ascii") if is_valid else None,
+            }
+            items.append(entry)
+        break
+    return items
+
+
 def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
     registry = state.registry
     store = state.store
@@ -115,10 +182,12 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_bytes(self, code: int, content_type: str, data: bytes) -> None:
+        def _send_bytes(self, code: int, content_type: str, data: bytes, *, extra_headers: dict[str, str] | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(data)
 
@@ -249,6 +318,62 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, orch.read_logs(parts[2], stage=_q("stage"), tail=tail))
                 except FileNotFoundError as exc:
                     self._send_json(404, {"detail": str(exc)})
+                return
+
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" and parts[3] == "visuals":
+                rec = store.get_run(parts[2])
+                if not rec:
+                    self._send_json(404, {"detail": "Run not found"})
+                    return
+                self._send_json(200, {"run_id": parts[2], "items": _collect_run_visuals(Path(rec["run_dir"]), parts[2])})
+                return
+
+            if len(parts) == 6 and parts[0] == "api" and parts[1] == "runs" and parts[3] == "visuals":
+                rec = store.get_run(parts[2])
+                if not rec:
+                    self._send_json(404, {"detail": "Run not found"})
+                    return
+                stage_seg, file_seg = parts[4], parts[5]
+                if (
+                    not re.fullmatch(r"[A-Za-z0-9._-]+", stage_seg)
+                    or not re.fullmatch(r"[A-Za-z0-9._-]+", file_seg)
+                    or ".." in stage_seg
+                    or ".." in file_seg
+                ):
+                    self._send_json(400, {"detail": "Invalid visual path"})
+                    return
+                vis_root = (Path(rec["run_dir"]) / "visuals").resolve()
+                target = (vis_root / stage_seg / file_seg).resolve()
+                if not target.is_relative_to(vis_root):
+                    self._send_json(400, {"detail": "Visual path outside run directory"})
+                    return
+                if target.suffix.lower() not in (".html", ".svg"):
+                    self._send_json(400, {"detail": "Unsupported visual file type"})
+                    return
+                if not target.is_file():
+                    self._send_json(404, {"detail": "Visual artifact not found"})
+                    return
+                if target.suffix.lower() == ".html":
+                    self._send_bytes(
+                        200,
+                        "text/html; charset=utf-8",
+                        target.read_bytes(),
+                        extra_headers={
+                            "Content-Security-Policy": (
+                                "default-src 'self' 'unsafe-inline' 'unsafe-eval' "
+                                "https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com data: blob:; "
+                                "connect-src 'none';"
+                            ),
+                            "Cache-Control": "no-store",
+                        },
+                    )
+                    return
+                self._send_bytes(
+                    200,
+                    "image/svg+xml; charset=utf-8",
+                    target.read_bytes(),
+                    extra_headers={"Content-Security-Policy": "sandbox", "Cache-Control": "no-store"},
+                )
                 return
 
             if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" and parts[3] == "export":

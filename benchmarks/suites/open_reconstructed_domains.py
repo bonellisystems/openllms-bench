@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import re
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from . import GAMBIT_CATALOG
-from .runtime import OpenAICompatClient, extract_json_block, numbers_match, summarize_rows
+from .runtime import OpenAICompatClient, extract_html_document, extract_json_block, numbers_match, run_parallel, summarize_rows
 
 
 def _emit(cb, stage: str, done: int, total: int, passed: int, errors: int, leaks: int) -> None:
@@ -42,23 +43,28 @@ def _check_dict_match(exp: dict[str, Any], obj: Any) -> bool:
     return True
 
 
-def _run_json_suite(stage_id: str, tasks: list[dict[str, Any]], check_fn: Callable[[dict[str, Any], Any], bool], client: OpenAICompatClient, *, fast: bool = False, on_progress=None) -> dict[str, Any]:
+def _run_json_suite(stage_id: str, tasks: list[dict[str, Any]], check_fn: Callable[[dict[str, Any], Any], bool], client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None) -> dict[str, Any]:
     meta = GAMBIT_CATALOG[stage_id]
     selected = tasks[: (meta["fast_n"] if fast else len(tasks))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(selected, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         try:
             rep = client.chat([{"role": "user", "content": t["prompt"] + "\nReturn ONLY valid JSON."}], max_tokens=max(client.max_tokens, 768))
             ok = bool(check_fn(t["exp"], extract_json_block(rep["content"])))
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, stage_id, idx, len(selected), passed, errors, leaks)
+            return {"id": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, stage_id, done, total, passed, errors, leaks)
+
+    rows = run_parallel(selected, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows(stage_id, rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -176,23 +182,28 @@ def _check_gdp(task: dict[str, Any], text: str) -> bool:
     return words > 5 and words <= task["max_words"] and all(tok in low for tok in task["req_tokens"])
 
 
-def run_gdp_pdf_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_gdp_pdf_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["gdp_pdf_re"]
     selected = GDP_PDF_TASKS[: (meta["fast_n"] if fast else len(GDP_PDF_TASKS))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(selected, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         try:
             rep = client.chat([{"role": "user", "content": t["prompt"]}], max_tokens=512)
             ok = _check_gdp(t, rep["content"])
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "gdp_pdf_re", idx, len(selected), passed, errors, leaks)
+            return {"id": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "gdp_pdf_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(selected, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("gdp_pdf_re", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -244,7 +255,8 @@ THREED_VIDEO_TASKS: list[dict[str, Any]] = [
 
 
 def _check_3d_video(task: dict[str, Any], text: str) -> bool:
-    low = (text or "").casefold()
+    html_txt = extract_html_document(text)
+    low = html_txt.casefold()
     if "todo" in low or "placeholder" in low:
         return False
     if len(low) < 250 or "<html" not in low or "</html>" not in low:
@@ -256,23 +268,49 @@ def _check_3d_video(task: dict[str, Any], text: str) -> bool:
     return all(r in low for r in reqs)
 
 
-def run_aa_3d_code2video_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_aa_3d_code2video_re(
+    client: OpenAICompatClient,
+    *,
+    fast: bool = False,
+    concurrency: int = 1,
+    visuals_dir: Path | None = None,
+    on_progress=None,
+    **_: Any,
+) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["aa_3d_code2video_re"]
     selected = THREED_VIDEO_TASKS[: (meta["fast_n"] if fast else len(THREED_VIDEO_TASKS))]
+    stage_vis_dir = (Path(visuals_dir) / "aa_3d_code2video_re") if visuals_dir is not None else None
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(selected, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         try:
             rep = client.chat([{"role": "user", "content": t["prompt"]}], max_tokens=max(client.max_tokens, 2048))
-            ok = _check_3d_video(t, rep["content"])
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            html_doc = extract_html_document(rep["content"])
+            ok = _check_3d_video(t, html_doc)
+            row: dict[str, Any] = {
+                "id": t["id"],
+                "title": t["id"],
+                "status": "pass" if ok else "wrong",
+                "completion_tokens": rep["completion_tokens"],
+                "leaks": rep["leaks"],
+            }
+            if stage_vis_dir is not None and "<html" in html_doc.casefold():
+                stage_vis_dir.mkdir(parents=True, exist_ok=True)
+                (stage_vis_dir / f"{t['id']}.html").write_text(html_doc, encoding="utf-8")
+                row["artifact"] = f"aa_3d_code2video_re/{t['id']}.html"
+            return row
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "aa_3d_code2video_re", idx, len(selected), passed, errors, leaks)
+            return {"id": t["id"], "title": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "aa_3d_code2video_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(selected, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("aa_3d_code2video_re", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -284,20 +322,124 @@ def self_check_3d_video_re() -> tuple[bool, bool]:
     return pos, (not neg)
 
 
-def run_harvey_law_re(client, *, fast=False, on_progress=None, **_):
-    return _run_json_suite("harvey_law_re", HARVEY_TASKS, _check_dict_match, client, fast=fast, on_progress=on_progress)
+# ==============================================================================
+# 7. Voxel Worlds 3D Showcase — 8 standalone interactive Three.js WebGL worlds
+# ==============================================================================
+_VOXEL_SUFFIX = (
+    " Return a complete, self-contained single-file HTML document using Three.js WebGL "
+    "(THREE.Scene, PerspectiveCamera, WebGLRenderer, directional and ambient lighting, voxel meshes built with "
+    "BoxGeometry/InstancedMesh/BufferGeometry, interactive OrbitControls or mouse-drag camera controls, "
+    "a requestAnimationFrame animation loop, a window resize handler, and a clean on-screen HUD title/controls overlay). "
+    "Do NOT leave TODOs or placeholders."
+)
+
+VOXEL_WORLD_TASKS: list[dict[str, Any]] = [
+    {"id": "vox_floating_island", "title": "Floating Medieval Island", "theme": "medieval", "prompt": "Build an interactive 3D voxel Floating Medieval Island featuring a stone castle keep, voxel waterfall spilling off the cliff edge, pine trees, and layered floating rock strata." + _VOXEL_SUFFIX},
+    {"id": "vox_cyberpunk_alley", "title": "Cyberpunk Neon Alley", "theme": "cyberpunk", "prompt": "Build an interactive 3D voxel Cyberpunk Neon Alley with emissive neon signs, wet reflective rainy street, towering voxel skyscrapers, and animated hovercars." + _VOXEL_SUFFIX},
+    {"id": "vox_alpine_village", "title": "Alpine Ski Village", "theme": "alpine", "prompt": "Build an interactive 3D voxel Alpine Ski Village with snow-covered wooden chalets, warm glowing windows, evergreen voxel pines, mountains, and an animated ski lift." + _VOXEL_SUFFIX},
+    {"id": "vox_coral_reef", "title": "Underwater Coral Reef", "theme": "underwater", "prompt": "Build an interactive 3D voxel Underwater Coral Reef with multi-color coral towers, swaying kelp stalks, animated voxel tropical fish, rising bubbles, and blue atmospheric fog." + _VOXEL_SUFFIX},
+    {"id": "vox_ancient_temple", "title": "Ancient Jungle Temple Ruins", "theme": "temple", "prompt": "Build an interactive 3D voxel Ancient Jungle Temple Ruins featuring a stepped stone pyramid, hanging voxel vines, flickering torch lights, mossy plaza, and dense canopy." + _VOXEL_SUFFIX},
+    {"id": "vox_desert_oasis", "title": "Desert Oasis Market", "theme": "desert", "prompt": "Build an interactive 3D voxel Desert Oasis Market with sculpted sand dunes, a shimmering water pool, voxel palm trees, colorful cloth market stalls, and warm sunset lighting." + _VOXEL_SUFFIX},
+    {"id": "vox_space_hangar", "title": "Space Station Hangar", "theme": "scifi", "prompt": "Build an interactive 3D voxel Space Station Hangar with massive sci-fi bay doors opening to a starfield, a docked voxel starfighter, glowing landing pad lights, and cargo crates." + _VOXEL_SUFFIX},
+    {"id": "vox_autumn_cabin", "title": "Autumn Forest Cabin", "theme": "autumn", "prompt": "Build an interactive 3D voxel Autumn Forest Cabin with a timber log cabin, smoking chimney, warm glowing windows, red/orange/gold voxel foliage trees, and a winding river bridge." + _VOXEL_SUFFIX},
+]
 
 
-def run_atlas_finance_re(client, *, fast=False, on_progress=None, **_):
-    return _run_json_suite("atlas_finance_re", ATLAS_TASKS, _check_dict_match, client, fast=fast, on_progress=on_progress)
+def _check_voxel_world(text: str) -> bool:
+    html_txt = extract_html_document(text)
+    low = html_txt.casefold()
+    if "todo" in low or "placeholder" in low:
+        return False
+    if len(low) < 500 or "<html" not in low or "</html>" not in low:
+        return False
+    reqs = ("three", "scene", "camera", "renderer", "light", "requestanimationframe", "resize")
+    if not all(r in low for r in reqs):
+        return False
+    has_geom = any(g in low for g in ("boxgeometry", "instancedmesh", "buffergeometry"))
+    has_ctrl = any(c in low for c in ("orbitcontrols", "pointermove", "mousemove"))
+    return has_geom and has_ctrl
 
 
-def run_healthbench_mlcr_re(client, *, fast=False, on_progress=None, **_):
-    return _run_json_suite("healthbench_mlcr_re", HEALTH_TASKS, _check_dict_match, client, fast=fast, on_progress=on_progress)
+def run_voxel_worlds_re(
+    client: OpenAICompatClient,
+    *,
+    fast: bool = False,
+    concurrency: int = 1,
+    visuals_dir: Path | None = None,
+    on_progress=None,
+    **_: Any,
+) -> dict[str, Any]:
+    meta = GAMBIT_CATALOG["voxel_worlds_re"]
+    selected = VOXEL_WORLD_TASKS[: (meta["fast_n"] if fast else len(VOXEL_WORLD_TASKS))]
+    stage_vis_dir = (Path(visuals_dir) / "voxel_worlds_re") if visuals_dir is not None else None
+    t0 = time.perf_counter()
+    passed = errors = leaks = 0
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
+        try:
+            rep = client.chat([{"role": "user", "content": t["prompt"]}], max_tokens=max(client.max_tokens, 4096))
+            html_doc = extract_html_document(rep["content"])
+            ok = _check_voxel_world(html_doc)
+            row: dict[str, Any] = {
+                "id": t["id"],
+                "title": t["title"],
+                "theme": t["theme"],
+                "status": "pass" if ok else "wrong",
+                "completion_tokens": rep["completion_tokens"],
+                "leaks": rep["leaks"],
+            }
+            if stage_vis_dir is not None and "<html" in html_doc.casefold():
+                stage_vis_dir.mkdir(parents=True, exist_ok=True)
+                (stage_vis_dir / f"{t['id']}.html").write_text(html_doc, encoding="utf-8")
+                row["artifact"] = f"voxel_worlds_re/{t['id']}.html"
+            return row
+        except Exception as exc:
+            return {"id": t["id"], "title": t["title"], "theme": t["theme"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "voxel_worlds_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(selected, _work, concurrency=concurrency, on_item_done=_done)
+    return summarize_rows("voxel_worlds_re", rows, time.perf_counter() - t0, meta=meta)
 
 
-def run_personality_bench_re(client, *, fast=False, on_progress=None, **_):
-    return _run_json_suite("personality_bench_re", PERSONALITY_TASKS, _check_dict_match, client, fast=fast, on_progress=on_progress)
+def self_check_voxel_worlds_re() -> tuple[bool, bool]:
+    oracle = (
+        "<!DOCTYPE html><html><head><title>Voxel World</title></head><body>"
+        "<div id='hud'>Floating Medieval Island - drag to orbit</div>"
+        "<script>const scene=new THREE.Scene();"
+        "const camera=new THREE.PerspectiveCamera(60,window.innerWidth/window.innerHeight,0.1,500);"
+        "const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setSize(window.innerWidth,window.innerHeight);"
+        "const sun=new THREE.DirectionalLight(0xffffff,1.2);scene.add(sun);scene.add(new THREE.AmbientLight(0x404040));"
+        "const geo=new THREE.BoxGeometry(1,1,1);const mat=new THREE.MeshStandardMaterial({color:0x44aa88});"
+        "const mesh=new THREE.InstancedMesh(geo,mat,64);scene.add(mesh);"
+        "const controls=new OrbitControls(camera,renderer.domElement);"
+        "window.addEventListener('resize',()=>{camera.aspect=window.innerWidth/window.innerHeight;camera.updateProjectionMatrix();renderer.setSize(window.innerWidth,window.innerHeight);});"
+        "function animate(){requestAnimationFrame(animate);controls.update();renderer.render(scene,camera);}animate();</script></body></html>"
+    )
+    pos = all(_check_voxel_world(oracle) for _ in VOXEL_WORLD_TASKS)
+    neg = _check_voxel_world("<html><script>console.log('TODO voxel')</script></html>")
+    return pos, (not neg)
+
+
+def run_harvey_law_re(client, *, fast=False, concurrency=1, on_progress=None, **_):
+    return _run_json_suite("harvey_law_re", HARVEY_TASKS, _check_dict_match, client, fast=fast, concurrency=concurrency, on_progress=on_progress)
+
+
+def run_atlas_finance_re(client, *, fast=False, concurrency=1, on_progress=None, **_):
+    return _run_json_suite("atlas_finance_re", ATLAS_TASKS, _check_dict_match, client, fast=fast, concurrency=concurrency, on_progress=on_progress)
+
+
+def run_healthbench_mlcr_re(client, *, fast=False, concurrency=1, on_progress=None, **_):
+    return _run_json_suite("healthbench_mlcr_re", HEALTH_TASKS, _check_dict_match, client, fast=fast, concurrency=concurrency, on_progress=on_progress)
+
+
+def run_personality_bench_re(client, *, fast=False, concurrency=1, on_progress=None, **_):
+    return _run_json_suite("personality_bench_re", PERSONALITY_TASKS, _check_dict_match, client, fast=fast, concurrency=concurrency, on_progress=on_progress)
 
 
 def _dict_sc(tasks: list[dict[str, Any]]) -> Callable[[], tuple[bool, bool]]:
@@ -313,6 +455,7 @@ RUNNERS: dict[str, Callable[..., dict[str, Any]]] = {
     "gdp_pdf_re": run_gdp_pdf_re,
     "personality_bench_re": run_personality_bench_re,
     "aa_3d_code2video_re": run_aa_3d_code2video_re,
+    "voxel_worlds_re": run_voxel_worlds_re,
 }
 
 SELF_CHECKS: dict[str, Callable[[], tuple[bool, bool]]] = {
@@ -322,4 +465,5 @@ SELF_CHECKS: dict[str, Callable[[], tuple[bool, bool]]] = {
     "gdp_pdf_re": self_check_gdp_pdf_re,
     "personality_bench_re": _dict_sc(PERSONALITY_TASKS),
     "aa_3d_code2video_re": self_check_3d_video_re,
+    "voxel_worlds_re": self_check_voxel_worlds_re,
 }

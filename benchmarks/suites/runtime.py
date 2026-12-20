@@ -10,9 +10,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable
@@ -210,6 +212,62 @@ def extract_json_block(text: str) -> Any:
             except ValueError:
                 continue
     return None
+
+
+def extract_html_document(text: str) -> str:
+    """Extract a standalone HTML document from fenced markdown or raw model output."""
+    raw = str(text or "")
+    cand = extract_code_block(raw, lang="html")
+    if "<html" in cand.casefold():
+        return cand.strip()
+    low = raw.casefold()
+    start = low.find("<!doctype html")
+    if start == -1:
+        start = low.find("<html")
+    end = low.rfind("</html>")
+    if start != -1 and end > start:
+        return raw[start : end + len("</html>")].strip()
+    return raw.strip()
+
+
+def run_parallel(
+    items: list[Any],
+    worker_fn: Callable[[int, Any], dict[str, Any]],
+    *,
+    concurrency: int = 1,
+    on_item_done: Callable[[int, int, dict[str, Any]], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Run worker_fn(idx_1based, item) concurrently while preserving deterministic input order."""
+    total = len(items)
+    if total == 0:
+        return []
+    eff_c = max(1, min(int(concurrency or 1), total))
+    if eff_c == 1 or total == 1:
+        rows: list[dict[str, Any]] = []
+        for idx, it in enumerate(items, start=1):
+            row = worker_fn(idx, it)
+            rows.append(row)
+            if on_item_done is not None:
+                on_item_done(idx, total, row)
+        return rows
+
+    results: list[dict[str, Any] | None] = [None] * total
+    done_lock = threading.Lock()
+    done_count = 0
+
+    def _run(pos: int, it: Any) -> tuple[int, dict[str, Any]]:
+        return pos, worker_fn(pos + 1, it)
+
+    with ThreadPoolExecutor(max_workers=eff_c) as pool:
+        futs = [pool.submit(_run, pos, it) for pos, it in enumerate(items)]
+        for fut in as_completed(futs):
+            pos, row = fut.result()
+            results[pos] = row
+            with done_lock:
+                done_count += 1
+                if on_item_done is not None:
+                    on_item_done(done_count, total, row)
+    return [r if r is not None else {"status": "error", "error": "missing result"} for r in results]
 
 
 def run_isolated_python(
@@ -420,6 +478,7 @@ class OpenAICompatClient:
         effort: str = "off",
         temperature: float = 0.0,
         max_tokens: int = 2048,
+        max_connections: int = 64,
         no_template_kwargs: bool = False,
     ) -> None:
         base = base_url.rstrip("/")
@@ -434,9 +493,11 @@ class OpenAICompatClient:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.send_template_kwargs = (not no_template_kwargs) and (not is_cloud_or_strict_openai(self.provider))
+        mc = max(32, int(max_connections or 64))
         self._client = httpx.Client(
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
             timeout=self.timeout_s,
+            limits=httpx.Limits(max_connections=mc, max_keepalive_connections=max(20, mc)),
             trust_env=False,
         )
 
@@ -478,8 +539,19 @@ class OpenAICompatClient:
             payload["reasoning_effort"] = self.effort
 
         t0 = time.perf_counter()
-        resp = self._client.post(f"{self.base_url}/chat/completions", json=payload, timeout=timeout_s or self.timeout_s)
+        resp = None
+        for attempt in range(4):
+            resp = self._client.post(f"{self.base_url}/chat/completions", json=payload, timeout=timeout_s or self.timeout_s)
+            if resp.status_code not in (429, 503) or attempt == 3:
+                break
+            ra = resp.headers.get("Retry-After", "").strip()
+            try:
+                wait_s = min(10.0, max(0.5, float(ra))) if ra else 1.5 * (attempt + 1)
+            except ValueError:
+                wait_s = 1.5 * (attempt + 1)
+            time.sleep(wait_s)
         dt = time.perf_counter() - t0
+        assert resp is not None
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code}: {redact_secrets(resp.text[:300])}")
         data = resp.json()

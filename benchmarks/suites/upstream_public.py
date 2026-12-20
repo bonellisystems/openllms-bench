@@ -26,6 +26,7 @@ from .runtime import (
     math_answers_match,
     numbers_match,
     run_isolated_python,
+    run_parallel,
     summarize_rows,
 )
 
@@ -59,32 +60,37 @@ def _eval_math_500_row(item: dict[str, Any], pred_text: str) -> bool:
     return math_answers_match(ans, str(item["answer"]))
 
 
-def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["math_500"]
     path = download_cached(MATH500_URL, cache_dir / "gambit", filename="math_500_test.jsonl")
     items = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     cap = meta["fast_n"] if fast else meta["default_n"]
     items = items[:cap]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, it in enumerate(items, start=1):
+
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         prompt = f"Solve the following math problem. Put your final answer inside \\boxed{{...}}.\n\n{it['problem']}"
         try:
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=max(client.max_tokens, 1024))
             ok = _eval_math_500_row(it, rep["content"])
             status = "pass" if ok else "wrong"
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": str(it.get("unique_id") or idx), "status": status, "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"], "pred": extract_boxed(rep["content"])[:80], "target": str(it["answer"])[:80]})
+            return {"id": str(it.get("unique_id") or idx), "status": status, "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"], "pred": extract_boxed(rep["content"])[:80], "target": str(it["answer"])[:80]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": str(it.get("unique_id") or idx), "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "math_500", idx, len(items), passed, errors, leaks)
+            return {"id": str(it.get("unique_id") or idx), "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "math_500", done, total, passed, errors, leaks)
+
+    rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("math_500", rows, time.perf_counter() - t0, meta=meta)
 
 
-def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     import pyarrow.parquet as pq
 
     meta = GAMBIT_CATALOG["global_mmlu_lite"]
@@ -103,35 +109,43 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
     if not items:
         raise RuntimeError("Could not download any Global-MMLU-Lite language parquet files.")
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
-    lang_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     passed = errors = leaks = 0
-    for idx, it in enumerate(items, start=1):
+
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         prompt = (
             f"{it['question']}\n"
             f"A. {it['option_a']}\nB. {it['option_b']}\nC. {it['option_c']}\nD. {it['option_d']}\n"
             "Answer with a single letter A, B, C, or D."
         )
         lang = it["_lang"]
-        lang_stats[lang][0] += 1
         try:
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=256)
             pick = extract_mcq(rep["content"], "ABCD")
             ok = pick == str(it["answer"]).strip().upper()
-            passed += int(ok)
-            lang_stats[lang][1] += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": f"{lang}/{idx}", "lang": lang, "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "global_mmlu_lite", idx, len(items), passed, errors, leaks)
+            return {"id": f"{lang}/{idx}", "lang": lang, "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "global_mmlu_lite", done, total, passed, errors, leaks)
+
+    rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
+    lang_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for row in rows:
+        lg = str(row.get("lang") or "")
+        if lg:
+            lang_stats[lg][0] += 1
+            lang_stats[lg][1] += int(row.get("status") == "pass")
     by_lang = {k: round(100.0 * v[1] / v[0], 2) for k, v in sorted(lang_stats.items()) if v[0] > 0}
     macro = round(sum(by_lang.values()) / len(by_lang), 2) if by_lang else None
     return summarize_rows("global_mmlu_lite", rows, time.perf_counter() - t0, meta=meta, extra={"by_language": by_lang, "macro_pct": macro})
 
 
-def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     import csv
 
     meta = GAMBIT_CATALOG["aa_lcr"]
@@ -139,9 +153,9 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
     with path.open(encoding="utf-8-sig", newline="") as fh:
         items = list(csv.DictReader(fh))[: (meta["fast_n"] if fast else meta["default_n"])]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, it in enumerate(items, start=1):
+
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         docs = it.get("document") or it.get("documents") or it.get("context") or ""
         q = it.get("question") or ""
         target = str(it.get("answer") or "")
@@ -153,17 +167,23 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
                 ok = judge_answer(q, target, pred, judge_client)
             else:
                 ok = math_answers_match(pred, target) or (target.casefold() in pred.casefold() if target else False)
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": str(it.get("question_id") or idx), "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": str(it.get("question_id") or idx), "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": str(it.get("question_id") or idx), "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "aa_lcr", idx, len(items), passed, errors, leaks)
+            return {"id": str(it.get("question_id") or idx), "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "aa_lcr", done, total, passed, errors, leaks)
+
+    # Keep 100K long-context requests serialized so single >64K big slots are never contended.
+    rows = run_parallel(items, _work, concurrency=1, on_item_done=_done)
     return summarize_rows("aa_lcr", rows, time.perf_counter() - t0, meta=meta, extra={"used_judge": judge_client is not None})
 
 
-def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
     if not token:
         raise RuntimeError(
@@ -177,9 +197,9 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
     raw = pq.read_table(path).to_pylist()
     items = [r for r in raw if not r.get("image")][: (meta["fast_n"] if fast else meta["default_n"])]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, it in enumerate(items, start=1):
+
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         q = str(it.get("question") or "")
         target = str(it.get("answer") or "")
         try:
@@ -189,13 +209,18 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
                 ok = judge_answer(q, target, pred, judge_client)
             else:
                 ok = math_answers_match(pred, target)
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": str(it.get("id") or idx), "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": str(it.get("id") or idx), "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": str(it.get("id") or idx), "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "hle_diamond", idx, len(items), passed, errors, leaks)
+            return {"id": str(it.get("id") or idx), "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "hle_diamond", done, total, passed, errors, leaks)
+
+    rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("hle_diamond", rows, time.perf_counter() - t0, meta=meta, extra={"used_judge": judge_client is not None})
 
 
@@ -220,16 +245,16 @@ def _build_vision_message(prompt_text: str, img_bytes: bytes, mime: str = "image
     ]
 
 
-def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     import pyarrow.parquet as pq
 
     meta = GAMBIT_CATALOG["mmmu_pro"]
     path = download_cached(MMMU_PRO_PARQUET, cache_dir / "gambit", filename="mmmu_pro_10opt.parquet")
     items = pq.read_table(path).to_pylist()[: (meta["fast_n"] if fast else meta["default_n"])]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, it in enumerate(items, start=1):
+
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         img = _extract_image_bytes(it.get("image_1") or it.get("image"))
         opts = it.get("options")
         if isinstance(opts, str):
@@ -245,26 +270,33 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
             rep = client.chat(msgs, max_tokens=512)
             pick = extract_mcq(rep["content"], "ABCDEFGHIJ")
             ok = pick == str(it.get("answer") or "").strip().upper()
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": str(it.get("id") or idx), "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": str(it.get("id") or idx), "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": str(it.get("id") or idx), "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "mmmu_pro", idx, len(items), passed, errors, leaks)
+            return {"id": str(it.get("id") or idx), "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "mmmu_pro", done, total, passed, errors, leaks)
+
+    # Local vision servers typically admit one full-size image request at a time.
+    eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
+    rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
     return summarize_rows("mmmu_pro", rows, time.perf_counter() - t0, meta=meta)
 
 
-def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     import pyarrow.parquet as pq
 
     meta = GAMBIT_CATALOG["vials_vision"]
     path = download_cached(VIALS_PARQUET, cache_dir / "gambit", filename="vials.parquet")
     items = pq.read_table(path).to_pylist()[: (meta["fast_n"] if fast else meta["default_n"])]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, it in enumerate(items, start=1):
+
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         img = _extract_image_bytes(it.get("image") or it.get("image_1"))
         q = str(it.get("question") or "")
         target = str(it.get("answer") or "")
@@ -273,13 +305,19 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
             rep = client.chat(msgs, max_tokens=512)
             pred = rep["content"].strip()
             ok = judge_answer(q, target, pred, judge_client) if judge_client else (math_answers_match(pred, target) or (target.casefold() in pred.casefold() if target else False))
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": str(it.get("id") or idx), "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": str(it.get("id") or idx), "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": str(it.get("id") or idx), "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "vials_vision", idx, len(items), passed, errors, leaks)
+            return {"id": str(it.get("id") or idx), "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "vials_vision", done, total, passed, errors, leaks)
+
+    eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
+    rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
     return summarize_rows("vials_vision", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -303,7 +341,7 @@ def grade_livecode_local(code: str, cases: list[dict[str, str]], *, timeout_s: f
     return {"status": "pass", "cases_passed": len(cases), "cases_total": len(cases)}
 
 
-def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     import mac_panels
 
     meta = GAMBIT_CATALOG["livecode_local"]
@@ -311,23 +349,28 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
     if fast:
         items = items[: meta["fast_n"]]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, it in enumerate(items, start=1):
+
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         try:
             rep = client.chat([{"role": "user", "content": it["prompt"]}], max_tokens=max(client.max_tokens, 2048))
             g = grade_livecode_local(rep["content"], it["target"])
-            passed += int(g["status"] == "pass")
-            leaks += rep["leaks"]
-            rows.append({"id": it["id"], "status": g["status"], "cases_passed": g["cases_passed"], "cases_total": g["cases_total"], "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": it["id"], "status": g["status"], "cases_passed": g["cases_passed"], "cases_total": g["cases_total"], "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": it["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "livecode_local", idx, len(items), passed, errors, leaks)
+            return {"id": it["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "livecode_local", done, total, passed, errors, leaks)
+
+    rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("livecode_local", rows, time.perf_counter() - t0, meta=meta)
 
 
-def run_scicode(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_scicode(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["scicode"]
     if importlib.util.find_spec("numpy") is None or importlib.util.find_spec("scipy") is None:
         raise RuntimeError(
@@ -346,9 +389,10 @@ def run_scicode(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
         if len(sub_tasks) >= cap:
             break
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, (tid, prob, step) in enumerate(sub_tasks, start=1):
+
+    def _work(idx: int, item: tuple[str, dict[str, Any], dict[str, Any]]) -> dict[str, Any]:
+        tid, prob, step = item
         prompt = (
             f"Background:\n{step.get('step_background') or prob.get('problem_background_main', '')}\n\n"
             f"Step:\n{step.get('step_description_prompt', '')}\n\n"
@@ -361,13 +405,18 @@ def run_scicode(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
             tests = "\n".join(str(t) for t in (step.get("test_cases") or []))
             res = run_isolated_python(code + "\n\n" + tests, timeout_s=15.0)
             ok = bool(res["ok"])
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": tid, "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": tid, "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": tid, "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "scicode", idx, len(sub_tasks), passed, errors, leaks)
+            return {"id": tid, "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "scicode", done, total, passed, errors, leaks)
+
+    rows = run_parallel(sub_tasks, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("scicode", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -430,7 +479,7 @@ def _make_sqlite_gym_tools(servers: list[dict[str, Any]]) -> list[dict[str, Any]
     ]
 
 
-def run_enterprise_ops_local(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_enterprise_ops_local(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     """Run pinned ServiceNow EnterpriseOps-Gym tasks via in-process SQLite tool runner (zero Docker)."""
     import mac_panels
 
@@ -439,57 +488,68 @@ def run_enterprise_ops_local(client: OpenAICompatClient, *, fast: bool = False, 
     if fast:
         items = items[: meta["fast_n"]]
     zip_path = mac_panels.asset("seeds", cache_dir)
+    # Pre-read unique seed DB bytes on the main thread so worker threads never share a ZipFile handle.
+    seed_bytes: dict[str, bytes] = {}
+    with zipfile.ZipFile(zip_path) as zf:
+        for it in items:
+            for srv in it["servers"]:
+                sf = srv["seed_database_file"]
+                if sf not in seed_bytes:
+                    seed_bytes[sf] = zf.read(sf)
+
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
 
-    with zipfile.ZipFile(zip_path) as zf:
-        for idx, it in enumerate(items, start=1):
-            with tempfile.TemporaryDirectory(prefix="openllms-ops-") as td:
-                wd = Path(td)
-                db_paths: dict[str, Path] = {}
-                for srv in it["servers"]:
-                    gname = str(srv["mcp_server_name"])
-                    dest = wd / f"{gname}.db"
-                    dest.write_bytes(zf.read(srv["seed_database_file"]))
-                    db_paths[gname] = dest
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="openllms-ops-") as td:
+            wd = Path(td)
+            db_paths: dict[str, Path] = {}
+            for srv in it["servers"]:
+                gname = str(srv["mcp_server_name"])
+                dest = wd / f"{gname}.db"
+                dest.write_bytes(seed_bytes[srv["seed_database_file"]])
+                db_paths[gname] = dest
 
-                def _dispatch(tool_name: str, args: dict[str, Any], _dbs=db_paths) -> str:
-                    g = str(args.get("gym_name") or "")
-                    if g not in _dbs:
-                        return json.dumps({"error": f"Unknown gym_name {g!r}"})
-                    conn = sqlite3.connect(str(_dbs[g]))
-                    try:
-                        if tool_name == "list_tables":
-                            cur = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
-                            return json.dumps([{"name": r[0], "schema": r[1]} for r in cur])
-                        if tool_name == "query_sql":
-                            cur = conn.execute(str(args.get("sql") or ""))
-                            cols = [d[0] for d in (cur.description or [])]
-                            return json.dumps([dict(zip(cols, r)) for r in cur.fetchmany(50)])
-                        if tool_name == "exec_sql":
-                            conn.execute(str(args.get("sql") or ""))
-                            conn.commit()
-                            return json.dumps({"ok": True, "changes": conn.total_changes})
-                        return json.dumps({"error": f"Unknown tool {tool_name}"})
-                    except Exception as exc:
-                        return json.dumps({"error": str(exc)})
-                    finally:
-                        conn.close()
-
+            def _dispatch(tool_name: str, args: dict[str, Any], _dbs=db_paths) -> str:
+                g = str(args.get("gym_name") or "")
+                if g not in _dbs:
+                    return json.dumps({"error": f"Unknown gym_name {g!r}"})
+                conn = sqlite3.connect(str(_dbs[g]))
                 try:
-                    sys_prompt = (it.get("system") or "") + "\nUse list_tables, query_sql, and exec_sql to inspect and update the database state."
-                    res = client.run_tool_loop(sys_prompt, it["prompt"], _make_sqlite_gym_tools(it["servers"]), _dispatch, max_turns=16)
-                    checks = evaluate_sql_verifiers(db_paths, it["target"])
-                    ok = bool(checks) and all(checks)
-                    passed += int(ok)
-                    leaks += res["leaks"]
-                    rows.append({"id": it["id"], "area": it["area"], "status": "pass" if ok else "wrong", "checks": checks, "turns": res["turns"], "completion_tokens": res["completion_tokens"], "leaks": res["leaks"]})
+                    if tool_name == "list_tables":
+                        cur = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
+                        return json.dumps([{"name": r[0], "schema": r[1]} for r in cur])
+                    if tool_name == "query_sql":
+                        cur = conn.execute(str(args.get("sql") or ""))
+                        cols = [d[0] for d in (cur.description or [])]
+                        return json.dumps([dict(zip(cols, r)) for r in cur.fetchmany(50)])
+                    if tool_name == "exec_sql":
+                        conn.execute(str(args.get("sql") or ""))
+                        conn.commit()
+                        return json.dumps({"ok": True, "changes": conn.total_changes})
+                    return json.dumps({"error": f"Unknown tool {tool_name}"})
                 except Exception as exc:
-                    errors += 1
-                    rows.append({"id": it["id"], "area": it["area"], "status": "error", "error": str(exc)[:200]})
-            _emit(on_progress, "enterprise_ops_local", idx, len(items), passed, errors, leaks)
+                    return json.dumps({"error": str(exc)})
+                finally:
+                    conn.close()
 
+            try:
+                sys_prompt = (it.get("system") or "") + "\nUse list_tables, query_sql, and exec_sql to inspect and update the database state."
+                res = client.run_tool_loop(sys_prompt, it["prompt"], _make_sqlite_gym_tools(it["servers"]), _dispatch, max_turns=16)
+                checks = evaluate_sql_verifiers(db_paths, it["target"])
+                ok = bool(checks) and all(checks)
+                return {"id": it["id"], "area": it["area"], "status": "pass" if ok else "wrong", "checks": checks, "turns": res["turns"], "completion_tokens": res["completion_tokens"], "leaks": res["leaks"]}
+            except Exception as exc:
+                return {"id": it["id"], "area": it["area"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "enterprise_ops_local", done, total, passed, errors, leaks)
+
+    rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("enterprise_ops_local", rows, time.perf_counter() - t0, meta=meta)
 
 

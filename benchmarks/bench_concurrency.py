@@ -217,7 +217,7 @@ def main() -> int:
     ap.add_argument("--levels", default="1,4,8,16,32,64,96,128,192,256,320,360,368,384",
                     help="Comma-separated concurrency levels")
     ap.add_argument("--max-tokens", type=int, default=256)
-    ap.add_argument("--thinking", default="off", choices=["off", "low", "medium", "high", "xhigh", "max"])
+    ap.add_argument("--thinking", default="off", choices=["off", "minimal", "low", "medium", "high", "xhigh", "max"])
     ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs")
     ap.add_argument("--no-reasoning-effort", action="store_true", help="Omit reasoning_effort for strict non-reasoning endpoints")
     ap.add_argument("--warmup", type=int, default=0, help="Number of untimed warmup requests before sweep")

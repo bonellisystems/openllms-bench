@@ -209,6 +209,7 @@
   <button class="active" data-tab="fleet" onclick="switchTab('fleet')">Fleet & Live Progress</button>
   <button data-tab="leaderboard" onclick="switchTab('leaderboard')">Leaderboard & Frontier Compare</button>
   <button data-tab="export" onclick="switchTab('export')">Wave Exporter & OpSec Audit</button>
+  <button data-tab="visuals" onclick="switchTab('visuals')">Visual Gallery (Pelican &amp; 3D)</button>
 </nav>
 
 <main>
@@ -317,7 +318,41 @@
       <pre id="exportPreview" class="log-box" style="max-height:520px;">Select a run and generate an export.</pre>
     </div>
   </section>
+
+  <!-- TAB 4: VISUAL GALLERY (PELICAN & 3D WORLDS) -->
+  <section id="tab-visuals" class="tab-pane">
+    <div class="toolbar" style="justify-content:space-between;">
+      <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <div style="min-width:290px;">
+          <label style="margin-bottom:2px;">Assessment Run</label>
+          <select id="visRunSelect" onchange="loadVisualGallery()"></select>
+        </div>
+        <div style="display:flex; gap:6px; align-items:flex-end; padding-top:14px;">
+          <button id="visFltAll" class="primary" onclick="setVisualFilter('all')">All</button>
+          <button id="visFltSvg" onclick="setVisualFilter('svg')">Pelican &amp; SVG</button>
+          <button id="visFlt3d" onclick="setVisualFilter('html_3d')">Voxel &amp; 3D Worlds</button>
+          <button onclick="loadVisualGallery()">Refresh</button>
+        </div>
+      </div>
+      <span id="visCountPill" class="pill cyan">0 artifacts</span>
+    </div>
+    <div id="visualGalleryGrid" style="display:grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap:12px;"></div>
+  </section>
 </main>
+
+<!-- FULL-SCREEN VISUAL VIEWER MODAL -->
+<div id="visualModal" class="modal-backdrop">
+  <div class="modal" style="width:min(1280px, 96vw); height:88vh; display:flex; flex-direction:column; padding:14px;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <h3 id="visualModalTitle" style="margin:0;">Interactive 3D Viewer</h3>
+      <div style="display:flex; gap:8px;">
+        <a id="visualModalExt" href="#" target="_blank" rel="noopener" style="text-decoration:none;"><button type="button">Open in Tab</button></a>
+        <button onclick="closeVisualModal()">Close</button>
+      </div>
+    </div>
+    <iframe id="visualModalFrame" sandbox="allow-scripts" style="flex:1; width:100%; border:1px solid var(--border); border-radius:8px; background:#050810;"></iframe>
+  </div>
+</div>
 
 <!-- LAUNCH MODAL -->
 <div id="launchModal" class="modal-backdrop">
@@ -338,17 +373,25 @@
         <input id="launchModel" placeholder="e.g. DeepSeek-V4.1-Flash or claude-opus-5-5">
       </div>
     </div>
-    <div style="display:flex; justify-content:space-between; align-items:center; margin:8px 0 4px;">
-      <label style="margin:0;">Stages (<span id="selectedStageCount">0</span> selected · strictly zero-Docker)</label>
-      <label class="check-item" style="margin:0; padding:4px 8px; text-transform:none; letter-spacing:0;">
-        <input type="checkbox" id="launchFastMode"> Fast Mode (capped items/suite)
-      </label>
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin:8px 0 6px;">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <label style="margin:0;">Stages (<span id="selectedStageCount">0</span> selected · <span id="selectedItemEst">0</span> items · zero-Docker)</label>
+        <span id="overlapWarnPill" class="pill amber hidden" style="font-size:10px; padding:2px 7px;"></span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <button type="button" class="btn-xs primary" onclick="selectUniqueStages()" title="Select every non-overlapping benchmark once (excludes redundant iq_fast, iq_headroom, individual iq_* and BenchCAD-2400)">Select All Unique</button>
+        <button type="button" class="btn-xs" id="btnSelectAllStages" onclick="selectAllStages(true)">Select All (0)</button>
+        <button type="button" class="btn-xs" onclick="selectAllStages(false)">Clear All</button>
+        <label class="check-item" style="margin:0; padding:4px 8px; text-transform:none; letter-spacing:0;">
+          <input type="checkbox" id="launchFastMode" onchange="updateSelectedStageCount()"> Fast Mode
+        </label>
+      </div>
     </div>
     <div id="launchStagesChecks" style="max-height:260px; overflow:auto; padding-right:4px; margin-bottom:10px;"></div>
     <div class="form-grid">
       <div><label>Pack / Quant Label</label><input id="launchPack" placeholder="e.g. Q8_0 / BF16 / Cloud-Stock"></div>
       <div><label>Wave Slug</label><input id="launchWave" placeholder="e.g. w24"></div>
-      <div><label>Effort</label><select id="launchEffort"><option value="off">off</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="max">max</option><option value="default">default</option></select></div>
+      <div><label>Effort</label><select id="launchEffort"><option value="off">off</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option><option value="default">default</option></select></div>
       <div><label>Temperature</label><input id="launchTemp" type="number" step="0.1" value="0.0"></div>
       <div><label>Concurrency</label><input id="launchConc" type="number" min="1" value="16"></div>
       <div style="display:flex; align-items:flex-end;">
@@ -451,7 +494,7 @@
 </div>
 
 <script>
-let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false };
+let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all' };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -472,6 +515,7 @@ function switchTab(id) {
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + id));
   if (id === 'leaderboard') loadLeaderboard();
   if (id === 'export') populateRunSelects();
+  if (id === 'visuals') { populateRunSelects(); loadVisualGallery(); }
 }
 function openModal(id) { document.getElementById(id).classList.add('open'); }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
@@ -593,6 +637,7 @@ function renderRuns() {
           ${r.is_frontier_baseline ? '<span class="pill amber">FRONTIER BASELINE</span>' : ''}
         </div>
         <div style="display:flex; gap:6px;">
+          <button onclick="openRunVisuals('${esc(r.id)}')">Visuals</button>
           <button onclick="toggleLogs('${esc(r.id)}')">Logs</button>
           ${canCancel ? `<button class="danger" onclick="cancelRun('${esc(r.id)}')">Cancel</button>` : ''}
         </div>
@@ -722,13 +767,94 @@ function renderScatter() {
 
 function populateRunSelects() {
   const opts = '<option value="">— none —</option>' + STATE.runs.map(r => `<option value="${esc(r.id)}">${esc(r.pack)} (${esc(r.model)} · ${esc(r.rig_id)})</option>`).join('');
-  for (const id of ['cmpRef', 'cmpCand', 'expBase', 'expPrev', 'expCur']) {
+  for (const id of ['cmpRef', 'cmpCand', 'expBase', 'expPrev', 'expCur', 'visRunSelect']) {
     const el = document.getElementById(id);
     if (!el) continue;
     const prev = el.value;
     el.innerHTML = opts;
     if (prev) el.value = prev;
   }
+}
+
+function openRunVisuals(runId) {
+  populateRunSelects();
+  const sel = document.getElementById('visRunSelect');
+  if (sel) sel.value = runId;
+  switchTab('visuals');
+}
+function setVisualFilter(f) {
+  STATE.visFilter = f;
+  document.getElementById('visFltAll').classList.toggle('primary', f === 'all');
+  document.getElementById('visFltSvg').classList.toggle('primary', f === 'svg');
+  document.getElementById('visFlt3d').classList.toggle('primary', f === 'html_3d');
+  renderVisualGallery();
+}
+async function loadVisualGallery() {
+  const sel = document.getElementById('visRunSelect');
+  const grid = document.getElementById('visualGalleryGrid');
+  const pill = document.getElementById('visCountPill');
+  if (!sel || !sel.value) {
+    STATE.visItems = [];
+    if (pill) pill.textContent = '0 artifacts';
+    if (grid) grid.innerHTML = '<div class="empty">Select an assessment run above to inspect Pelican/SVG drawings and interactive 3D/Voxel worlds.</div>';
+    return;
+  }
+  try {
+    const data = await api(`/api/runs/${encodeURIComponent(sel.value)}/visuals`);
+    STATE.visItems = data.items || [];
+    renderVisualGallery();
+  } catch (e) {
+    if (grid) grid.innerHTML = `<div class="empty">Failed to load visuals: ${esc(e.message)}</div>`;
+  }
+}
+function renderVisualGallery() {
+  const grid = document.getElementById('visualGalleryGrid');
+  const pill = document.getElementById('visCountPill');
+  let items = STATE.visItems.slice();
+  if (STATE.visFilter !== 'all') items = items.filter(it => it.kind === STATE.visFilter);
+  if (pill) pill.textContent = `${items.length} artifact${items.length === 1 ? '' : 's'}`;
+  if (!items.length) {
+    grid.innerHTML = '<div class="empty">No Pelican/SVG or 3D/Voxel artifacts found for this run yet. Run <b>Pelican &amp; SVG Visual Coding (8)</b>, <b>Voxel Worlds 3D Showcase (8)</b>, or <b>AA-3D &amp; Code2Video RE</b>.</div>';
+    return;
+  }
+  grid.innerHTML = items.map(it => {
+    const tokStr = (typeof it.completion_tokens === 'number' && it.completion_tokens > 0) ? `${it.completion_tokens.toLocaleString()} tok` : '—';
+    const stCls = it.status === 'pass' || it.status === 'review' ? 'green' : it.status === 'error' || it.status === 'invalid_svg' ? 'red' : 'amber';
+    if (it.kind === 'svg') {
+      const body = it.svg_b64
+        ? `<img src="data:image/svg+xml;base64,${it.svg_b64}" alt="${esc(it.title)}" style="width:100%; height:240px; object-fit:contain; background:#fff; border-radius:8px; border:1px solid var(--border);">`
+        : `<div class="empty" style="height:240px; display:flex; align-items:center; justify-content:center;">Invalid SVG (${esc(it.status)})</div>`;
+      return `<div class="panel" style="margin-top:0;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
+          <b style="font-size:12px;">${esc(it.id)}</b>
+          <span style="display:flex; gap:4px;"><span class="pill purple">SVG</span><span class="pill ${stCls}">${esc(it.status)}</span></span>
+        </div>
+        ${body}
+        <div class="rig-meta" style="margin-top:6px;">${esc(it.title)} · ${esc(tokStr)}</div>
+      </div>`;
+    }
+    return `<div class="panel" style="margin-top:0;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
+        <b style="font-size:12px;">${esc(it.title)}</b>
+        <span style="display:flex; gap:4px;"><span class="pill cyan">${esc(it.stage)}</span><span class="pill ${stCls}">${esc(it.status)}</span></span>
+      </div>
+      <iframe sandbox="allow-scripts" src="${esc(it.url)}" loading="lazy" style="width:100%; height:260px; border:1px solid var(--border); border-radius:8px; background:#050810;"></iframe>
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
+        <span class="rig-meta">${esc(it.id)} · ${esc(tokStr)}</span>
+        <button type="button" class="btn-xs primary" data-url="${esc(it.url)}" data-title="${esc(it.title)}" onclick="openVisualModal(this.dataset.url, this.dataset.title)">Open Full-Screen</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+function openVisualModal(url, title) {
+  document.getElementById('visualModalTitle').textContent = title;
+  document.getElementById('visualModalFrame').src = url;
+  document.getElementById('visualModalExt').href = url;
+  openModal('visualModal');
+}
+function closeVisualModal() {
+  document.getElementById('visualModalFrame').src = 'about:blank';
+  closeModal('visualModal');
 }
 
 async function runCompare() {
@@ -788,15 +914,51 @@ function provTag(st) {
   return '<span class="pill green" style="padding:1px 5px; font-size:9px;">UPSTREAM</span>';
 }
 function updateSelectedStageCount() {
-  const n = document.querySelectorAll('.lr-stage:checked').length;
+  const checked = Array.from(document.querySelectorAll('.lr-stage:checked')).map(cb => cb.value);
   const el = document.getElementById('selectedStageCount');
-  if (el) el.textContent = String(n);
+  if (el) el.textContent = String(checked.length);
+  const fast = !!document.getElementById('launchFastMode')?.checked;
+  let estItems = 0;
+  for (const id of checked) {
+    const st = STATE.stages[id] || {};
+    estItems += Number((fast && st.fast_total) ? st.fast_total : (st.default_total || 0));
+  }
+  const estEl = document.getElementById('selectedItemEst');
+  if (estEl) estEl.textContent = estItems.toLocaleString();
+  const hasIqV2 = checked.includes('iq_v2');
+  const dupIq = checked.filter(id => id === 'iq_fast' || id === 'iq_headroom' || id.startsWith('iq_') && id !== 'iq_v2');
+  const dupCad = checked.includes('benchcad') && checked.includes('benchcad_all');
+  const warnEl = document.getElementById('overlapWarnPill');
+  if (warnEl) {
+    const msgs = [];
+    if (hasIqV2 && dupIq.length) msgs.push(`${dupIq.length} overlapping IQ stage(s)`);
+    if (dupCad) msgs.push('BenchCAD dup');
+    warnEl.textContent = msgs.length ? `Overlap: ${msgs.join(' · ')}` : '';
+    warnEl.classList.toggle('hidden', !msgs.length);
+  }
+}
+function selectAllStages(checked) {
+  document.querySelectorAll('.lr-stage').forEach(cb => cb.checked = checked);
+  updateSelectedStageCount();
+}
+function selectUniqueStages() {
+  const skip = new Set(['iq_fast', 'iq_headroom', 'quant_screen', 'benchcad_all']);
+  document.querySelectorAll('.lr-stage').forEach(cb => {
+    const id = cb.value;
+    const st = STATE.stages[id] || {};
+    const isIndivIq = id.startsWith('iq_') && id !== 'iq_v2';
+    cb.checked = !skip.has(id) && !isIndivIq && !st.requires_hf_token;
+  });
+  updateSelectedStageCount();
 }
 function toggleFamilyStages(fam, checked) {
   document.querySelectorAll(`.lr-stage[data-family="${CSS.escape(fam)}"]`).forEach(cb => cb.checked = checked);
   updateSelectedStageCount();
 }
 function openLaunchModal() {
+  const totalStages = Object.keys(STATE.stages).length;
+  const allBtn = document.getElementById('btnSelectAllStages');
+  if (allBtn) allBtn.textContent = `Select All (${totalStages})`;
   document.getElementById('launchRigsChecks').innerHTML = STATE.rigs.map(r =>
     `<label class="check-item"><input type="checkbox" class="lr-rig" value="${esc(r.id)}"> ${esc(r.label)}</label>`
   ).join('');

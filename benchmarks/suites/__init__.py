@@ -30,13 +30,13 @@ GAMBIT_CATALOG: dict[str, dict[str, Any]] = {
         "description": "Gated CAIS HLE-Diamond text slice (requires authorized HF_TOKEN; fails fast if unset).",
     },
     "mmmu_pro": {
-        "id": "mmmu_pro", "name": "MMMU-Pro (Vision)", "family": "Vision & 3D",
+        "id": "mmmu_pro", "name": "MMMU-Pro (Vision)", "family": "Visual Coding & 3D",
         "provenance": "upstream_public", "modality": "vision", "requires_judge": False, "requires_hf_token": False,
         "default_n": 100, "fast_n": 20, "aa_counterpart": "MMMU-Pro",
         "description": "Multimodal 10-option college-level image MCQ via image_url base64.",
     },
     "vials_vision": {
-        "id": "vials_vision", "name": "VIALS-AA (Vision Science)", "family": "Vision & 3D",
+        "id": "vials_vision", "name": "VIALS-AA (Vision Science)", "family": "Visual Coding & 3D",
         "provenance": "upstream_public", "modality": "vision", "requires_judge": False, "requires_hf_token": False,
         "default_n": 80, "fast_n": 16, "aa_counterpart": "VIALS-AA",
         "description": "Scientific image reasoning tasks via image_url base64.",
@@ -173,10 +173,16 @@ GAMBIT_CATALOG: dict[str, dict[str, Any]] = {
         "description": "Diagnostic sycophancy resistance, epistemic honesty & calibration (excluded from IQ composite).",
     },
     "aa_3d_code2video_re": {
-        "id": "aa_3d_code2video_re", "name": "AA-3D & Code2Video RE", "family": "Vision & 3D",
+        "id": "aa_3d_code2video_re", "name": "AA-3D & Code2Video RE", "family": "Visual Coding & 3D",
         "provenance": "open_reconstructed", "modality": "text", "requires_judge": False, "requires_hf_token": False,
         "default_n": 8, "fast_n": 4, "aa_counterpart": "AA-3D v2 / Code2Video-AA",
         "description": "Interactive Three.js/WebGL & animated HTML/SVG timeline structural verification.",
+    },
+    "voxel_worlds_re": {
+        "id": "voxel_worlds_re", "name": "Voxel Worlds 3D Showcase (8)", "family": "Visual Coding & 3D",
+        "provenance": "open_reconstructed", "modality": "text", "requires_judge": False, "requires_hf_token": False,
+        "default_n": 8, "fast_n": 4, "aa_counterpart": "AA-3D v2 / Voxel Race 8W",
+        "description": "8 interactive single-file Three.js WebGL voxel worlds with deterministic scene/mesh/controls checks & live gallery playback.",
     },
 }
 

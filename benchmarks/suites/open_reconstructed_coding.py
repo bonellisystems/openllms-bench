@@ -21,6 +21,7 @@ from .runtime import (
     extract_json_block,
     numbers_match,
     run_isolated_python,
+    run_parallel,
     summarize_rows,
 )
 
@@ -165,13 +166,13 @@ def _grade_frontier_code(task: dict[str, Any], patches: dict[str, str]) -> bool:
         return bool(res["ok"] and "OK" in res["stdout"])
 
 
-def run_frontier_code_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_frontier_code_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["frontier_code_re"]
     tasks = FRONTIER_CODE_TASKS[: (meta["fast_n"] if fast else len(FRONTIER_CODE_TASKS))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, task in enumerate(tasks, start=1):
+
+    def _work(_idx: int, task: dict[str, Any]) -> dict[str, Any]:
         files_txt = "\n\n".join(f"--- {fn} ---\n{body}" for fn, body in task["files"].items())
         prompt = (
             f"{task['task']}\n\nCurrent repository files:\n{files_txt}\n\n"
@@ -181,13 +182,18 @@ def run_frontier_code_re(client: OpenAICompatClient, *, fast: bool = False, on_p
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=max(client.max_tokens, 2048))
             obj = extract_json_block(rep["content"])
             ok = isinstance(obj, dict) and _grade_frontier_code(task, obj)
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": task["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": task["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": task["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "frontier_code_re", idx, len(tasks), passed, errors, leaks)
+            return {"id": task["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "frontier_code_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(tasks, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("frontier_code_re", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -360,13 +366,13 @@ def _setup_tb_tasks() -> list[dict[str, Any]]:
 TERMINAL_BENCH_TASKS = _setup_tb_tasks()
 
 
-def run_terminal_bench_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_terminal_bench_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["terminal_bench_re"]
     tasks = TERMINAL_BENCH_TASKS[: (meta["fast_n"] if fast else len(TERMINAL_BENCH_TASKS))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, task in enumerate(tasks, start=1):
+
+    def _work(_idx: int, task: dict[str, Any]) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="openllms-tb-") as td:
             ws = SafeWorkspace(Path(td))
             task["setup"](ws)
@@ -379,13 +385,18 @@ def run_terminal_bench_re(client: OpenAICompatClient, *, fast: bool = False, on_
                     max_turns=12,
                 )
                 ok = bool(task["check"](ws))
-                passed += int(ok)
-                leaks += res["leaks"]
-                rows.append({"id": task["id"], "status": "pass" if ok else "wrong", "turns": res["turns"], "completion_tokens": res["completion_tokens"], "leaks": res["leaks"]})
+                return {"id": task["id"], "status": "pass" if ok else "wrong", "turns": res["turns"], "completion_tokens": res["completion_tokens"], "leaks": res["leaks"]}
             except Exception as exc:
-                errors += 1
-                rows.append({"id": task["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "terminal_bench_re", idx, len(tasks), passed, errors, leaks)
+                return {"id": task["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "terminal_bench_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(tasks, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("terminal_bench_re", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -428,24 +439,29 @@ def _run_numeric_code_task(code: str, target: float, tol: float) -> bool:
     return bool(lines) and numbers_match(lines[-1], target, rel_tol=tol, abs_tol=tol)
 
 
-def run_terminal_science_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_terminal_science_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["terminal_science_re"]
     tasks = SCIENCE_TASKS[: (meta["fast_n"] if fast else len(SCIENCE_TASKS))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(tasks, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         prompt = f"{t['prompt']}\nReturn ONLY a pure Python 3 stdlib script (no numpy/scipy needed) that prints the final answer."
         try:
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=max(client.max_tokens, 1024))
             ok = _run_numeric_code_task(extract_code_block(rep["content"], "python"), t["target"], t["tol"])
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "terminal_science_re", idx, len(tasks), passed, errors, leaks)
+            return {"id": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "terminal_science_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(tasks, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("terminal_science_re", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -481,25 +497,30 @@ def _extract_last_float(text: str) -> float | None:
     return float(nums[-1]) if nums else None
 
 
-def run_frontier_physics_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_frontier_physics_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["frontier_physics_re"]
     tasks = PHYSICS_TASKS[: (meta["fast_n"] if fast else len(PHYSICS_TASKS))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(tasks, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         prompt = f"{t['prompt']}\nReply with a single numeric value on the last line."
         try:
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=max(client.max_tokens, 512))
             val = _extract_last_float(rep["content"])
             ok = val is not None and numbers_match(val, t["target"], rel_tol=t["tol"], abs_tol=t["tol"])
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "frontier_physics_re", idx, len(tasks), passed, errors, leaks)
+            return {"id": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "frontier_physics_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(tasks, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("frontier_physics_re", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -530,23 +551,28 @@ def _grade_critpt(expected: dict[str, float], obj: Any) -> bool:
     return all(k in obj and numbers_match(obj[k], v, rel_tol=1e-2, abs_tol=1e-2) for k, v in expected.items())
 
 
-def run_critpt_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_critpt_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["critpt_re"]
     tasks = CRITPT_TASKS[: (meta["fast_n"] if fast else len(CRITPT_TASKS))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(tasks, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         try:
             rep = client.chat([{"role": "user", "content": t["prompt"] + "\nReturn ONLY valid JSON."}], max_tokens=max(client.max_tokens, 512))
             ok = _grade_critpt(t["expected"], extract_json_block(rep["content"]))
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "critpt_re", idx, len(tasks), passed, errors, leaks)
+            return {"id": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "critpt_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(tasks, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("critpt_re", rows, time.perf_counter() - t0, meta=meta)
 
 
@@ -604,23 +630,28 @@ def _grade_tinker(task: dict[str, Any], code: str) -> bool:
     return bool(res["ok"] and "OK" in res["stdout"])
 
 
-def run_tinker_bench_re(client: OpenAICompatClient, *, fast: bool = False, on_progress=None, **_: Any) -> dict[str, Any]:
+def run_tinker_bench_re(client: OpenAICompatClient, *, fast: bool = False, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["tinker_bench_re"]
     tasks = TINKER_TASKS[: (meta["fast_n"] if fast else len(TINKER_TASKS))]
     t0 = time.perf_counter()
-    rows: list[dict[str, Any]] = []
     passed = errors = leaks = 0
-    for idx, t in enumerate(tasks, start=1):
+
+    def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
         try:
             rep = client.chat([{"role": "user", "content": t["prompt"] + "\nReturn ONLY complete Python code."}], max_tokens=max(client.max_tokens, 1024))
             ok = _grade_tinker(t, extract_code_block(rep["content"], "python"))
-            passed += int(ok)
-            leaks += rep["leaks"]
-            rows.append({"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]})
+            return {"id": t["id"], "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
-            errors += 1
-            rows.append({"id": t["id"], "status": "error", "error": str(exc)[:200]})
-        _emit(on_progress, "tinker_bench_re", idx, len(tasks), passed, errors, leaks)
+            return {"id": t["id"], "status": "error", "error": str(exc)[:200]}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "tinker_bench_re", done, total, passed, errors, leaks)
+
+    rows = run_parallel(tasks, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("tinker_bench_re", rows, time.perf_counter() - t0, meta=meta)
 
 

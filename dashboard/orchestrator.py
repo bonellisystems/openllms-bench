@@ -62,9 +62,9 @@ STAGES: dict[str, dict[str, Any]] = {
     "quant_holdout": {"label": "Paired Holdout (256)", "script": "mac_bench.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 256},
     "ifbench_all": {"label": "IFBench (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300},
     "omniscience_all": {"label": "AA-Omniscience (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300},
-    "benchcad": {"label": "BenchCAD QA (24)", "script": "mac_bench.py", "category": "intel", "family": "Vision & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 24},
-    "benchcad_all": {"label": "BenchCAD QA Full (2,400)", "script": "mac_bench.py", "category": "intel", "family": "Vision & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 2400},
-    "svg_visual": {"label": "SVG Visual Coding (8)", "script": "mac_bench.py", "category": "intel", "family": "Vision & 3D", "provenance": "open_reconstructed", "modality": "text", "needs_inspect": False, "default_total": 8},
+    "benchcad": {"label": "BenchCAD QA (24)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 24},
+    "benchcad_all": {"label": "BenchCAD QA Full (2,400)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 2400},
+    "svg_visual": {"label": "Pelican & SVG Visual Coding (8)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "open_reconstructed", "modality": "text", "needs_inspect": False, "default_total": 8},
     **{
         sid: {
             "label": meta["name"],
@@ -321,6 +321,14 @@ def build_stage_command(
 
     if stage in GAMBIT_CATALOG:
         out_path = run_dir / f"{stage}.json"
+        if is_cli_provider(provider):
+            gambit_c = min(concurrency, 2)
+        elif stage == "aa_lcr":
+            gambit_c = 1
+        elif GAMBIT_CATALOG[stage]["modality"] == "vision" and provider in ("local", "openai-compat"):
+            gambit_c = 1
+        else:
+            gambit_c = min(max(1, concurrency), 16)
         cmd = [
             py, str(BENCH_DIR / "full_gambit.py"),
             "--suite", stage,
@@ -329,6 +337,8 @@ def build_stage_command(
             "--auth-mode", auth_mode,
             "--effort", effort,
             "--temperature", str(temperature if temperature is not None else 0.0),
+            "--concurrency", str(gambit_c),
+            "--visuals-dir", str(run_dir / "visuals"),
             "--progress-file", str(progress_file),
             "--out", str(out_path),
         ]
@@ -859,7 +869,7 @@ class Orchestrator:
             if not doc:
                 continue
             schema = str(doc.get("schema") or "")
-            if schema == "openllms-frontier-scorecard/3.0":
+            if schema.startswith("openllms-frontier-scorecard/3."):
                 rec_key = json.dumps(doc.get("receipt_paths") or {"scorecard": str(jf)}, sort_keys=True)
                 if rec_key in existing_receipts:
                     continue
