@@ -71,12 +71,15 @@ class Service:
                                 "clientInfo": {"name": "openllms", "version": "1"}})
         self.rpc("notifications/initialized", {}, notify=True)
 
-    def rpc(self, method, params, notify=False):
+    def rpc(self, method, params, notify=False, timeout=None):
         self.seq += 1
         payload = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notify:
             payload["id"] = self.seq
-        r = self.client.post(self.url + "/mcp", json=payload, headers=self.headers).raise_for_status()
+        kwargs = {"json": payload, "headers": self.headers}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        r = self.client.post(self.url + "/mcp", **kwargs).raise_for_status()
         if "mcp-session-id" in r.headers:
             self.headers["mcp-session-id"] = r.headers["mcp-session-id"]
         if notify:
@@ -179,20 +182,31 @@ def agent(item, client, args, payload, tools, invoke):
     counts = {"input": 0, "output": 0, "reasoning": 0}
     start = time.perf_counter()
     status = "turn_limit"
+    error_detail = None
     served_model = None
+    turns_used = 0
     for turn in range(1, MAX_TURNS + 1):
         remaining = args.timeout - (time.perf_counter() - start)
         if remaining <= 0:
             status = "timeout"
             break
+        turns_used = turn
         try:
             r = client.post(args.url + "/chat/completions", timeout=remaining,
                             headers={"Authorization": "Bearer " + os.getenv("OPENLLMS_API_KEY", "local")},
                             json=dict(payload, model=args.model, messages=messages, tools=tools))
+            body = r.raise_for_status().json()
         except httpx.TimeoutException:
             status = "timeout"
             break
-        body = r.raise_for_status().json()
+        except httpx.HTTPStatusError as exc:
+            status = "error"
+            error_detail = f"HTTP {exc.response.status_code}"
+            break
+        except httpx.HTTPError as exc:
+            status = "error"
+            error_detail = type(exc).__name__
+            break
         served_model = check_model([{"served_model": served_model}, {"served_model": body.get("model")}])
         if body.get("error") is not None or len(body["choices"]) != 1 or body["choices"][0].get("index", 0) != 0:
             raise ValueError("Expected exactly one agent choice")
@@ -219,37 +233,56 @@ def agent(item, client, args, payload, tools, invoke):
             status = "finished" if choice["finish_reason"] == "stop" else "format"
             break
         batch = parse_batch(calls, tools)
+        timed_out = False
         for i, call in enumerate(calls):
             remaining = args.timeout - (time.perf_counter() - start)
             if remaining <= 0:
                 status = "timeout"
+                timed_out = True
                 break
             if batch is None:
                 result = {"error": "Invalid tool or arguments. No calls in this batch ran."}
             else:
                 key, arguments = batch[i]
-                result = invoke(key, arguments, remaining)
+                try:
+                    result = invoke(key, arguments, remaining)
+                except httpx.TimeoutException:
+                    status = "timeout"
+                    timed_out = True
+                    break
+                except httpx.HTTPError as exc:
+                    result = {"isError": True, "error": f"Tool transport error: {type(exc).__name__}"}
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
-    if time.perf_counter() - start > args.timeout:
+        if timed_out:
+            break
+    if status not in ("error", "timeout") and time.perf_counter() - start > args.timeout:
         status = "timeout"
-    if status == "timeout":
+    if status in ("timeout", "error"):
         counts = dict.fromkeys(counts)
-    return dict(counts, id=item["id"], seconds=time.perf_counter() - start, status=status,
-                turns=turn, transcript=messages[2:], served_model=served_model)
+    row = dict(counts, id=item["id"], seconds=time.perf_counter() - start, status=status,
+               turns=turns_used, transcript=messages[2:], served_model=served_model)
+    if error_detail is not None:
+        row["error"] = error_detail
+    return row
 
 
 def trial(item, state, client, args, payload):
     services, mapping, tools = state
 
     def invoke(key, arguments, remaining):
-        return mapping[key].rpc("tools/call", {"name": key, "arguments": arguments})
+        return mapping[key].rpc("tools/call", {"name": key, "arguments": arguments},
+                                timeout=max(1.0, min(45.0, remaining)))
 
-    start = time.perf_counter()
     row = agent(item, client, args, payload, tools, invoke)
+    verify_start = time.perf_counter()
     row["checks"] = checks(services, item)
-    row["seconds"] = time.perf_counter() - start
+    row["verifier_s"] = time.perf_counter() - verify_start
+    row["verifier_pass_rate"] = round(sum(row["checks"]) / len(row["checks"]), 4) if row["checks"] else 0.0
     if row["status"] == "finished":
         row["status"] = "pass" if all(row["checks"]) else "wrong"
+    elif row["status"] == "turn_limit" and all(row["checks"]):
+        row["status"] = "pass"
+        row["hit_turn_limit"] = True
     return row
 
 

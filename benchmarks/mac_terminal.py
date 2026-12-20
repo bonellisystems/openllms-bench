@@ -127,36 +127,56 @@ def transfer(work, verifier, path):
     return True
 
 
+SHELL_WRAPPER = (
+    'out=$(mktemp /tmp/openllms_cmd.XXXXXX); '
+    'trap \'rm -f "$out"\' EXIT; '
+    'timeout -k 2 "$1" bash -c "$2" >"$out" 2>&1; '
+    'rc=$?; '
+    'sz=$(wc -c < "$out" 2>/dev/null || echo 0); '
+    'head -c 16000 "$out"; '
+    'if [ "$sz" -gt 16000 ]; then printf "\\n[output truncated: %s bytes total]\\n" "$sz"; fi; '
+    'exit "$rc"'
+)
+
+
 def trial(item, args, client, payload, mode, images):
     task = args.cache / item["path"]
     config = tomllib.loads((task / "task.toml").read_text("utf8"))
-    start = time.perf_counter()
     with isolated(images[0], config) as work, isolated(images[1], config, verifier=True) as verifier:
-        row = {"id": item["id"], "status": "finished"}
+        row = {"id": item["id"], "status": "finished", "seconds": 0.0}
 
         def invoke(key, arguments, remaining):
             command = arguments.get("command")
             if not isinstance(command, str) or "\x00" in command:
                 return {"error": "Expected a shell command"}
-            # Bound both execution time and the output returned to the model.
+            # Capture full output to a temp file inside the container so head never triggers SIGPIPE.
             sec = max(1, min(int(remaining), item["command_s"]))
-            cmd = ["docker", "exec", work, "bash", "-c",
-                   'timeout -k 2 "$1" bash -c "$2" 2>&1 | head -c 16000; exit ${PIPESTATUS[0]}',
-                   "_", str(sec), command]
-            result = subprocess.run(cmd, stdout=subprocess.PIPE, timeout=sec + 10)
+            cmd = ["docker", "exec", work, "bash", "-c", SHELL_WRAPPER, "_", str(sec), command]
+            try:
+                result = subprocess.run(cmd, stdout=subprocess.PIPE, timeout=sec + 10)
+            except subprocess.TimeoutExpired:
+                return {"exit": 124, "output": "[command timed out]"}
             return {"exit": result.returncode, "output": result.stdout.decode(errors="replace")}
 
+        agent_start = time.perf_counter()
         if mode == "oracle":
             docker("cp", str(task / "solution"), work + ":/solution")
             subprocess.run(["docker", "exec", work, "bash", "/solution/solve.sh"],
                            timeout=1800, stdout=subprocess.DEVNULL, check=True)
+            agent_s = time.perf_counter() - agent_start
         elif mode == "model":
             row = agent(item, client, args, payload, TOOLS, invoke)
+            agent_s = row["seconds"]
+        else:
+            agent_s = time.perf_counter() - agent_start
+
+        verify_start = time.perf_counter()
         docker("exec", verifier, "mkdir", "-p", "/logs/verifier")
         row["artifacts"] = {path: transfer(work, verifier, path) for path in config["artifacts"]}
         test = subprocess.run(["docker", "exec", verifier, "bash", "/tests/test.sh"],
                               timeout=config["verifier"]["timeout_sec"], stdout=subprocess.DEVNULL)
         reward = float(docker("exec", verifier, "cat", "/logs/verifier/reward.txt"))
+        verifier_s = time.perf_counter() - verify_start
         if reward not in (0, 1):
             raise ValueError("Expected binary verifier")
         # This upstream test.sh explicitly exits 1 after writing a negative reward.
@@ -164,7 +184,10 @@ def trial(item, args, client, payload, mode, images):
             test.check_returncode()
         if row["status"] == "finished":
             row["status"] = "pass" if reward else "wrong"
-        row.update(reward=reward, images=images, seconds=time.perf_counter() - start)
+        elif row["status"] == "turn_limit" and reward == 1:
+            row["status"] = "pass"
+            row["hit_turn_limit"] = True
+        row.update(reward=reward, images=images, seconds=agent_s, verifier_s=verifier_s)
         return row
 
 

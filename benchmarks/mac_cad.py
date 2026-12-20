@@ -96,7 +96,7 @@ def worker(image, script, data):
         if script == EXPORT:
             return None
         raise
-    if script == EXPORT and proc.returncode in (137, 139):
+    if script == EXPORT and proc.returncode in (134, 135, 136, 137, 139):
         return None
     if proc.returncode:
         raise RuntimeError("CAD worker failed: " + proc.stderr[-650:].decode(errors="replace"))
