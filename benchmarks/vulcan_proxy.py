@@ -24,6 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -76,19 +77,30 @@ def is_zero_temp(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) == 0.0
 
 
+def _int_or_none(val: Any) -> int | None:
+    return val if type(val) is int else None
+
+
 def merge_usage_dicts(first: dict[str, Any] | None, second: dict[str, Any] | None) -> dict[str, Any]:
     """Sum token usage across an initial completion and a proxy-initiated second completion."""
     u1 = first if isinstance(first, dict) else {}
     u2 = second if isinstance(second, dict) else {}
-    out: dict[str, Any] = dict(u2)
+    out: dict[str, Any] = {k: v for k, v in u1.items() if v is not None}
+    for k, v in u2.items():
+        if v is not None:
+            out[k] = v
     for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        v1 = u1.get(k)
-        v2 = u2.get(k)
-        if isinstance(v1, int) and not isinstance(v1, bool) and isinstance(v2, int) and not isinstance(v2, bool):
+        v1 = _int_or_none(u1.get(k))
+        v2 = _int_or_none(u2.get(k))
+        if v1 is not None and v2 is not None:
             out[k] = v1 + v2
-        elif isinstance(v1, int) and not isinstance(v1, bool) and k not in out:
+        elif v1 is not None:
             out[k] = v1
-    if "prompt_tokens" in out and "completion_tokens" in out and "total_tokens" not in out:
+        elif v2 is not None:
+            out[k] = v2
+        else:
+            out.pop(k, None)
+    if _int_or_none(out.get("prompt_tokens")) is not None and _int_or_none(out.get("completion_tokens")) is not None:
         out["total_tokens"] = out["prompt_tokens"] + out["completion_tokens"]
     for det_key, sub_key in (
         ("prompt_tokens_details", "cached_tokens"),
@@ -96,22 +108,33 @@ def merge_usage_dicts(first: dict[str, Any] | None, second: dict[str, Any] | Non
     ):
         d1 = u1.get(det_key) if isinstance(u1.get(det_key), dict) else {}
         d2 = u2.get(det_key) if isinstance(u2.get(det_key), dict) else {}
-        if sub_key in d1 or sub_key in d2:
-            merged_det = dict(d2)
-            s1 = d1.get(sub_key, 0) if isinstance(d1.get(sub_key), int) and not isinstance(d1.get(sub_key), bool) else 0
-            s2 = d2.get(sub_key, 0) if isinstance(d2.get(sub_key), int) and not isinstance(d2.get(sub_key), bool) else 0
-            merged_det[sub_key] = s1 + s2
-            out[det_key] = merged_det
+        if d1 or d2:
+            merged_det: dict[str, Any] = {k: v for k, v in d1.items() if v is not None}
+            for k, v in d2.items():
+                if v is not None:
+                    merged_det[k] = v
+            s1 = _int_or_none(d1.get(sub_key))
+            s2 = _int_or_none(d2.get(sub_key))
+            if s1 is not None or s2 is not None:
+                merged_det[sub_key] = (s1 or 0) + (s2 or 0)
+            else:
+                merged_det.pop(sub_key, None)
+            if merged_det:
+                out[det_key] = merged_det
+            else:
+                out.pop(det_key, None)
     return out
 
 
 class ReasoningCache:
     """Thread-safe cache of assistant reasoning_content per conversation turn."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_entries: int = 4096) -> None:
         self._lock = threading.Lock()
-        self._by_turn: dict[tuple[str, int, tuple[str, ...]], str] = {}
-        self._by_tc_id: dict[str, str] = {}
+        self._max_entries = max(16, int(max_entries))
+        self._by_turn: OrderedDict[tuple[str, int, tuple[str, ...]], str] = OrderedDict()
+        self._by_tc_id: OrderedDict[str, str] = OrderedDict()
+        self._cid_tc_ids: dict[str, set[str]] = {}
         self.stats = {
             "requests": 0,
             "temp_stripped": 0,
@@ -130,6 +153,14 @@ class ReasoningCache:
         }
         self._pre_exit_nudged: set[str] = set()
         self._anti_thrash_seen: dict[str, set[str]] = {}
+
+    def snapshot_stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self.stats)
+
+    def count_request(self) -> None:
+        with self._lock:
+            self.stats["requests"] += 1
 
     def try_claim_anti_thrash(self, cid: str, sig_key: str, *, max_per_conv: int = 3) -> bool:
         """Atomically claim a single L2 anti-thrash redirect for `(cid, sig_key)`, capped per conversation."""
@@ -155,31 +186,47 @@ class ReasoningCache:
             self.stats["pre_exit_nudges"] += 1
             return True
 
+    def refund_pre_exit_nudge(self, cid: str) -> None:
+        if not cid:
+            return
+        with self._lock:
+            if cid in self._pre_exit_nudged:
+                self._pre_exit_nudged.discard(cid)
+                self.stats["pre_exit_nudges"] = max(0, self.stats["pre_exit_nudges"] - 1)
+
     def mark_pre_exit_resumed(self) -> None:
         with self._lock:
             self.stats["pre_exit_resumed"] += 1
 
-    def reset_conversation(self, cid: str) -> None:
+    def reset_conversation(self, cid: str, *, clear_cache: bool = True) -> None:
         """Clear per-conversation state when a fresh run begins with the same prompt."""
         if not cid:
             return
         with self._lock:
             self._pre_exit_nudged.discard(cid)
             self._anti_thrash_seen.pop(cid, None)
-            stale = [k for k in self._by_turn if k[0] == cid]
-            for k in stale:
-                self._by_turn.pop(k, None)
+            if clear_cache:
+                stale = [k for k in self._by_turn if k[0] == cid]
+                for k in stale:
+                    self._by_turn.pop(k, None)
+                for tid in self._cid_tc_ids.pop(cid, set()):
+                    self._by_tc_id.pop(tid, None)
 
     @staticmethod
     def conv_id(messages: list[dict[str, Any]], session_id: str | None = None) -> str:
-        """Stable identifier for one task run from its optional session ID and initial system+user messages."""
+        """Stable identifier for one task run from its optional session ID and all leading system/developer + first user messages."""
         h = hashlib.sha256()
         if session_id:
             h.update(b"sid:")
             h.update(str(session_id).encode("utf-8"))
             h.update(b"\0")
-        for m in messages[:2]:
-            h.update(str(m.get("role", "")).encode("utf-8"))
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", ""))
+            if role not in ("system", "developer", "user"):
+                break
+            h.update(role.encode("utf-8"))
             h.update(b"\0")
             c = m.get("content")
             if isinstance(c, str):
@@ -187,6 +234,8 @@ class ReasoningCache:
             else:
                 h.update(json.dumps(c, sort_keys=True, default=str).encode("utf-8"))
             h.update(b"\0")
+            if role == "user":
+                break
         return h.hexdigest()[:16]
 
     @staticmethod
@@ -208,7 +257,7 @@ class ReasoningCache:
         with self._lock:
             self.stats["requests"] += 1
             for idx, m in enumerate(messages):
-                if m.get("role") != "assistant":
+                if not isinstance(m, dict) or m.get("role") != "assistant":
                     continue
                 tcs = m.get("tool_calls")
                 if not tcs:
@@ -217,13 +266,17 @@ class ReasoningCache:
                 if m.get("reasoning_content"):
                     continue
                 names = self.tool_names(m)
-                rc = self._by_turn.get((cid, idx, names))
-                if rc is None:
+                key = (cid, idx, names)
+                rc = self._by_turn.get(key)
+                if rc is not None:
+                    self._by_turn.move_to_end(key)
+                else:
                     for tc in tcs:
                         tid = tc.get("id") if isinstance(tc, dict) else None
                         if isinstance(tid, str) and tid and not tid.startswith("call_0"):
                             rc = self._by_tc_id.get(tid)
                             if rc is not None:
+                                self._by_tc_id.move_to_end(tid)
                                 break
                 if rc is not None:
                     m["reasoning_content"] = rc
@@ -245,12 +298,23 @@ class ReasoningCache:
                 rc = clean_rc
                 lg_saved = int(info.get("chars_saved", 0))
         names = self.tool_names(msg)
+        turn_key = (cid, assistant_idx, names)
         with self._lock:
-            self._by_turn[(cid, assistant_idx, names)] = rc
+            self._by_turn[turn_key] = rc
+            self._by_turn.move_to_end(turn_key)
+            while len(self._by_turn) > self._max_entries:
+                self._by_turn.popitem(last=False)
+            cid_tids = self._cid_tc_ids.setdefault(cid, set())
             for tc in tcs:
                 tid = tc.get("id") if isinstance(tc, dict) else None
                 if isinstance(tid, str) and tid:
                     self._by_tc_id[tid] = rc
+                    self._by_tc_id.move_to_end(tid)
+                    cid_tids.add(tid)
+                    while len(self._by_tc_id) > self._max_entries:
+                        old_tid, _ = self._by_tc_id.popitem(last=False)
+                        for tset in self._cid_tc_ids.values():
+                            tset.discard(old_tid)
             self.stats["rc_saved"] += 1
             if lg_saved > 0:
                 self.stats["loop_guard_sanitized"] += 1
@@ -322,8 +386,8 @@ def make_handler(
                             "verify_before_exit_default": verify_before_exit_default,
                             "anti_thrash_default": anti_thrash_default,
                             "loop_guard_default": bool(loop_guard_default or anti_thrash_default),
-                            "stats": cache.stats,
-                            "compaction_stats": tracker.stats,
+                            "stats": cache.snapshot_stats(),
+                            "compaction_stats": tracker.snapshot_stats() if hasattr(tracker, "snapshot_stats") else dict(tracker.stats),
                         }
                     ).encode("utf-8"),
                 )
@@ -346,10 +410,26 @@ def make_handler(
             t0 = time.monotonic()
             path = self.path.split("?", 1)[0]
             if path not in ("/v1/chat/completions", "/chat/completions"):
+                self.close_connection = True
                 self._send_json(404, json.dumps({"error": f"unsupported path: {path}"}).encode("utf-8"))
                 return
 
-            clen = int(self.headers.get("Content-Length") or "0")
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                self.close_connection = True
+                self._send_json(501, json.dumps({"error": "Transfer-Encoding: chunked is not supported"}).encode("utf-8"))
+                return
+            cl_raw = self.headers.get("Content-Length")
+            try:
+                clen = int(cl_raw) if cl_raw is not None else 0
+            except ValueError:
+                self.close_connection = True
+                self._send_json(400, json.dumps({"error": "invalid Content-Length"}).encode("utf-8"))
+                return
+            if clen < 0:
+                self.close_connection = True
+                self._send_json(400, json.dumps({"error": "negative Content-Length"}).encode("utf-8"))
+                return
             raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
             try:
                 payload = json.loads(raw_body.decode("utf-8"))
@@ -381,17 +461,20 @@ def make_handler(
                 temp_stripped = True
                 with cache._lock:
                     cache.stats["temp_stripped"] += 1
-            elif temperature is not None and "temperature" not in payload:
+            elif temperature is not None and payload.get("temperature") is None:
                 payload["temperature"] = temperature
 
-            if eff_val and "reasoning_effort" not in payload:
+            if isinstance(payload.get("reasoning_effort"), str):
+                payload["reasoning_effort"] = normalize_effort(payload["reasoning_effort"])
+            elif eff_val and payload.get("reasoning_effort") is None:
                 payload["reasoning_effort"] = eff_val
-            if top_p is not None and "top_p" not in payload:
+            if top_p is not None and payload.get("top_p") is None:
                 payload["top_p"] = top_p
-            if top_k is not None and "top_k" not in payload:
+            if top_k is not None and payload.get("top_k") is None:
                 payload["top_k"] = top_k
 
-            compact_on, req_cfg = is_compaction_requested(payload, self.headers, default_enabled=compact_default)
+            compact_override = payload.get("compact_context")
+            compact_on, _ = is_compaction_requested(payload, self.headers, default_enabled=compact_default)
             verify_exit_on = is_pre_exit_verify_requested(
                 payload, self.headers, default_enabled=verify_before_exit_default
             )
@@ -401,10 +484,12 @@ def make_handler(
             loop_guard_on = is_loop_guard_requested(
                 payload, self.headers, default_enabled=(loop_guard_default or anti_thrash_on)
             )
-            # If compaction is enabled via proxy default and no per-request dict override was given, use CLI base_cfg
-            eff_compact_cfg = (
-                req_cfg if isinstance(payload.get("compact_context"), dict) else base_cfg
-            )
+            if isinstance(compact_override, dict):
+                merged_cfg = dict(base_cfg.__dict__)
+                merged_cfg.update({k: v for k, v in compact_override.items() if k in merged_cfg and v is not None})
+                eff_compact_cfg = CompactionConfig.from_override(merged_cfg)
+            else:
+                eff_compact_cfg = base_cfg
             payload.pop("compact_context", None)
             payload.pop("verify_before_exit", None)
             payload.pop("anti_thrash", None)
@@ -429,12 +514,13 @@ def make_handler(
                 is_fresh_conv = not any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
                 cid_preview = cache.conv_id(messages, session_id=session_id)
                 if is_fresh_conv:
-                    cache.reset_conversation(cid_preview)
-                    if hasattr(tracker, "reset_conversation"):
+                    cache.reset_conversation(cid_preview, clear_cache=bool(session_id))
+                    if session_id and hasattr(tracker, "reset_conversation"):
                         tracker.reset_conversation(cid_preview)
                 if inject_rc:
                     cid, injected, eligible = cache.inject(messages, session_id=session_id)
                 else:
+                    cache.count_request()
                     cid = cid_preview
 
                 if loop_guard_on:
@@ -473,8 +559,11 @@ def make_handler(
                         payload["messages"] = out_msgs
                         anti_thrash_tag = f" anti_thrash=1({','.join(thrash['reasons'])})"
 
+            else:
+                cache.count_request()
+
             fwd_bytes = json.dumps(payload).encode("utf-8")
-            fwd_headers = {"Content-Type": "application/json"}
+            fwd_headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
             auth = self.headers.get("Authorization")
             if auth:
                 fwd_headers["Authorization"] = auth
@@ -486,42 +575,151 @@ def make_handler(
                 method="POST",
             )
             if payload.get("stream"):
+                headers_sent = False
+                sse_buf = b""
+                stream_rc: list[str] = []
+                stream_tcs: dict[int, dict[str, Any]] = {}
+                stream_finish = ""
+                stream_usage: dict[str, Any] = {}
                 try:
                     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        if resp.status in (204, 304):
+                            self.send_response(resp.status)
+                            self.end_headers()
+                            return
                         ct = resp.headers.get("Content-Type", "text/event-stream")
+                        ce = resp.headers.get("Content-Encoding")
                         self.send_response(resp.status)
                         self.send_header("Content-Type", ct)
+                        if ce:
+                            self.send_header("Content-Encoding", ce)
                         self.send_header("Cache-Control", "no-cache")
                         self.send_header("Transfer-Encoding", "chunked")
                         self.end_headers()
-                        for chunk in resp:
+                        headers_sent = True
+
+                        def _consume_sse_line(raw_line: bytes) -> None:
+                            nonlocal stream_finish, stream_usage
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line.startswith("data:"):
+                                return
+                            data_s = line[5:].strip()
+                            if not data_s or data_s == "[DONE]":
+                                return
+                            try:
+                                evt = json.loads(data_s)
+                            except ValueError:
+                                return
+                            if not isinstance(evt, dict):
+                                return
+                            if isinstance(evt.get("usage"), dict):
+                                stream_usage = evt["usage"]
+                            choices = evt.get("choices") or []
+                            if not choices or not isinstance(choices[0], dict):
+                                return
+                            ch = choices[0]
+                            if ch.get("finish_reason"):
+                                stream_finish = str(ch["finish_reason"])
+                            delta = ch.get("delta") or {}
+                            r_piece = delta.get("reasoning_content") or delta.get("reasoning")
+                            if isinstance(r_piece, str) and r_piece:
+                                stream_rc.append(r_piece)
+                            for tc in delta.get("tool_calls") or []:
+                                if not isinstance(tc, dict):
+                                    continue
+                                raw_idx = tc.get("index")
+                                idx = int(raw_idx) if type(raw_idx) is int and raw_idx >= 0 else 0
+                                slot = stream_tcs.setdefault(
+                                    idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                                )
+                                if isinstance(tc.get("id"), str) and tc["id"]:
+                                    slot["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if isinstance(fn.get("name"), str):
+                                    slot["function"]["name"] += fn["name"]
+                                if isinstance(fn.get("arguments"), str):
+                                    slot["function"]["arguments"] += fn["arguments"]
+
+                        while True:
+                            if hasattr(resp, "read1"):
+                                chunk = resp.read1(4096)
+                            else:
+                                chunk = resp.readline()
                             if not chunk:
-                                continue
+                                break
                             self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
                             self.wfile.write(chunk)
                             self.wfile.write(b"\r\n")
                             self.wfile.flush()
+                            sse_buf += chunk
+                            while b"\n" in sse_buf:
+                                raw_line, sse_buf = sse_buf.split(b"\n", 1)
+                                _consume_sse_line(raw_line)
+                        if sse_buf:
+                            _consume_sse_line(sse_buf)
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
+                    assembled_tcs = [stream_tcs[k] for k in sorted(stream_tcs)]
+                    assembled_msg: dict[str, Any] = {}
+                    if stream_rc:
+                        assembled_msg["reasoning_content"] = "".join(stream_rc)
+                    if assembled_tcs:
+                        assembled_msg["tool_calls"] = assembled_tcs
+                    saved_chars = 0
+                    if inject_rc and cid and assistant_idx >= 0 and assembled_msg:
+                        saved_chars = cache.save(cid, assistant_idx, assembled_msg, loop_guard=loop_guard_on)
+                    pt = stream_usage.get("prompt_tokens", 0)
+                    ct_tok = stream_usage.get("completion_tokens", 0)
+                    ptd = stream_usage.get("prompt_tokens_details")
+                    cached_tok = ptd.get("cached_tokens", 0) if isinstance(ptd, dict) else 0
+                    print(
+                        f"[proxy] stream=1 cid={cid} idx={assistant_idx:3d} prefix_drop={int(stripped_prefix)} "
+                        f"temp0_drop={int(temp_stripped)} rc_inj={injected}/{eligible} rc_save={saved_chars} "
+                        f"pt={pt} cached={cached_tok} ct={ct_tok} tools={len(assembled_tcs)} fin={stream_finish}"
+                        f"{anti_thrash_tag} dt={time.monotonic()-t0:.1f}s",
+                        flush=True,
+                    )
                 except urllib.error.HTTPError as e:
+                    if headers_sent:
+                        print(f"[proxy] stream_err_after_headers cid={cid}: HTTP {e.code}", flush=True)
+                        self.close_connection = True
+                        return
                     err_bytes = e.read()
-                    self._send_json(e.code, err_bytes, e.headers.get("Content-Type", "application/json"))
+                    ce = e.headers.get("Content-Encoding")
+                    self._send_json(
+                        e.code,
+                        err_bytes,
+                        e.headers.get("Content-Type", "application/json"),
+                        extra_headers={"Content-Encoding": ce} if ce else None,
+                    )
                 except Exception as e:
+                    if headers_sent:
+                        print(f"[proxy] stream_err_after_headers cid={cid}: {e}", flush=True)
+                        self.close_connection = True
+                        return
                     self._send_json(502, json.dumps({"error": str(e)}).encode("utf-8"))
                 return
+            resp_ce = None
             try:
                 with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                     resp_bytes = resp.read()
                     status = resp.status
                     ct = resp.headers.get("Content-Type", "application/json")
+                    resp_ce = resp.headers.get("Content-Encoding")
             except urllib.error.HTTPError as e:
                 err_bytes = e.read()
+                ce = e.headers.get("Content-Encoding")
                 print(
                     f"[proxy] HTTP {e.code} cid={cid} idx={assistant_idx} dt={time.monotonic()-t0:.1f}s "
                     f"body={err_bytes[:200]!r}",
                     flush=True,
                 )
-                self._send_json(e.code, err_bytes, e.headers.get("Content-Type", "application/json"))
+                self._send_json(
+                    e.code,
+                    err_bytes,
+                    e.headers.get("Content-Type", "application/json"),
+                    extra_headers={"Content-Encoding": ce} if ce else None,
+                )
                 return
             except Exception as e:
                 print(f"[proxy] ERR cid={cid} idx={assistant_idx} dt={time.monotonic()-t0:.1f}s err={e}", flush=True)
@@ -533,7 +731,7 @@ def make_handler(
             finish = ""
             ntools = 0
             pre_exit_tag = ""
-            extra_resp_headers: dict[str, str] = {}
+            extra_resp_headers: dict[str, str] = {"Content-Encoding": resp_ce} if resp_ce else {}
             try:
                 resp_obj = json.loads(resp_bytes.decode("utf-8"))
                 usage = resp_obj.get("usage") or {}
@@ -571,6 +769,7 @@ def make_handler(
                             headers=fwd_headers,
                             method="POST",
                         )
+                        nudge_applied = False
                         try:
                             with urllib.request.urlopen(nudge_req, timeout=timeout_s) as nresp:
                                 nbytes = nresp.read()
@@ -595,20 +794,26 @@ def make_handler(
                                     msg = nmsg
                                     ntools = len(n_tcs)
                                     extra_resp_headers["X-OpenLLMs-Proxy-Nudged"] = "1"
+                                    extra_resp_headers.pop("Content-Encoding", None)
+                                    nudge_applied = True
                                     if n_tcs:
                                         cache.mark_pre_exit_resumed()
                                     pre_exit_tag = f" pre_exit_nudge={'resumed' if n_tcs else 'confirmed'}({','.join(assessment['reasons'])})"
                         except Exception as ne:
                             print(f"[proxy] pre_exit_nudge_warn cid={cid}: {ne}", flush=True)
+                        if not nudge_applied:
+                            cache.refund_pre_exit_nudge(cid)
 
                 if inject_rc and cid and assistant_idx >= 0:
                     saved_chars = cache.save(cid, assistant_idx, msg, loop_guard=loop_guard_on)
             except Exception as e:
                 print(f"[proxy] parse_warn cid={cid}: {e}", flush=True)
 
-            pt = usage.get("prompt_tokens", 0)
-            ct_tok = usage.get("completion_tokens", 0)
-            cached_tok = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+            safe_usage = usage if isinstance(usage, dict) else {}
+            pt = safe_usage.get("prompt_tokens", 0)
+            ct_tok = safe_usage.get("completion_tokens", 0)
+            ptd = safe_usage.get("prompt_tokens_details")
+            cached_tok = ptd.get("cached_tokens", 0) if isinstance(ptd, dict) else 0
             comp_tag = (
                 f" wm={wm_idx} rc_wm={rc_wm_idx} epoch={int(epoch_adv)} comp_t={comp_tools} comp_rc={comp_rc} saved={saved_comp_chars}"
                 if compact_on

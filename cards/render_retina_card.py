@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import html as H
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -82,8 +83,26 @@ def _canonical_pillars_for(schema: str) -> tuple[str, ...]:
     return CANONICAL_INTELLIGENCE_PILLARS_V3 if schema == SCHEMA_VERSION_V3 else CANONICAL_INTELLIGENCE_PILLARS
 
 
-def validate_card_data(data: dict[str, Any]) -> list[str]:
+def _check_dict_list(items: Any, name: str, errs: list[str], *, min_len: int | None = None, exact_len: int | None = None) -> None:
+    if not isinstance(items, list):
+        errs.append(f"{name} must be a list")
+        return
+    if exact_len is not None and len(items) != exact_len:
+        errs.append(f"{name} must contain exactly {exact_len} objects")
+    elif min_len is not None and len(items) < min_len:
+        errs.append(f"{name} must have at least {min_len} rows")
+    for idx, el in enumerate(items):
+        if not isinstance(el, dict):
+            errs.append(f"{name}[{idx}] must be an object")
+            continue
+        if "tone" in el and el["tone"] is not None and not isinstance(el["tone"], str):
+            errs.append(f"{name}[{idx}].tone must be a string or null")
+
+
+def validate_card_data(data: Any) -> list[str]:
     """Validate strict openllms-card/v2 or v3 apples-to-apples schema invariants."""
+    if not isinstance(data, dict):
+        return ["root JSON must be an object"]
     errs: list[str] = []
     schema = data.get("schema")
     if schema not in SUPPORTED_SCHEMAS:
@@ -97,9 +116,7 @@ def validate_card_data(data: dict[str, Any]) -> list[str]:
         for k in ("model", "rig", "wave", "engine_badge", "subtitle"):
             if not isinstance(hdr.get(k), str) or not hdr[k].strip():
                 errs.append(f"header.{k} must be a non-empty string")
-        pills = hdr.get("pills")
-        if not isinstance(pills, list) or len(pills) != 3:
-            errs.append("header.pills must contain exactly 3 pill objects ([hardware, parity, iq_summary])")
+        _check_dict_list(hdr.get("pills"), "header.pills", errs, exact_len=3)
 
     # Mandatory 4 top KPI cards
     kpis = data.get("top_kpis")
@@ -114,18 +131,18 @@ def validate_card_data(data: dict[str, Any]) -> list[str]:
                 for fld in ("value", "badge", "subline"):
                     if not isinstance(obj.get(fld), str) or not obj[fld].strip():
                         errs.append(f"top_kpis.{k}.{fld} must be a non-empty string")
+                if "tone" in obj and obj["tone"] is not None and not isinstance(obj["tone"], str):
+                    errs.append(f"top_kpis.{k}.tone must be a string or null")
 
     # Left column: SLO ladder, Prefill ladder, Solo c=1 5-workloads, Roofline
     speed = data.get("speed_column")
     if not isinstance(speed, dict):
         errs.append("missing 'speed_column' object")
     else:
-        slo_rows = speed.get("slo_ladder")
-        if not isinstance(slo_rows, list) or len(slo_rows) < 3:
-            errs.append("speed_column.slo_ladder must have at least 3 rows")
-        pf_rows = speed.get("prefill_ladder")
-        if not isinstance(pf_rows, list) or len(pf_rows) < 3:
-            errs.append("speed_column.prefill_ladder must have at least 3 rows")
+        _check_dict_list(speed.get("slo_ladder"), "speed_column.slo_ladder", errs, min_len=3)
+        _check_dict_list(speed.get("prefill_ladder"), "speed_column.prefill_ladder", errs, min_len=3)
+        if "roofline" in speed and speed["roofline"] is not None:
+            _check_dict_list(speed["roofline"], "speed_column.roofline", errs)
         solo = speed.get("solo_workloads")
         if not isinstance(solo, dict):
             errs.append("speed_column.solo_workloads must be a dict with keys JSON, CODE, AGENTIC, THINK, PROSE")
@@ -139,35 +156,38 @@ def validate_card_data(data: dict[str, Any]) -> list[str]:
     if not isinstance(intel, dict):
         errs.append("missing 'intelligence_column' object")
     else:
+        if "modes" in intel and intel["modes"] is not None:
+            _check_dict_list(intel["modes"], "intelligence_column.modes", errs)
         pillars = intel.get("pillars")
         if not isinstance(pillars, list):
             errs.append("intelligence_column.pillars must be a list of all 9 canonical pillars")
         else:
+            _check_dict_list(pillars, "intelligence_column.pillars", errs)
             by_name = {p.get("name"): p for p in pillars if isinstance(p, dict)}
             for req in _canonical_pillars_for(str(schema)):
                 if req not in by_name:
                     errs.append(f"intelligence_column.pillars missing mandatory pillar {req!r}")
                 else:
                     p = by_name[req]
-                    if not isinstance(p.get("pct"), (int, float)) or isinstance(p.get("pct"), bool):
+                    raw_pct = p.get("pct")
+                    if not isinstance(raw_pct, (int, float)) or isinstance(raw_pct, bool):
                         errs.append(f"pillar {req!r} missing numeric 'pct'")
-                    elif not (0.0 <= float(p["pct"]) <= 100.0):
-                        errs.append(f"pillar {req!r} pct out of [0, 100]: {p['pct']}")
+                    else:
+                        try:
+                            f_pct = float(raw_pct)
+                        except OverflowError:
+                            f_pct = float("inf")
+                        if not math.isfinite(f_pct) or not (0.0 <= f_pct <= 100.0):
+                            errs.append(f"pillar {req!r} pct out of finite [0, 100]: {raw_pct}")
 
     # Right column: 4 Engine wins + verification gate + 4 bottom badges
     eng = data.get("engine_column")
     if not isinstance(eng, dict):
         errs.append("missing 'engine_column' object")
     else:
-        wins = eng.get("kernel_wins")
-        if not isinstance(wins, list) or len(wins) != 4:
-            errs.append("engine_column.kernel_wins must have exactly 4 objects (2x2 grid)")
-        gates = eng.get("verification_gates")
-        if not isinstance(gates, list) or len(gates) < 4:
-            errs.append("engine_column.verification_gates must have at least 4 rows")
-        badges = eng.get("bottom_badges")
-        if not isinstance(badges, list) or len(badges) != 4:
-            errs.append("engine_column.bottom_badges must have exactly 4 objects")
+        _check_dict_list(eng.get("kernel_wins"), "engine_column.kernel_wins", errs, exact_len=4)
+        _check_dict_list(eng.get("verification_gates"), "engine_column.verification_gates", errs, min_len=4)
+        _check_dict_list(eng.get("bottom_badges"), "engine_column.bottom_badges", errs, exact_len=4)
 
     # Footer
     ftr = data.get("footer")
@@ -185,8 +205,8 @@ def _e(val: Any) -> str:
     return H.escape("" if val is None else str(val))
 
 
-def _pill_cls(tone: str) -> str:
-    t = (tone or "cyan").lower()
+def _pill_cls(tone: Any) -> str:
+    t = (tone if isinstance(tone, str) else "cyan").lower()
     return t if t in ("cyan", "green", "amber", "purple", "pink", "red") else "cyan"
 
 
@@ -299,7 +319,8 @@ def render_html(data: dict[str, Any]) -> str:
     bars_html = []
     for pname in _canonical_pillars_for(str(data.get("schema", SCHEMA_VERSION))):
         p = by_name[pname]
-        pct = max(0.0, min(100.0, float(p["pct"])))
+        pct_raw = float(p["pct"])
+        pct = max(0.0, min(100.0, pct_raw)) if math.isfinite(pct_raw) else 0.0
         pct_str = p.get("display_pct") or f"{pct:.2f}%"
         tag = p.get("tag", "")
         detail = p.get("detail", "")
@@ -427,10 +448,15 @@ def render_html(data: dict[str, Any]) -> str:
   .hpill.tone-green {{ border-color: rgba(52,211,153,0.42); }}
   .hpill.tone-amber {{ border-color: rgba(251,191,36,0.45); }}
   .hpill.tone-purple {{ border-color: rgba(167,139,250,0.42); }}
+  .hpill.tone-pink {{ border-color: rgba(244,114,182,0.42); }}
+  .hpill.tone-red {{ border-color: rgba(248,113,113,0.45); }}
   .hpill-v {{ font-size: 10.5px; font-weight: 800; font-family: ui-monospace, Consolas, monospace; color: #f1f5f9; }}
   .hpill.tone-cyan .hpill-v {{ color: #67e8f9; }}
   .hpill.tone-green .hpill-v {{ color: #6ee7b7; }}
   .hpill.tone-amber .hpill-v {{ color: #fcd34d; }}
+  .hpill.tone-purple .hpill-v {{ color: #c4b5fd; }}
+  .hpill.tone-pink .hpill-v {{ color: #f9a8d4; }}
+  .hpill.tone-red .hpill-v {{ color: #fca5a5; }}
   .hpill-l {{ font-size: 7.4px; color: #94a3b8; letter-spacing: 0.35px; margin-top: 1px; text-transform: uppercase; }}
 
   /* Top 4 KPIs */
@@ -444,6 +470,8 @@ def render_html(data: dict[str, Any]) -> str:
   .kpi.tone-cyan {{ border-color: rgba(56,189,248,0.38); }}
   .kpi.tone-purple {{ border-color: rgba(167,139,250,0.38); }}
   .kpi.tone-amber {{ border-color: rgba(251,191,36,0.42); }}
+  .kpi.tone-pink {{ border-color: rgba(244,114,182,0.4); }}
+  .kpi.tone-red {{ border-color: rgba(248,113,113,0.45); }}
   .kpi-top {{ display: flex; justify-content: space-between; align-items: center; gap: 4px; }}
   .kpi-title {{ font-size: 8px; font-weight: 700; letter-spacing: 0.5px; color: #94a3b8; }}
   .badge {{
@@ -454,6 +482,8 @@ def render_html(data: dict[str, Any]) -> str:
   .badge.tone-green {{ background: rgba(16,185,129,0.16); color: #6ee7b7; border-color: rgba(52,211,153,0.4); }}
   .badge.tone-amber {{ background: rgba(245,158,11,0.16); color: #fcd34d; border-color: rgba(251,191,36,0.4); }}
   .badge.tone-purple {{ background: rgba(139,92,246,0.16); color: #c4b5fd; border-color: rgba(167,139,250,0.4); }}
+  .badge.tone-pink {{ background: rgba(236,72,153,0.16); color: #f9a8d4; border-color: rgba(244,114,182,0.4); }}
+  .badge.tone-red {{ background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(248,113,113,0.45); }}
   .kpi-val {{
     font-size: 20px; font-weight: 800; line-height: 1.12;
     font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-variant-numeric: tabular-nums;
@@ -463,6 +493,8 @@ def render_html(data: dict[str, Any]) -> str:
   .kpi.tone-cyan .kpi-val {{ color: #67e8f9; }}
   .kpi.tone-purple .kpi-val {{ color: #c4b5fd; }}
   .kpi.tone-amber .kpi-val {{ color: #fcd34d; }}
+  .kpi.tone-pink .kpi-val {{ color: #f9a8d4; }}
+  .kpi.tone-red .kpi-val {{ color: #fca5a5; }}
   .kpi-unit {{ font-size: 11px; font-weight: 700; color: #cbd5e1; }}
   .kpi-sub {{ font-size: 8.1px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 
@@ -557,11 +589,15 @@ def render_html(data: dict[str, Any]) -> str:
   .mode-box.tone-green {{ border-color: rgba(52,211,153,0.34); }}
   .mode-box.tone-amber {{ border-color: rgba(251,191,36,0.34); }}
   .mode-box.tone-purple {{ border-color: rgba(167,139,250,0.34); }}
+  .mode-box.tone-pink {{ border-color: rgba(244,114,182,0.34); }}
+  .mode-box.tone-red {{ border-color: rgba(248,113,113,0.38); }}
   .mode-k {{ font-size: 6.9px; font-weight: 800; color: #94a3b8; letter-spacing: 0.3px; }}
   .mode-v {{ font-size: 10.6px; font-weight: 800; font-family: ui-monospace, Consolas, monospace; color: #67e8f9; margin-top: 1px; }}
   .mode-box.tone-green .mode-v {{ color: #6ee7b7; }}
   .mode-box.tone-amber .mode-v {{ color: #fcd34d; }}
   .mode-box.tone-purple .mode-v {{ color: #c4b5fd; }}
+  .mode-box.tone-pink .mode-v {{ color: #f9a8d4; }}
+  .mode-box.tone-red .mode-v {{ color: #fca5a5; }}
   .mode-s {{ font-size: 6.9px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
   .voxel-strip {{
     background: rgba(15,23,42,0.84); border: 1px solid rgba(52,211,153,0.24);
@@ -579,10 +615,14 @@ def render_html(data: dict[str, Any]) -> str:
   .win-box.tone-green {{ border-color: rgba(52,211,153,0.32); }}
   .win-box.tone-amber {{ border-color: rgba(251,191,36,0.32); }}
   .win-box.tone-purple {{ border-color: rgba(167,139,250,0.32); }}
+  .win-box.tone-pink {{ border-color: rgba(244,114,182,0.32); }}
+  .win-box.tone-red {{ border-color: rgba(248,113,113,0.36); }}
   .win-t {{ font-size: 7.5px; font-weight: 800; letter-spacing: 0.4px; color: #67e8f9; text-transform: uppercase; }}
   .win-box.tone-green .win-t {{ color: #6ee7b7; }}
   .win-box.tone-amber .win-t {{ color: #fcd34d; }}
   .win-box.tone-purple .win-t {{ color: #c4b5fd; }}
+  .win-box.tone-pink .win-t {{ color: #f9a8d4; }}
+  .win-box.tone-red .win-t {{ color: #fca5a5; }}
   .win-m {{ font-size: 10.6px; font-weight: 800; font-family: ui-monospace, Consolas, monospace; color: #f8fafc; }}
   .win-d {{ font-size: 7.3px; color: #94a3b8; line-height: 1.28; }}
 
@@ -597,6 +637,9 @@ def render_html(data: dict[str, Any]) -> str:
   .gate-v {{ font-family: ui-monospace, Consolas, monospace; font-weight: 800; color: #6ee7b7; white-space: nowrap; }}
   .gate-v.tone-cyan {{ color: #67e8f9; }}
   .gate-v.tone-amber {{ color: #fcd34d; }}
+  .gate-v.tone-purple {{ color: #c4b5fd; }}
+  .gate-v.tone-pink {{ color: #f9a8d4; }}
+  .gate-v.tone-red {{ color: #fca5a5; }}
   .plat-note {{ font-size: 7.5px; color: #94a3b8; line-height: 1.32; }}
 
   /* Right Column: 4 Bottom Badges */
@@ -608,10 +651,14 @@ def render_html(data: dict[str, Any]) -> str:
   .bbadge.tone-green {{ border-color: rgba(52,211,153,0.4); }}
   .bbadge.tone-amber {{ border-color: rgba(251,191,36,0.4); }}
   .bbadge.tone-purple {{ border-color: rgba(167,139,250,0.4); }}
+  .bbadge.tone-pink {{ border-color: rgba(244,114,182,0.4); }}
+  .bbadge.tone-red {{ border-color: rgba(248,113,113,0.45); }}
   .bb-v {{ font-size: 11px; font-weight: 800; font-family: ui-monospace, Consolas, monospace; color: #67e8f9; }}
   .bbadge.tone-green .bb-v {{ color: #6ee7b7; }}
   .bbadge.tone-amber .bb-v {{ color: #fcd34d; }}
   .bbadge.tone-purple .bb-v {{ color: #c4b5fd; }}
+  .bbadge.tone-pink .bb-v {{ color: #f9a8d4; }}
+  .bbadge.tone-red .bb-v {{ color: #fca5a5; }}
   .bb-l {{ font-size: 6.7px; font-weight: 700; color: #94a3b8; letter-spacing: 0.35px; margin-top: 1px; text-transform: uppercase; }}
 
   /* Footer */
@@ -697,8 +744,17 @@ def optimize_png_under_1mb(png_path: Path, max_bytes: int = 980_000) -> int:
         im = Image.open(png_path).convert("RGBA")
         # Fast adaptive palette quantization keeps razor-sharp typography at ~350-550 KiB
         q = im.convert("RGB").quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-        q.save(png_path, format="PNG", optimize=True)
-        return png_path.stat().st_size
+        tmp_path = png_path.with_suffix(".opt.tmp.png")
+        try:
+            q.save(tmp_path, format="PNG", optimize=True)
+            new_sz = tmp_path.stat().st_size
+            if new_sz < sz:
+                tmp_path.replace(png_path)
+                return new_sz
+            return sz
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
     except Exception:
         return sz
 
@@ -744,8 +800,12 @@ def main(argv: list[str] | None = None) -> int:
 
     html_str = render_html(data)
     if args.html_out:
-        Path(args.html_out).write_text(html_str, encoding="utf-8")
+        html_path = Path(args.html_out)
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_path.write_text(html_str, encoding="utf-8")
     if not args.out:
+        if args.html_out:
+            return 0
         print("Pass --out <file.png> (or --validate-only / --html-out)", file=sys.stderr)
         return 2
     render_png_from_html(html_str, Path(args.out))

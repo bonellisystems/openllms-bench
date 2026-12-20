@@ -2,7 +2,7 @@
 """OpenLLMs Intelligence Index v1 & v2 — Portable Multi-Machine IQ Standard Runner.
 
 Powered by UK AISI `inspect_ai` + `inspect_evals` (peer-reviewed community graders,
-zero Docker required, zero LLM judge required, $0 deterministic scoring, runs identically
+Docker sandbox by default for code execution, zero LLM judge required, $0 deterministic scoring, runs identically
 on macOS arm64 Mac Studio M5 Ultra and Linux aarch64 DGX Spark against any OpenAI /v1 server).
 
 Tiers:
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import multiprocessing
 import os
 import random
@@ -185,19 +186,36 @@ def _extract_text_from_content(content: Any) -> str:
     return ""
 
 
-def _sample_is_correct(sample: Any) -> bool:
+def _sample_score_fraction(sample: Any) -> float | None:
+    """Return numeric score in [0.0, 1.0] if scored, or None when unscored/errored."""
+    if getattr(sample, "error", None):
+        return None
     scores = getattr(sample, "scores", None) or {}
     if not scores:
-        return False
+        return None
     first = next(iter(scores.values()))
     val = getattr(first, "value", None)
     if isinstance(val, dict):
         for key in ("prompt_level_strict", "prompt_strict_acc", "final_acc", "inst_level_strict"):
             if key in val:
-                v = val[key]
-                return v in (1, 1.0, "C", True)
-        return False
-    return val in (1, 1.0, "C", True)
+                val = val[key]
+                break
+        else:
+            return None
+    if isinstance(val, bool):
+        return 1.0 if val else 0.0
+    if isinstance(val, (int, float)) and math.isfinite(val):
+        return max(0.0, min(1.0, float(val)))
+    if val == "C":
+        return 1.0
+    if val == "I":
+        return 0.0
+    return 0.0
+
+
+def _sample_is_correct(sample: Any) -> bool:
+    frac = _sample_score_fraction(sample)
+    return frac is not None and frac >= 1.0
 
 
 def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
@@ -207,28 +225,37 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
     reasoning_tok = 0
     total_tok = 0
     dsml_leaks = 0
+    dsml_leak_samples = 0
     empty_replies = 0
     truncations = 0
     token_limit_kills = 0
     aborted_unknown = 0
     sample_errors = 0
     n_samples = 0
+    n_scored = 0
     non_cut_n = 0
-    non_cut_ok = 0
+    non_cut_ok = 0.0
     cut_n = 0
-    cut_ok = 0
-    cat_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    cut_ok = 0.0
+    cat_stats: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
 
     if log.stats and getattr(log.stats, "model_usage", None):
         for usage in log.stats.model_usage.values():
-            prompt_tok += int(getattr(usage, "input_tokens", 0) or 0)
-            comp_tok += int(getattr(usage, "output_tokens", 0) or 0)
-            reasoning_tok += int(getattr(usage, "reasoning_tokens", 0) or 0)
-            total_tok += int(getattr(usage, "total_tokens", 0) or 0)
+            u_in = int(getattr(usage, "input_tokens", 0) or 0)
+            u_out = int(getattr(usage, "output_tokens", 0) or 0)
+            u_reas = int(getattr(usage, "reasoning_tokens", 0) or 0)
+            u_tot = int(getattr(usage, "total_tokens", 0) or 0)
+            if u_tot == 0:
+                u_tot = u_in + u_out
+            prompt_tok += u_in
+            comp_tok += u_out
+            reasoning_tok += u_reas
+            total_tok += u_tot
 
     for sample in log.samples or []:
         n_samples += 1
-        if getattr(sample, "error", None):
+        has_err = bool(getattr(sample, "error", None))
+        if has_err:
             sample_errors += 1
         out = getattr(sample, "output", None)
         choices = getattr(out, "choices", None) if out is not None else None
@@ -244,25 +271,25 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
         if is_lim_tok:
             token_limit_kills += 1
 
-        ok = _sample_is_correct(sample)
-        if is_sr_trunc or is_lim_tok:
-            cut_n += 1
-            if ok:
-                cut_ok += 1
-        else:
-            non_cut_n += 1
-            if ok:
-                non_cut_ok += 1
+        frac = _sample_score_fraction(sample)
+        if frac is not None:
+            n_scored += 1
+            if is_sr_trunc or is_lim_tok:
+                cut_n += 1
+                cut_ok += frac
+            else:
+                non_cut_n += 1
+                non_cut_ok += frac
 
-        meta = getattr(sample, "metadata", None) or {}
-        cat_key = meta.get("category_name") or meta.get("subject") or meta.get("category") or meta.get("task") or meta.get("domain")
-        if cat_key:
-            cs = cat_stats[str(cat_key)]
-            cs[0] += 1
-            if ok:
-                cs[1] += 1
+            meta = getattr(sample, "metadata", None) or {}
+            cat_key = meta.get("category_name") or meta.get("subject") or meta.get("category") or meta.get("task") or meta.get("domain")
+            if cat_key:
+                cs = cat_stats[str(cat_key)]
+                cs[0] += 1.0
+                cs[1] += frac
 
         # Check assistant messages for DSML leaks and empty replies
+        sample_leaked = False
         for msg in getattr(sample, "messages", None) or []:
             if getattr(msg, "role", None) != "assistant":
                 continue
@@ -270,23 +297,23 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
             tcs = getattr(msg, "tool_calls", None) or []
             if DSML_LEAK_RE.search(txt):
                 dsml_leaks += 1
+                sample_leaked = True
             if not txt.strip() and not tcs:
                 empty_replies += 1
-
-    if total_tok == 0:
-        total_tok = prompt_tok + comp_tok
+        if sample_leaked:
+            dsml_leak_samples += 1
 
     breakdown = {
-        k: {"n": v[0], "correct": v[1], "pct": round(100.0 * v[1] / v[0], 2)}
+        k: {"n": int(v[0]), "correct": round(v[1], 2), "pct": round(100.0 * v[1] / v[0], 2)}
         for k, v in sorted(cat_stats.items())
         if v[0] > 0
     }
     forensics = {
         "non_truncated_n": non_cut_n,
-        "non_truncated_correct": non_cut_ok,
+        "non_truncated_correct": round(non_cut_ok, 2),
         "non_truncated_pct": round(100.0 * non_cut_ok / non_cut_n, 2) if non_cut_n > 0 else None,
         "truncated_n": cut_n,
-        "truncated_correct": cut_ok,
+        "truncated_correct": round(cut_ok, 2),
         "server_truncations": truncations,
         "aborted_or_unknown_stops": aborted_unknown,
         "harness_token_limit_kills": token_limit_kills,
@@ -294,12 +321,14 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
 
     return {
         "n_samples": n_samples,
+        "n_scored": n_scored,
         "sample_errors": sample_errors,
         "prompt_tokens": prompt_tok,
         "completion_tokens": comp_tok,
         "reasoning_tokens": reasoning_tok,
         "total_tokens": total_tok,
         "dsml_leaks": dsml_leaks,
+        "dsml_leak_samples": dsml_leak_samples,
         "empty_replies": empty_replies,
         "truncations": truncations,
         "aborted_unknown": aborted_unknown,
@@ -319,6 +348,11 @@ def _scale_metric(key: str, val: float) -> float:
     return round(fval, 2)
 
 
+def _is_stderr_metric_key(key: str) -> bool:
+    lk = key.lower()
+    return lk == "stderr" or lk.endswith("_stderr") or lk.endswith(".stderr")
+
+
 def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | None, float | None, dict[str, Any]]:
     """Extract primary accuracy (0-100), stderr (0-100), and raw metric map from EvalLog."""
     all_metrics: dict[str, float] = {}
@@ -326,7 +360,7 @@ def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | 
         for sc in log.results.scores:
             for k, m in (sc.metrics or {}).items():
                 val = getattr(m, "value", None)
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
                     scaled = _scale_metric(k, val)
                     if k not in all_metrics:
                         all_metrics[k] = scaled
@@ -334,12 +368,14 @@ def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | 
 
     acc = None
     for pk in preferred_keys:
-        if pk in all_metrics:
+        if pk in all_metrics and not _is_stderr_metric_key(pk):
             acc = all_metrics[pk]
             break
     if acc is None and all_metrics:
-        first_k = next(iter(all_metrics))
-        acc = all_metrics[first_k]
+        for k, v in all_metrics.items():
+            if not _is_stderr_metric_key(k):
+                acc = v
+                break
 
     se = None
     for sk in ("stderr", "final_stderr", "all2", "prompt_strict_stderr"):
@@ -352,6 +388,7 @@ def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | 
 def _summarize_suite(
     benchmark_rows: list[dict[str, Any]],
     expected_pillars: list[str],
+    expected_components: dict[str, list[str]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], float | None, str, list[str]]:
     """Aggregate pillar scores and enforce completeness gating on composite_index."""
     pillar_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -361,30 +398,38 @@ def _summarize_suite(
         bid = r["id"]
         if r.get("status") != "success":
             incomplete_reasons.append(f"{bid}: status={r.get('status')}")
-        if r.get("score_pct") is None:
-            incomplete_reasons.append(f"{bid}: missing score_pct")
+        sp = r.get("score_pct")
+        score_ok = isinstance(sp, (int, float)) and not isinstance(sp, bool) and math.isfinite(sp)
+        if not score_ok:
+            incomplete_reasons.append(f"{bid}: invalid/missing score_pct")
         if int(r.get("sample_errors") or 0) > 0:
             incomplete_reasons.append(f"{bid}: sample_errors={r['sample_errors']}")
         if int(r.get("n_scored") or 0) < int(r.get("n_target") or 0):
             incomplete_reasons.append(f"{bid}: scored {r.get('n_scored')}/{r.get('n_target')}")
-        if r.get("score_pct") is not None:
+        if score_ok and int(r.get("n_scored") or 0) > 0:
             pillar_buckets[r["pillar_group"]].append(r)
 
     pillars: dict[str, dict[str, Any]] = {}
     pillar_scores: list[float] = []
     for pg, rows in pillar_buckets.items():
-        tot_n = sum(r["n_scored"] or r["n_target"] for r in rows)
-        w_score = (
-            sum((r["score_pct"] or 0.0) * (r["n_scored"] or r["n_target"]) for r in rows) / tot_n
-            if tot_n > 0
-            else 0.0
-        )
-        w_score = round(w_score, 2)
+        tot_n = sum(int(r["n_scored"]) for r in rows)
+        if tot_n <= 0:
+            incomplete_reasons.append(f"{pg}: zero scored samples")
+            continue
+        w_score = round(sum(float(r["score_pct"]) * int(r["n_scored"]) for r in rows) / tot_n, 2)
+        if not math.isfinite(w_score):
+            incomplete_reasons.append(f"{pg}: non-finite score")
+            continue
+        present_ids = {r["id"] for r in rows}
+        if expected_components and pg in expected_components:
+            missing_c = sorted(set(expected_components[pg]) - present_ids)
+            for mc in missing_c:
+                incomplete_reasons.append(f"missing component in {pg}: {mc}")
         pillars[pg] = {
             "pillar": rows[0]["pillar"],
             "score_pct": w_score,
             "n": tot_n,
-            "wall_clock_s": round(max(r["wall_clock_s"] for r in rows), 2),
+            "wall_clock_s": round(sum(float(r["wall_clock_s"]) for r in rows), 2),
             "components": [r["id"] for r in rows],
         }
         pillar_scores.append(w_score)
@@ -553,15 +598,20 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
     from inspect_evals.ifeval import ifeval
     from inspect_evals.mmlu_pro import mmlu_pro
 
-    # 2. APPS Competition (fixed 30, sandbox=local; high output token_limit so --thinking-reserve answers aren't wiped)
-    apps_full = apps(
-        temperature=args.temperature if args.temperature is not None else 1.0,
-        level="competition",
-        token_limit=args.apps_token_limit,
-    )
+    # 2. APPS Competition (fixed 30, Docker sandbox by default; high output token_limit so thinking answers aren't wiped)
+    apps_kwargs: dict[str, Any] = {
+        "level": "competition",
+        "token_limit": args.apps_token_limit,
+    }
+    if args.temperature is not None:
+        apps_kwargs["temperature"] = args.temperature
+    apps_full = apps(**apps_kwargs)
     apps_sub = _fixed_subset(list(apps_full.dataset), target_n=args.apps_n, seed=FIXED_SEED)
     apps_sliced = slice_task(apps_full, apps_sub, f"apps_comp_{len(apps_sub)}")
-    apps_sliced.sandbox = SandboxEnvironmentSpec(code_sandbox)
+    if code_sandbox == "docker" and apps_full.sandbox and getattr(apps_full.sandbox, "type", None) == "docker":
+        apps_sliced.sandbox = apps_full.sandbox
+    else:
+        apps_sliced.sandbox = SandboxEnvironmentSpec(code_sandbox)
     specs.append({
         "id": "apps_competition",
         "pillar": "Hard Coding",
@@ -761,12 +811,17 @@ def main() -> int:
     from inspect_ai.log import read_eval_log
     from inspect_ai.model import GenerateConfig, get_model
 
-    specs = _build_tasks(args.tier, args)
+    full_tier_specs = _build_tasks(args.tier, args)
+    expected_pillars = sorted({s.get("pillar_group") or s["id"] for s in full_tier_specs})
+    expected_components: dict[str, list[str]] = defaultdict(list)
+    for s in full_tier_specs:
+        expected_components[s.get("pillar_group") or s["id"]].append(s["id"])
+    specs = full_tier_specs
     if args.only:
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
-        specs = [s for s in specs if s["id"] in wanted]
+        specs = [s for s in full_tier_specs if s["id"] in wanted]
         if not specs:
-            print(f"ERROR: --only matched no tasks from {[s['id'] for s in _build_tasks(args.tier, args)]}", file=sys.stderr)
+            print(f"ERROR: --only matched no tasks from {[s['id'] for s in full_tier_specs]}", file=sys.stderr)
             return 2
 
     if args.dry_run:
@@ -794,11 +849,12 @@ def main() -> int:
     started_ts_list: list[datetime] = []
     finished_ts_list: list[datetime] = []
 
-    def record_result(spec: dict[str, Any], log: Any, wall_s: float) -> None:
+    def record_result(spec: dict[str, Any], log: Any, wall_s: float, *, pipelined: bool = False) -> None:
         bid = spec["id"]
         acc, se, raw_metrics = _primary_metric(log, spec["preferred_metrics"])
         tel = _inspect_log_telemetry(log)
         task_wall = wall_s
+        has_own_timing = False
         if getattr(log, "stats", None) and getattr(log.stats, "started_at", None) and getattr(log.stats, "completed_at", None):
             try:
                 t_a = datetime.fromisoformat(str(log.stats.started_at))
@@ -808,9 +864,15 @@ def main() -> int:
                 delta = (t_b - t_a).total_seconds()
                 if delta > 0:
                     task_wall = round(delta, 2)
+                    has_own_timing = True
             except Exception:
                 pass
-        agg_tps = round(tel["completion_tokens"] / task_wall, 1) if task_wall > 0 else 0.0
+        agg_tps = (
+            round(tel["completion_tokens"] / task_wall, 1)
+            if task_wall > 0 and (not pipelined or has_own_timing)
+            else None
+        )
+        n_scored = tel["n_scored"]
         row = {
             "id": bid,
             "pillar": spec["pillar"],
@@ -818,7 +880,8 @@ def main() -> int:
             "name": spec["name"],
             "status": str(log.status),
             "n_target": spec["n_target"],
-            "n_scored": tel["n_samples"],
+            "n_scored": n_scored,
+            "n_samples": tel["n_samples"],
             "score_pct": acc,
             "stderr_pct": se,
             "wall_clock_s": task_wall,
@@ -829,6 +892,7 @@ def main() -> int:
             "avg_completion_tokens": round(tel["completion_tokens"] / max(tel["n_samples"], 1), 1),
             "total_tokens": tel["total_tokens"],
             "dsml_leaks": tel["dsml_leaks"],
+            "dsml_leak_samples": tel["dsml_leak_samples"],
             "empty_replies": tel["empty_replies"],
             "truncations": tel["truncations"],
             "token_limit_kills": tel["token_limit_kills"],
@@ -842,9 +906,10 @@ def main() -> int:
         forensics_by_id[bid] = tel["forensics"]
         results_by_id[bid] = row
         benchmark_rows.append(row)
+        tps_s = f"{agg_tps:.1f} comp tok/s" if agg_tps is not None else "n/a tok/s"
         print(
             f"<<< [{bid}] status={row['status']} score={acc}% (±{se}%) | "
-            f"wall={task_wall:.1f}s ({agg_tps:.1f} comp tok/s) | "
+            f"wall={task_wall:.1f}s ({tps_s}) | "
             f"tok={tel['total_tokens']:,} | leaks={tel['dsml_leaks']} empty={tel['empty_replies']} "
             f"cut={tel['truncations']} lim={tel['token_limit_kills']}",
             flush=True,
@@ -860,45 +925,81 @@ def main() -> int:
         if not eval_files:
             print(f"ERROR: No .eval files found in {eval_dir}", file=sys.stderr)
             return 2
-        by_ds: dict[str, Any] = {}
+        candidates_by_ds: dict[str, list[tuple[float, Any]]] = defaultdict(list)
         for ef in eval_files:
             lg = read_eval_log(str(ef))
             ds_name = str(getattr(getattr(lg.eval, "dataset", None), "name", "") or "")
-            by_ds[ds_name] = lg
-        ds_matchers = {
-            "humaneval_rush": lambda d: "humaneval" in d.lower(),
-            "apps_competition": lambda d: d.startswith("apps_comp"),
-            "aime2025": lambda d: "aime25" in d.lower(),
-            "aime2026": lambda d: "aime26" in d.lower(),
-            "gpqa_diamond": lambda d: "canary" in d.lower() or "gpqa" in d.lower(),
-            "mmlu_pro": lambda d: "mmlu_pro" in d.lower(),
-            "bfcl_smoke": lambda d: "bfcl" in d.lower(),
-            "bfcl_v3": lambda d: "bfcl" in d.lower(),
-            "ifeval": lambda d: "ifeval" in d.lower(),
-            "bbeh_extra_hard": lambda d: "bbeh" in d.lower(),
-            "livebench": lambda d: "livebench" in d.lower(),
-            "musr_murder_mysteries": lambda d: "musr_murder" in d.lower(),
-            "musr_object_placements": lambda d: "musr_object" in d.lower(),
-            "musr_team_allocation": lambda d: "musr_team" in d.lower(),
-        }
+            candidates_by_ds[ds_name].append((ef.stat().st_mtime, lg))
+
+        def _ds_matches(bid: str, dn: str, n_target: int, lg: Any) -> bool:
+            low = dn.lower()
+            n_samp = len(getattr(lg, "samples", None) or [])
+            if bid == "humaneval_rush":
+                return "humaneval" in low
+            if bid == "apps_competition":
+                return low.startswith("apps_comp")
+            if bid == "aime2025":
+                return "aime25" in low or "aime2025" in low
+            if bid == "aime2026":
+                return "aime26" in low or "aime2026" in low
+            if bid == "gpqa_diamond":
+                return "gpqa" in low
+            if bid == "mmlu_pro":
+                return low.startswith("mmlu_pro")
+            if bid == "bfcl_smoke":
+                return low == "bfcl_smoke_64" or ("bfcl" in low and n_samp == n_target)
+            if bid == "bfcl_v3":
+                return low.startswith("bfcl_v3") or ("bfcl" in low and "smoke" not in low and n_samp == n_target)
+            if bid == "ifeval":
+                return low.startswith("ifeval")
+            if bid == "bbeh_extra_hard":
+                return low.startswith("bbeh")
+            if bid == "livebench":
+                return low.startswith("livebench")
+            if bid == "musr_murder_mysteries":
+                return low.startswith("musr_murder")
+            if bid == "musr_object_placements":
+                return low.startswith("musr_object")
+            if bid == "musr_team_allocation":
+                return low.startswith("musr_team")
+            return False
+
         print(f"=== Reparsing {len(eval_files)} saved inspect .eval logs from {eval_dir} ===", flush=True)
         for spec in specs:
-            matcher = ds_matchers.get(spec["id"])
-            matched = [lg for dn, lg in by_ds.items() if matcher and matcher(dn)]
+            matched: list[tuple[bool, float, Any]] = []
+            for dn, items_lg in candidates_by_ds.items():
+                for mtime, lg in items_lg:
+                    if _ds_matches(spec["id"], dn, spec["n_target"], lg):
+                        matched.append((str(lg.status) == "success", mtime, lg))
             if not matched:
-                print(f"ERROR: Missing .eval log for {spec['id']} (available: {sorted(by_ds.keys())})", file=sys.stderr)
+                print(f"ERROR: Missing .eval log for {spec['id']} (available: {sorted(candidates_by_ds.keys())})", file=sys.stderr)
                 return 2
-            record_result(spec, matched[-1], 0.0)
+            matched.sort(key=lambda t: (t[0], t[1]))
+            record_result(spec, matched[-1][2], 0.0)
         if started_ts_list and finished_ts_list:
             t_min = min(started_ts_list)
             t_max = max(finished_ts_list)
             started_iso = t_min.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             finished_iso = t_max.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            total_wall = round((t_max - t_min).total_seconds(), 2)
+            # Merge overlapping intervals so idle gaps between separate runs are excluded.
+            intervals = sorted(zip(started_ts_list, finished_ts_list), key=lambda pair: pair[0])
+            merged_s = 0.0
+            cur_a, cur_b = intervals[0]
+            for a, b in intervals[1:]:
+                if a <= cur_b:
+                    if b > cur_b:
+                        cur_b = b
+                else:
+                    merged_s += max(0.0, (cur_b - cur_a).total_seconds())
+                    cur_a, cur_b = a, b
+            merged_s += max(0.0, (cur_b - cur_a).total_seconds())
+            total_wall = round(merged_s, 2)
         else:
             finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             total_wall = round(sum(r["wall_clock_s"] for r in benchmark_rows), 2)
     else:
+        if args.sandbox == "docker":
+            os.environ.pop("INSPECT_EVAL_SANDBOX", None)
         base_url = args.url.rstrip("/")
         if not base_url.endswith("/v1"):
             base_url = base_url + "/v1"
@@ -1000,35 +1101,43 @@ def main() -> int:
                     flush=True,
                 )
                 t0 = time.monotonic()
-                logs = inspect_eval(
-                    [s["task"] for s in other_specs],
-                    model=model_obj,
-                    display="none",
-                    log_dir=str(log_dir),
-                    max_tasks=len(other_specs),
-                    max_samples=args.concurrency,
-                    max_connections=args.concurrency,
-                    max_sandboxes=min(args.concurrency, 64),
-                    epochs=1,
-                    fail_on_error=False,
-                    retry_on_error=1,
-                )
+                stage_kwargs: dict[str, Any] = {
+                    "model": model_obj,
+                    "display": "none",
+                    "log_dir": str(log_dir),
+                    "max_tasks": len(other_specs),
+                    "max_samples": args.concurrency,
+                    "max_connections": args.concurrency,
+                    "max_sandboxes": min(args.concurrency, 64),
+                    "epochs": 1,
+                    "fail_on_error": False,
+                    "retry_on_error": 1,
+                }
+                if any(s["sandbox"] for s in other_specs):
+                    stage_kwargs["sandbox"] = args.sandbox
+                logs = inspect_eval([s["task"] for s in other_specs], **stage_kwargs)
                 stage_wall = round(time.monotonic() - t0, 2)
-                for spec, log in zip(other_specs, logs):
-                    record_result(spec, log, stage_wall)
+                for spec, log in zip(other_specs, logs, strict=True):
+                    record_result(spec, log, stage_wall, pipelined=True)
 
         total_wall = round(time.monotonic() - suite_t0, 2)
         finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Compute pillar-level scores and gate composite_index on full suite completeness
-    expected_pillars = sorted({s.get("pillar_group") or s["id"] for s in specs})
-    pillars, composite, suite_status, incomplete_reasons = _summarize_suite(benchmark_rows, expected_pillars)
+    # Compute pillar-level scores and gate composite_index on FULL tier completeness (never --only!)
+    pillars, composite, suite_status, incomplete_reasons = _summarize_suite(
+        benchmark_rows, expected_pillars, expected_components=expected_components
+    )
+    if args.only:
+        suite_status = "partial"
+        composite = None
+        incomplete_reasons.insert(0, f"partial: --only filter applied ({args.only})")
     tot_samples = sum(r["n_scored"] for r in benchmark_rows)
     tot_prompt = sum(r["prompt_tokens"] for r in benchmark_rows)
     tot_comp = sum(r["completion_tokens"] for r in benchmark_rows)
     tot_reas = sum(r["reasoning_tokens"] for r in benchmark_rows)
     tot_tokens = sum(r["total_tokens"] for r in benchmark_rows)
     tot_leaks = sum(r["dsml_leaks"] for r in benchmark_rows)
+    tot_leak_samples = sum(r["dsml_leak_samples"] for r in benchmark_rows)
     tot_empty = sum(r["empty_replies"] for r in benchmark_rows)
     tot_trunc = sum(r["truncations"] for r in benchmark_rows)
     tot_lim = sum(r["token_limit_kills"] for r in benchmark_rows)
@@ -1061,19 +1170,23 @@ def main() -> int:
         "engine": args.engine or "local-openai",
         "effort": args.effort,
         "harness": f"inspect_ai {ia_ver} + inspect_evals {ie_ver}",
-        "serving_config": {
-            "concurrency": args.concurrency,
-            "temperature": args.temperature if args.temperature is not None else "server-default",
-            "top_p": args.top_p if args.top_p is not None else "server-default",
-            "max_tokens": args.max_tokens,
-            "timeout_s": args.timeout,
-            "stream": not args.no_stream,
-            "stream_idle_timeout_s": args.stream_idle_timeout if not args.no_stream else None,
-            "effort_requested": args.effort,
-            "effort_sent": effort_sent,
-            "sandbox": args.sandbox,
-            "pipelined": (not args.serial) and len([s for s in specs if not s.get("is_rush")]) > 1,
-        },
+        "serving_config": (
+            {"source": "from_eval_dir", "sandbox": None}
+            if args.from_eval_dir
+            else {
+                "concurrency": args.concurrency,
+                "temperature": args.temperature if args.temperature is not None else "server-default",
+                "top_p": args.top_p if args.top_p is not None else "server-default",
+                "max_tokens": args.max_tokens,
+                "timeout_s": args.timeout,
+                "stream": not args.no_stream,
+                "stream_idle_timeout_s": args.stream_idle_timeout if not args.no_stream else None,
+                "effort_requested": args.effort,
+                "effort_sent": effort_sent,
+                "sandbox": args.sandbox,
+                "pipelined": (not args.serial) and len([s for s in specs if not s.get("is_rush")]) > 1,
+            }
+        ),
         "summary": {
             "suite_status": suite_status,
             "incomplete_reasons": incomplete_reasons,
@@ -1092,7 +1205,8 @@ def main() -> int:
             "avg_completion_tokens": round(tot_comp / max(tot_samples, 1), 1),
             "total_tokens": tot_tokens,
             "dsml_leaks": tot_leaks,
-            "dsml_leak_rate_pct": round(100.0 * tot_leaks / max(tot_samples, 1), 3),
+            "dsml_leak_samples": tot_leak_samples,
+            "dsml_leak_rate_pct": round(100.0 * tot_leak_samples / max(tot_samples, 1), 3),
             "empty_replies": tot_empty,
             "truncations": tot_trunc,
             "token_limit_kills": tot_lim,

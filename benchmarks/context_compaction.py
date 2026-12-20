@@ -37,7 +37,24 @@ _ERROR_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_PATH_RE = re.compile(r"(?:[A-Za-z0-9_./-]+\.(?:py|c|cu|cuh|h|hpp|cpp|rs|go|js|ts|sh|md|txt|json|toml|diff|patch))")
+_FALSE_POSITIVE_ZERO_RE = re.compile(r"\b0\s+(?:failed|errors?|failures?|mismatches?)\b", re.IGNORECASE)
+
+
 _EXIT_CODE_RE = re.compile(r"(?:['\"]?exit_code['\"]?\s*[:=]\s*(-?\d+)|\brc\s*=\s*(-?\d+)|\bexit(?:ed)?(?:\s+with)?\s+(?:code\s+)?(-?\d+))", re.IGNORECASE)
+
+
+def _parse_bool_flag(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return None
 
 
 @dataclass(frozen=True)
@@ -86,14 +103,16 @@ class CompactionConfig:
             "max_failure_tool_chars",
             "evidence_pin_max_chars",
         ):
-            if name in override and override[name] is not None:
+            if name in override and override[name] is not None and not isinstance(override[name], bool):
                 try:
                     kw[name] = max(0, int(override[name]))
                 except (TypeError, ValueError):
                     pass
         for bname in ("compact_old_reasoning", "enable_evidence_pin"):
             if bname in override and override[bname] is not None:
-                kw[bname] = bool(override[bname])
+                parsed = _parse_bool_flag(override[bname])
+                if parsed is not None:
+                    kw[bname] = parsed
         return cls(**kw)
 
 
@@ -265,10 +284,10 @@ def _extract_structured_tool_fields(raw_text: str) -> tuple[str | None, str, str
         ec = parsed.get("exit_code")
         if ec is None:
             ec = parsed.get("returncode")
-        ec_str = str(ec) if ec is not None else None
+        ec_str = str(ec) if ec is not None and not isinstance(ec, bool) else None
         stdout = str(parsed.get("stdout") or parsed.get("output") or parsed.get("result") or "")
         stderr = str(parsed.get("stderr") or parsed.get("error") or "")
-        if stdout or stderr:
+        if stdout or stderr or ec_str is not None:
             return ec_str, stdout, stderr
 
     m = _EXIT_CODE_RE.search(raw_text)
@@ -277,9 +296,12 @@ def _extract_structured_tool_fields(raw_text: str) -> tuple[str | None, str, str
 
 
 def _trim_line(line: str, max_chars: int) -> str:
-    if len(line) <= max_chars:
+    limit = max(0, max_chars)
+    if len(line) <= limit:
         return line
-    half = max(20, (max_chars - 24) // 2)
+    if limit <= 32:
+        return line[:limit]
+    half = max(1, (limit - 24) // 2)
     return f"{line[:half]} ...[{len(line) - 2 * half} chars]... {line[-half:]}"
 
 
@@ -287,12 +309,15 @@ def _tool_output_has_failure(raw_text: str) -> bool:
     """Return True if a tool output contains a non-zero exit code, stderr, or error/failure signature."""
     if not raw_text:
         return False
-    ec_str, _, stderr = _extract_structured_tool_fields(raw_text)
+    ec_str, body, stderr = _extract_structured_tool_fields(raw_text)
     if ec_str is not None and ec_str != "0":
         return True
     if stderr and stderr.strip():
         return True
-    return bool(_ERROR_LINE_RE.search(raw_text))
+    if ec_str == "0":
+        return False
+    scrubbed = _FALSE_POSITIVE_ZERO_RE.sub("", body)
+    return bool(_ERROR_LINE_RE.search(scrubbed))
 
 
 def compact_tool_output_text(
@@ -362,15 +387,15 @@ def compact_tool_output_text(
 
     compacted = "\n".join(out_parts)
     max_comp = max(cfg.max_compacted_chars, cfg.max_failure_tool_chars) if preserve_failure_detail else cfg.max_compacted_chars
-    if len(compacted) > max_comp:
+    if len(compacted) > max_comp and max_comp > 0:
         # Ensure huge single-line dumps still stay strictly bounded
-        keep_head = max_comp // 2
-        keep_tail = max_comp - keep_head - 64
-        compacted = (
-            compacted[:keep_head]
-            + f"\n[... truncated {len(compacted) - keep_head - keep_tail} chars ...]\n"
-            + compacted[-max(64, keep_tail) :]
-        )
+        keep_head = max(0, max_comp // 2)
+        keep_tail = max(0, max_comp - keep_head - 64)
+        marker = f"\n[... truncated {max(0, len(compacted) - keep_head - keep_tail)} chars ...]\n"
+        if keep_tail > 0:
+            compacted = compacted[:keep_head] + marker + compacted[-keep_tail:]
+        else:
+            compacted = compacted[:max_comp]
     return compacted if len(compacted) < len(raw_text) else raw_text
 
 
@@ -386,16 +411,18 @@ def detect_retry_loop(
         if not isinstance(m, dict) or m.get("role") != "tool":
             continue
         txt = _content_to_text(m.get("content"))
-        ec_str, _, stderr = _extract_structured_tool_fields(txt)
-        err_hit = _ERROR_LINE_RE.search(txt)
-        if (ec_str is not None and ec_str != "0") or err_hit or stderr:
+        if _tool_output_has_failure(txt):
+            ec_str, body, stderr = _extract_structured_tool_fields(txt)
             sig_line = ""
-            for ln in (stderr or txt).splitlines():
-                if _ERROR_LINE_RE.search(ln):
+            for ln in (stderr or body).splitlines():
+                if _ERROR_LINE_RE.search(_FALSE_POSITIVE_ZERO_RE.sub("", ln)):
                     sig_line = ln.strip()[:120]
                     break
-            sig = f"ec={ec_str or '?'}|{sig_line or txt[:120]}"
+            sig = f"ec={ec_str or '?'}|{sig_line or (stderr or body).strip()[:120]}"
             recent_sigs.append(sig)
+        else:
+            # A subsequent clean passing tool output breaks the active failure retry streak.
+            recent_sigs.clear()
 
     if len(recent_sigs) < threshold:
         return {"detected": False, "repeat_count": 0, "signature": ""}
@@ -421,6 +448,10 @@ def verify_tool_call_integrity(
 
     seen_tc_ids: set[str] = set()
     for idx, (o, c) in enumerate(zip(original, compacted)):
+        if not isinstance(o, dict) or not isinstance(c, dict):
+            if o != c:
+                issues.append(f"idx {idx}: non-dict message changed")
+            continue
         if o.get("role") != c.get("role"):
             issues.append(f"idx {idx}: role changed {o.get('role')!r} -> {c.get('role')!r}")
         if o.get("role") in ("system", "developer") and o.get("content") != c.get("content"):
@@ -437,7 +468,7 @@ def verify_tool_call_integrity(
             if isinstance(tid, str) and tid:
                 seen_tc_ids.add(tid)
         if c.get("role") == "tool" and c.get("tool_call_id"):
-            if seen_tc_ids and c["tool_call_id"] not in seen_tc_ids:
+            if not seen_tc_ids or c["tool_call_id"] not in seen_tc_ids:
                 issues.append(f"idx {idx}: orphaned tool_call_id {c['tool_call_id']!r}")
     return issues
 
@@ -448,7 +479,7 @@ def _apply_compaction_up_to(
     cfg: CompactionConfig,
     *,
     reasoning_watermark_idx: int | None = None,
-) -> tuple[list[dict[str, Any]], int, int, int]:
+) -> tuple[list[dict[str, Any]], int, int, int, bool]:
     """Deterministically compact messages without mutating inputs.
 
     - Tool outputs & L3 Evidence Pin compact strictly for `idx < watermark_idx`
@@ -462,6 +493,7 @@ def _apply_compaction_up_to(
     tools_compacted = 0
     rc_compacted = 0
     chars_saved = 0
+    pin_attached = False
     rc_wm = watermark_idx if reasoning_watermark_idx is None else max(watermark_idx, reasoning_watermark_idx)
 
     first_user_idx = next(
@@ -536,10 +568,19 @@ def _apply_compaction_up_to(
                 # across turns until the next epoch rollover (preserving >=97% KV-cache hit rate and 1-to-1 tool_call_id).
                 if evidence_pin_block and idx == last_tool_before_wm:
                     cur_c = mc.get("content")
-                    if isinstance(cur_c, str):
-                        mc["content"] = (cur_c + "\n\n" + evidence_pin_block) if cur_c else evidence_pin_block
+                    if cur_c is None:
+                        mc["content"] = evidence_pin_block
+                        chars_saved -= len(evidence_pin_block)
+                        pin_attached = True
+                    elif isinstance(cur_c, str):
+                        sep = "\n\n" if cur_c else ""
+                        mc["content"] = cur_c + sep + evidence_pin_block
+                        chars_saved -= len(sep) + len(evidence_pin_block)
+                        pin_attached = True
                     elif isinstance(cur_c, list):
                         mc["content"] = [*cur_c, {"type": "text", "text": evidence_pin_block}]
+                        chars_saved -= len(evidence_pin_block)
+                        pin_attached = True
             elif idx < rc_wm and role == "assistant" and cfg.compact_old_reasoning:
                 for rk in ("reasoning_content", "reasoning"):
                     rv = mc.get(rk)
@@ -548,7 +589,7 @@ def _apply_compaction_up_to(
                         mc.pop(rk, None)
                         rc_compacted += 1
         out.append(mc)
-    return out, tools_compacted, rc_compacted, chars_saved
+    return out, tools_compacted, rc_compacted, chars_saved, pin_attached
 
 
 def _compute_reasoning_cutoff(messages: list[dict[str, Any]], tool_wm: int, cfg: CompactionConfig) -> int:
@@ -610,11 +651,11 @@ def compact_messages(
             reasoning_watermark_idx=0,
         )
 
-    out, t_comp, rc_comp, saved = _apply_compaction_up_to(messages, wm, c, reasoning_watermark_idx=rc_wm)
+    out, t_comp, rc_comp, saved, pin_attached = _apply_compaction_up_to(messages, wm, c, reasoning_watermark_idx=rc_wm)
     est_after = estimate_messages_tokens(out, tools=tools)
     return CompactionResult(
         messages=out,
-        compacted=(t_comp > 0 or rc_comp > 0),
+        compacted=(t_comp > 0 or rc_comp > 0 or pin_attached),
         epoch_advanced=True,
         watermark_idx=wm,
         est_tokens_before=est_before,
@@ -651,6 +692,10 @@ class CompactionTracker:
             "retry_loops_flagged": 0,
         }
 
+    def snapshot_stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self.stats)
+
     def get_watermark(self, cid: str) -> int:
         with self._lock:
             return self._watermarks.get(cid, 0)
@@ -681,6 +726,7 @@ class CompactionTracker:
         max_safe_rc_wm = _compute_reasoning_cutoff(messages, max_safe_wm, c)
         n_assist = sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant")
         retry_info = detect_retry_loop(messages)
+        est_before = estimate_messages_tokens(messages, tools=tools)
 
         with self._lock:
             self.stats["requests_checked"] += 1
@@ -693,71 +739,75 @@ class CompactionTracker:
             prev_rc_wm = min(raw_prev_rc, max_safe_rc_wm)
             if n_assist < last_epoch_turns:
                 last_epoch_turns = 0
+            # Persist rewound watermarks on branch/rewind so later turns stay KV-stable.
+            if conv_id in self._watermarks and (raw_prev_wm > max_safe_wm or raw_prev_rc > max_safe_rc_wm):
+                self._watermarks[conv_id] = prev_wm
+                self._rc_watermarks[conv_id] = prev_rc_wm
+                self._last_epoch_turns[conv_id] = last_epoch_turns
 
-        est_before = estimate_messages_tokens(messages, tools=tools)
-        has_prev_epoch = (prev_wm > 0) or (prev_rc_wm > 0)
+            has_prev_epoch = (prev_wm > 0) or (prev_rc_wm > 0)
 
-        # First evaluate message size with the existing sticky watermarks applied
-        if has_prev_epoch:
-            sticky_out, t_comp, rc_comp, saved = _apply_compaction_up_to(
-                messages, prev_wm, c, reasoning_watermark_idx=prev_rc_wm
-            )
-            est_sticky = estimate_messages_tokens(sticky_out, tools=tools)
-        else:
-            sticky_out, t_comp, rc_comp, saved = (
-                [dict(m) if isinstance(m, dict) else m for m in messages],
-                0,
-                0,
-                0,
-            )
-            est_sticky = est_before
+            # First evaluate message size with the existing sticky watermarks applied
+            if has_prev_epoch:
+                sticky_out, t_comp, rc_comp, saved, pin_attached = _apply_compaction_up_to(
+                    messages, prev_wm, c, reasoning_watermark_idx=prev_rc_wm
+                )
+                est_sticky = estimate_messages_tokens(sticky_out, tools=tools)
+            else:
+                sticky_out, t_comp, rc_comp, saved, pin_attached = (
+                    [dict(m) if isinstance(m, dict) else m for m in messages],
+                    0,
+                    0,
+                    0,
+                    False,
+                )
+                est_sticky = est_before
 
-        # Count uncompacted tool messages after prev_wm
-        new_tool_msgs = sum(
-            1 for m in messages[prev_wm:] if isinstance(m, dict) and m.get("role") == "tool"
-        )
-        can_advance = (
-            _has_compactable_messages_before(messages, max_safe_wm, max_safe_rc_wm, c.compact_old_reasoning)
-            and (
-                (max_safe_wm > prev_wm)
-                or (c.compact_old_reasoning and max_safe_rc_wm > prev_rc_wm)
+            # Count uncompacted tool messages after prev_wm
+            new_tool_msgs = sum(
+                1 for m in messages[prev_wm:] if isinstance(m, dict) and m.get("role") == "tool"
             )
-        )
-        turns_since_epoch = max(0, n_assist - last_epoch_turns) if has_prev_epoch else n_assist
-        stride = max(1, int(c.epoch_stride))
-        emergency_min_turns = min(max(2, stride // 4), stride)
+            can_advance = (
+                _has_compactable_messages_before(messages, max_safe_wm, max_safe_rc_wm, c.compact_old_reasoning)
+                and (
+                    (max_safe_wm > prev_wm)
+                    or (c.compact_old_reasoning and max_safe_rc_wm > prev_rc_wm)
+                )
+            )
+            turns_since_epoch = max(0, n_assist - last_epoch_turns) if has_prev_epoch else n_assist
+            stride = max(1, int(c.epoch_stride))
+            emergency_min_turns = min(max(2, stride // 4), stride)
 
-        need_advance = False
-        is_emergency = False
-        if not has_prev_epoch:
-            need_advance = can_advance and (
-                (est_sticky > c.trigger_tokens) or (new_tool_msgs > c.trigger_tool_msgs)
-            )
-        elif can_advance:
-            # 1) Emergency escape hatch if context exceeds max_emergency_tokens (with anti-thrash floor)
-            if (
-                c.max_emergency_tokens > 0
-                and est_sticky > c.max_emergency_tokens
-                and turns_since_epoch >= emergency_min_turns
-            ):
-                need_advance = True
-                is_emergency = True
-            # 2) Normal token-pressure rollover gated by sticky epoch_stride hysteresis
-            elif est_sticky > c.trigger_tokens and turns_since_epoch >= stride:
-                need_advance = True
-            # 3) Tool-message rollover gated by max(epoch_stride, recompact_min_new_turns)
-            elif (
-                new_tool_msgs > c.trigger_tool_msgs
-                and turns_since_epoch >= max(stride, c.recompact_min_new_turns)
-            ):
-                need_advance = True
+            need_advance = False
+            is_emergency = False
+            if not has_prev_epoch:
+                need_advance = can_advance and (
+                    (est_sticky > c.trigger_tokens) or (new_tool_msgs > c.trigger_tool_msgs)
+                )
+            elif can_advance:
+                # 1) Emergency escape hatch if context exceeds max_emergency_tokens (with anti-thrash floor)
+                if (
+                    c.max_emergency_tokens > 0
+                    and est_sticky > c.max_emergency_tokens
+                    and turns_since_epoch >= emergency_min_turns
+                ):
+                    need_advance = True
+                    is_emergency = True
+                # 2) Normal token-pressure rollover gated by sticky epoch_stride hysteresis
+                elif est_sticky > c.trigger_tokens and turns_since_epoch >= stride:
+                    need_advance = True
+                # 3) Tool-message rollover gated by max(epoch_stride, recompact_min_new_turns)
+                elif (
+                    new_tool_msgs > c.trigger_tool_msgs
+                    and turns_since_epoch >= max(stride, c.recompact_min_new_turns)
+                ):
+                    need_advance = True
 
-        if need_advance and can_advance:
-            out, t_comp, rc_comp, saved = _apply_compaction_up_to(
-                messages, max_safe_wm, c, reasoning_watermark_idx=max_safe_rc_wm
-            )
-            est_after = estimate_messages_tokens(out, tools=tools)
-            with self._lock:
+            if need_advance and can_advance:
+                out, t_comp, rc_comp, saved, pin_attached = _apply_compaction_up_to(
+                    messages, max_safe_wm, c, reasoning_watermark_idx=max_safe_rc_wm
+                )
+                est_after = estimate_messages_tokens(out, tools=tools)
                 if len(self._watermarks) >= self._max_convs and conv_id not in self._watermarks:
                     oldest_cid = next(iter(self._watermarks))
                     self._watermarks.pop(oldest_cid, None)
@@ -769,40 +819,39 @@ class CompactionTracker:
                 self.stats["epochs_advanced"] += 1
                 if is_emergency:
                     self.stats["emergency_rollovers"] += 1
-                if t_comp > 0 or rc_comp > 0:
+                if t_comp > 0 or rc_comp > 0 or pin_attached:
                     self.stats["requests_compacted"] += 1
                     self.stats["total_chars_saved"] += saved
+                return CompactionResult(
+                    messages=out,
+                    compacted=(t_comp > 0 or rc_comp > 0 or pin_attached),
+                    epoch_advanced=True,
+                    watermark_idx=max_safe_wm,
+                    est_tokens_before=est_before,
+                    est_tokens_after=est_after,
+                    tool_msgs_compacted=t_comp,
+                    reasoning_turns_compacted=rc_comp,
+                    chars_saved=saved,
+                    retry_loop=retry_info,
+                    reasoning_watermark_idx=max_safe_rc_wm,
+                )
+
+            if t_comp > 0 or rc_comp > 0 or pin_attached:
+                self.stats["requests_compacted"] += 1
+                self.stats["total_chars_saved"] += saved
             return CompactionResult(
-                messages=out,
-                compacted=(t_comp > 0 or rc_comp > 0),
-                epoch_advanced=True,
-                watermark_idx=max_safe_wm,
+                messages=sticky_out,
+                compacted=(t_comp > 0 or rc_comp > 0 or pin_attached),
+                epoch_advanced=False,
+                watermark_idx=prev_wm,
                 est_tokens_before=est_before,
-                est_tokens_after=est_after,
+                est_tokens_after=est_sticky,
                 tool_msgs_compacted=t_comp,
                 reasoning_turns_compacted=rc_comp,
                 chars_saved=saved,
                 retry_loop=retry_info,
-                reasoning_watermark_idx=max_safe_rc_wm,
+                reasoning_watermark_idx=prev_rc_wm,
             )
-
-        with self._lock:
-            if t_comp > 0 or rc_comp > 0:
-                self.stats["requests_compacted"] += 1
-                self.stats["total_chars_saved"] += saved
-        return CompactionResult(
-            messages=sticky_out,
-            compacted=(t_comp > 0 or rc_comp > 0),
-            epoch_advanced=False,
-            watermark_idx=prev_wm,
-            est_tokens_before=est_before,
-            est_tokens_after=est_sticky,
-            tool_msgs_compacted=t_comp,
-            reasoning_turns_compacted=rc_comp,
-            chars_saved=saved,
-            retry_loop=retry_info,
-            reasoning_watermark_idx=prev_rc_wm,
-        )
 
 
 # ============================================================================
@@ -814,9 +863,30 @@ _EDIT_TOOL_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _SHELL_EDIT_CMD_RE = re.compile(
-    r"(?:\bcat\s*<<|\bsed\s+-i\b|\btee\s+|\bpatch\s+|\bperl\s+-pi\b|open\s*\([^)]*['\"][wa])",
+    r"(?:\bcat\s*<<|\bsed\s+-i\b|\btee\s+|\bpatch\s+|\bperl\s+-pi\b|\bmv\s+|\bcp\s+|\brm\s+|\btouch\s+|\btruncate\s+|open\s*\([^)]*['\"][wa]|(?:^|[^0-9>&])>{1,2}\s*(?!/dev/null\b|&\d)\S)",
     re.IGNORECASE,
 )
+_READONLY_SHELL_CMD_RE = re.compile(
+    r"^\s*(?:git\s+(?:status|diff|log|show|rev-parse)|ls|cat|head|tail|pwd|echo|grep|rg|wc|stat|whoami)(?:\s|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_readonly_shell_cmd(args_str: str) -> bool:
+    cmd = args_str
+    try:
+        parsed = json.loads(args_str)
+        if isinstance(parsed, dict):
+            for k in ("command", "cmd", "script"):
+                if isinstance(parsed.get(k), str):
+                    cmd = parsed[k]
+                    break
+    except Exception:
+        pass
+    cmd = cmd.strip()
+    if not cmd or any(sep in cmd for sep in ("&&", "||", ";", "|", "\n")):
+        return False
+    return bool(_READONLY_SHELL_CMD_RE.search(cmd))
 _VERIFY_TOOL_NAME_RE = re.compile(
     r"(?:test|verify|check|run|exec|bash|shell|command|terminal|pytest|unittest)",
     re.IGNORECASE,
@@ -864,8 +934,8 @@ def assess_pre_exit_verification(
       - `long_session_audit`: long multi-turn editing session (>= `long_session_turns`) exiting for the first time.
     """
     tool_turns = 0
-    last_edit_idx = -1
-    last_verify_idx = -1
+    last_edit_pos = (-1, -1)
+    last_verify_pos = (-1, -1)
     last_verify_tc_ids: set[str] = set()
     last_verify_failed = False
 
@@ -878,40 +948,32 @@ def assess_pre_exit_verification(
             if not tcs:
                 continue
             tool_turns += 1
-            turn_edited = False
-            turn_verified = False
-            turn_v_ids: set[str] = set()
-            for tc in tcs:
+            for tc_pos, tc in enumerate(tcs):
                 if not isinstance(tc, dict):
                     continue
                 fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
                 tname = str(fn.get("name") or "")
                 raw_args = fn.get("arguments", "")
                 args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, default=str)
-                if _EDIT_TOOL_NAME_RE.search(tname) or _SHELL_EDIT_CMD_RE.search(args_str):
-                    turn_edited = True
-                if _VERIFY_TOOL_NAME_RE.search(tname) and not _EDIT_TOOL_NAME_RE.search(tname):
-                    # Shell command that ONLY edits is treated as edit; otherwise command execution counts as verification
-                    if not _SHELL_EDIT_CMD_RE.search(args_str):
-                        turn_verified = True
-                        tid = tc.get("id")
-                        if isinstance(tid, str) and tid:
-                            turn_v_ids.add(tid)
-            if turn_edited:
-                last_edit_idx = idx
-            if turn_verified:
-                last_verify_idx = idx
-                last_verify_tc_ids = turn_v_ids
-                last_verify_failed = False
-        elif role == "tool" and last_verify_idx >= 0:
+                is_edit = bool(_EDIT_TOOL_NAME_RE.search(tname) or _SHELL_EDIT_CMD_RE.search(args_str))
+                if is_edit:
+                    last_edit_pos = (idx, tc_pos)
+                elif _VERIFY_TOOL_NAME_RE.search(tname) and not _is_readonly_shell_cmd(args_str):
+                    last_verify_pos = (idx, tc_pos)
+                    tid = tc.get("id")
+                    last_verify_tc_ids = {tid} if (isinstance(tid, str) and tid) else set()
+                    last_verify_failed = False
+        elif role == "tool" and last_verify_pos[0] >= 0:
             tid = m.get("tool_call_id")
-            if (not last_verify_tc_ids and idx == last_verify_idx + 1) or (
+            if (not last_verify_tc_ids and idx == last_verify_pos[0] + 1) or (
                 isinstance(tid, str) and tid in last_verify_tc_ids
             ):
                 if _tool_output_has_failure(_content_to_text(m.get("content"))):
                     last_verify_failed = True
 
-    unverified_edit = (last_edit_idx >= 0) and (last_edit_idx > last_verify_idx)
+    last_edit_idx = last_edit_pos[0]
+    last_verify_idx = last_verify_pos[0]
+    unverified_edit = (last_edit_idx >= 0) and (last_edit_pos > last_verify_pos)
     unresolved_failure = (last_verify_idx >= 0) and last_verify_failed
     long_session_audit = (tool_turns >= long_session_turns) and (last_edit_idx >= 0)
 
@@ -1146,9 +1208,9 @@ def extract_agent_behavioral_signals(messages: list[dict[str, Any]], *, oversize
             tcs = m.get("tool_calls") or []
             if not tcs:
                 continue
-            turn_edited = False
-            turn_verified = False
-            for tc in tcs:
+            turn_last_edit = -1
+            turn_last_verify = -1
+            for tc_pos, tc in enumerate(tcs):
                 if not isinstance(tc, dict):
                     continue
                 tool_calls_total += 1
@@ -1156,10 +1218,10 @@ def extract_agent_behavioral_signals(messages: list[dict[str, Any]], *, oversize
                 sig = (tname, canon_args)
                 is_edit = bool(_EDIT_TOOL_NAME_RE.search(tname) or _SHELL_EDIT_CMD_RE.search(canon_args))
                 is_read = bool(_READ_TOOL_NAME_RE.search(tname)) and not is_edit
-                is_verify = bool(_VERIFY_TOOL_NAME_RE.search(tname)) and not is_edit
+                is_verify = bool(_VERIFY_TOOL_NAME_RE.search(tname)) and not is_edit and not _is_readonly_shell_cmd(canon_args)
 
                 if is_edit:
-                    turn_edited = True
+                    turn_last_edit = tc_pos
                     seen_reads_since_edit.clear()
                     seen_cmds_since_edit.clear()
                 elif is_read:
@@ -1169,7 +1231,7 @@ def extract_agent_behavioral_signals(messages: list[dict[str, Any]], *, oversize
                     else:
                         seen_reads_since_edit.add(sig)
                 elif is_verify:
-                    turn_verified = True
+                    turn_last_verify = tc_pos
                     cmd_calls_total += 1
                     if sig in seen_cmds_since_edit:
                         redundant_command_count += 1
@@ -1183,10 +1245,10 @@ def extract_agent_behavioral_signals(messages: list[dict[str, Any]], *, oversize
                 last_call_sig = sig
                 max_dup_streak = max(max_dup_streak, cur_dup_streak)
 
-            if turn_edited and not turn_verified:
+            if turn_last_edit > turn_last_verify:
                 cur_edit_no_test += 1
                 max_edit_no_test = max(max_edit_no_test, cur_edit_no_test)
-            elif turn_verified:
+            elif turn_last_verify >= 0:
                 cur_edit_no_test = 0
         elif role == "tool":
             tool_msgs_count += 1
@@ -1370,6 +1432,10 @@ def is_loop_guard_requested(
     return bool(default_enabled)
 
 
+_MD_TABLE_SEP_RE = re.compile(r"^\|?(?:\s*:?-{2,}:?\s*\|?)+\s*$")
+_BOILERPLATE_LINES = frozenset({"return", "pass", "break", "continue", "end", "}", "{", "});", "};"})
+
+
 def sanitize_looping_reasoning(
     reasoning_text: str,
     *,
@@ -1392,6 +1458,8 @@ def sanitize_looping_reasoning(
             "reason": "",
             "repeats": 0,
         }
+    if "[... repetitive reasoning loop elided (" in reasoning_text:
+        return reasoning_text, False, {"chars_saved": 0, "reason": "", "repeats": 0}
 
     n_chars = len(reasoning_text)
     triggered = False
@@ -1405,8 +1473,10 @@ def sanitize_looping_reasoning(
     long_line_total = 0
     pos = 0
     for raw_line in reasoning_text.splitlines(keepends=True):
-        norm = _WS_COLLAPSE_RE.sub(" ", raw_line.strip()).lower()
-        if len(norm) >= 24:
+        stripped = raw_line.strip()
+        norm = _WS_COLLAPSE_RE.sub(" ", stripped).lower()
+        if (len(norm) >= 24 and not _MD_TABLE_SEP_RE.fullmatch(stripped)
+                and norm not in _BOILERPLATE_LINES):
             long_line_total += 1
             cnt = line_counts.get(norm, 0) + 1
             line_counts[norm] = cnt

@@ -8,7 +8,6 @@ macOS `spawn` default start method.
 
 from __future__ import annotations
 
-import importlib.machinery
 import importlib.util
 import multiprocessing
 import os
@@ -22,7 +21,7 @@ if sys.platform == "darwin":
     except RuntimeError:
         pass
 
-# Chain to any downstream sitecustomize.py on sys.path so user hooks still run.
+# Chain to any downstream sitecustomize.py or sitecustomize/__init__.py on sys.path.
 _THIS_DIR = str(Path(__file__).resolve().parent)
 for _entry in list(sys.path):
     if not _entry:
@@ -32,10 +31,14 @@ for _entry in list(sys.path):
             continue
     except OSError:
         continue
-    _candidate = Path(_entry) / "sitecustomize.py"
-    if _candidate.is_file():
-        _spec = importlib.util.spec_from_file_location("_downstream_sitecustomize", _candidate)
+    _entry_path = Path(_entry)
+    _candidate = _entry_path / "sitecustomize.py"
+    _pkg_init = _entry_path / "sitecustomize" / "__init__.py"
+    _target = _candidate if _candidate.is_file() else (_pkg_init if _pkg_init.is_file() else None)
+    if _target is not None:
+        _spec = importlib.util.spec_from_file_location("_downstream_sitecustomize", _target)
         if _spec and _spec.loader:
             _mod = importlib.util.module_from_spec(_spec)
+            sys.modules["_downstream_sitecustomize"] = _mod
             _spec.loader.exec_module(_mod)
         break
