@@ -192,6 +192,10 @@ def pct(vals, p):
 
 def normalize_v1_url(base_url):
     u = (base_url or "").strip().rstrip("/")
+    for suffix in ("/v1/chat/completions", "/chat/completions"):
+        if u.endswith(suffix):
+            u = u[:-len(suffix)]
+            break
     if not u.endswith("/v1"):
         u = u + "/v1"
     return u
@@ -286,6 +290,8 @@ def stream_chat(
     usage = {}
     in_think_tag = False
     think_tag_buf = ""
+    think_decided = not bool(thinking)
+    think_probe = ""
 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -301,6 +307,13 @@ def stream_chat(
                     obj = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                if obj.get("error") is not None:
+                    return {
+                        "ok": False,
+                        "http_status": http_status,
+                        "error": str(obj["error"])[:400],
+                        "wall_s": time.perf_counter() - t0,
+                    }
                 if obj.get("usage"):
                     usage = obj["usage"]
                 choices = obj.get("choices") or []
@@ -327,11 +340,13 @@ def stream_chat(
 
                 if r_txt:
                     reasoning_parts.append(r_txt)
+                    think_decided = True
                 if tc_list:
                     if first_ans_t is None:
                         first_ans_t = now
                     for tc in tc_list:
-                        idx = tc.get("index", 0)
+                        raw_idx = tc.get("index")
+                        idx = int(raw_idx) if type(raw_idx) is int and raw_idx >= 0 else 0
                         slot = tool_calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
                         if tc.get("id"):
                             slot["id"] = tc["id"]
@@ -341,9 +356,23 @@ def stream_chat(
                         if fn.get("arguments"):
                             slot["function"]["arguments"] += fn["arguments"]
                 if c_txt:
-                    # Handle inline <think>...</think> fallback if server didn't split reasoning_content
-                    if thinking and not reasoning_parts and not content_parts and c_txt.lstrip().startswith("<think>"):
-                        in_think_tag = True
+                    # Handle inline <think>...</think> even when split across SSE chunks or leading whitespace.
+                    if not think_decided and not reasoning_parts and not content_parts:
+                        think_probe += c_txt
+                        stripped = think_probe.lstrip()
+                        if not stripped:
+                            continue
+                        if stripped.startswith("<think>"):
+                            in_think_tag = True
+                            think_decided = True
+                            c_txt = stripped
+                            think_probe = ""
+                        elif "<think>".startswith(stripped):
+                            continue
+                        else:
+                            think_decided = True
+                            c_txt = think_probe
+                            think_probe = ""
                     if in_think_tag:
                         think_tag_buf += c_txt
                         if "</think>" in think_tag_buf:
@@ -376,11 +405,16 @@ def stream_chat(
     except Exception as e:
         return {"ok": False, "http_status": None, "error": str(e)[:400], "wall_s": time.perf_counter() - t0}
 
+    if think_probe:
+        if first_ans_t is None and last_tok_t is not None:
+            first_ans_t = last_tok_t
+        content_parts.append(think_probe)
     if in_think_tag and think_tag_buf:
         reasoning_parts.append(think_tag_buf.replace("<think>", "", 1))
 
     reasoning_text = "".join(reasoning_parts)
     content_text = "".join(content_parts)
+    ordered_tc = [tool_calls[k] for k in sorted(tool_calls)]
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
     ptd = usage.get("prompt_tokens_details") or {}
@@ -389,14 +423,19 @@ def stream_chat(
     reasoning_tokens = ctd.get("reasoning_tokens")
 
     if completion_tokens == 0:
-        completion_tokens = max(len(chunk_times), 1 if (content_text or reasoning_text) else 0)
+        completion_tokens = max(len(chunk_times), 1 if (content_text or reasoning_text or ordered_tc) else 0)
 
+    tc_chars = sum(
+        len((tc.get("function") or {}).get("name") or "") + len((tc.get("function") or {}).get("arguments") or "")
+        for tc in ordered_tc
+    )
+    ans_chars = len(content_text) + tc_chars
     # Estimate reasoning vs answer tokens when server doesn't report completion_tokens_details
     if reasoning_tokens is None:
-        if reasoning_text and content_text:
-            r_share = len(reasoning_text) / max(len(reasoning_text) + len(content_text), 1)
+        if reasoning_text and ans_chars:
+            r_share = len(reasoning_text) / max(len(reasoning_text) + ans_chars, 1)
             reasoning_tokens = int(round(completion_tokens * r_share))
-        elif reasoning_text and not content_text:
+        elif reasoning_text and not ans_chars:
             reasoning_tokens = completion_tokens
         else:
             reasoning_tokens = 0
@@ -407,28 +446,22 @@ def stream_chat(
     decode_s = (last_tok_t - first_tok_t) if (first_tok_t is not None and last_tok_t is not None) else 0.0
     wall_s = t_end - t0
 
-    # Per-token ITL: if server emits 1 token per SSE chunk, diffs are exact; if batched,
-    # normalize chunk intervals by average tokens/chunk so ITL reflects per-token latency.
+    # Per-token ITL: when batched (>1.2 tok/chunk), emit normalized interval once without duplicating fake sub-samples.
     itls = []
+    itl_batched = False
     if len(chunk_times) >= 2:
         toks_per_interval = max(completion_tokens - 1, 1) / float(len(chunk_times) - 1)
+        itl_batched = toks_per_interval > 1.2
         for a, b in zip(chunk_times, chunk_times[1:]):
             dt = max(0.0, b - a)
-            if toks_per_interval <= 1.2:
-                itls.append(dt)
-            else:
-                # Expand batched chunk proportionally
-                n_sub = max(1, int(round(toks_per_interval)))
-                per = dt / n_sub
-                itls.extend([per] * n_sub)
+            itls.append(dt / toks_per_interval if itl_batched else dt)
 
     decode_tps = (max(completion_tokens - 1, 1) / decode_s) if (decode_s > 1e-6 and completion_tokens > 1) else (
         completion_tokens / wall_s if wall_s > 0 else 0.0
     )
     prefill_tps = (prompt_tokens / ttft_s) if (ttft_s and ttft_s > 0 and prompt_tokens > 0) else None
-    ordered_tc = [tool_calls[k] for k in sorted(tool_calls)]
-    if prompt_tokens == 0 and completion_tokens == 0 and not content_text and not reasoning_text:
-        return {"ok": False, "http_status": http_status, "error": "empty stream / context limit", "wall_s": wall_s}
+    if completion_tokens == 0 and not ordered_tc:
+        return {"ok": False, "http_status": http_status, "error": "empty completion / context limit", "wall_s": wall_s}
 
     return {
         "ok": True,
@@ -446,6 +479,7 @@ def stream_chat(
         "decode_tps": decode_tps,
         "prefill_tps": prefill_tps,
         "itls_s": itls,
+        "itl_batched": itl_batched,
         "finish_reason": finish_reason,
         "reasoning_text": reasoning_text,
         "content_text": content_text,
@@ -580,7 +614,7 @@ def run_concurrency_sweep(args, thinking, sampling):
     levels = [int(x) for x in args.conc.split(",") if x.strip()]
     max_toks = args.conc_tokens_on if thinking else args.conc_tokens_off
     results = []
-    best_goodput = None
+    oom_or_limit = None
 
     for n in levels:
         nonce = f"c{n}_{'on' if thinking else 'off'}_{int(time.time())}"
@@ -592,17 +626,24 @@ def run_concurrency_sweep(args, thinking, sampling):
         def worker(idx):
             if args.stagger_ms > 0 and idx > 0:
                 time.sleep(idx * args.stagger_ms / 1000.0)
-            return stream_chat(
+            req_start = time.perf_counter()
+            res = stream_chat(
                 args.url, args.model, msgs_list[idx], max_toks,
                 thinking=thinking, sampling=sampling, timeout=args.timeout,
             )
+            res["_req_start"] = req_start
+            res["_req_end"] = time.perf_counter()
+            return res
 
         with MemMonitor(args.server_pid) as mm:
             t0 = time.perf_counter()
             with ThreadPoolExecutor(max_workers=n) as ex:
                 rows = list(ex.map(worker, range(n)))
-            wall_s = time.perf_counter() - t0
+            fallback_wall = time.perf_counter() - t0
         mem = mm.summary()
+        starts = [r["_req_start"] for r in rows if "_req_start" in r]
+        ends = [r["_req_end"] for r in rows if "_req_end" in r]
+        wall_s = (max(ends) - min(starts)) if starts and ends else fallback_wall
 
         ok = [r for r in rows if r.get("ok")]
         fail = [r for r in rows if not r.get("ok")]
@@ -651,15 +692,6 @@ def run_concurrency_sweep(args, thinking, sampling):
             "memory": mem,
         }
         results.append(rec)
-        if slo_pass_wall:
-            best_goodput = {
-                "max_streams": n,
-                "requests_per_sec": round(rps, 4),
-                "agg_tps": round(agg_tps, 2),
-                "per_stream_wall_tps": round(per_stream_wall, 2),
-                "per_stream_mean_tps": round(mean_ps, 2),
-                "ttft_p95_ms": ttft_stats["p95_ms"],
-            }
 
         print(
             f"[conc {'ON ' if thinking else 'OFF'} n={n:>3}] ok={len(ok)}/{n} agg={agg_tps:6.1f} tok/s "
@@ -671,11 +703,32 @@ def run_concurrency_sweep(args, thinking, sampling):
         )
 
         if len(fail) > 0:
+            oom_or_limit = {
+                "kind": "concurrency",
+                "streams": n,
+                "thinking": thinking,
+                "fail": len(fail),
+                "errors": rec["errors"],
+                "memory": mem,
+            }
             break
         if args.stop_on_degrade and n >= 16 and per_stream_wall < 15.0:
             break
 
-    return {"levels": results, "goodput_slo_ttft2s_ps15": best_goodput}
+    passing_recs = [r for r in results if r["slo_pass_p95_wall"]]
+    best_goodput = None
+    if passing_recs:
+        top = max(passing_recs, key=lambda r: r["streams"])
+        best_goodput = {
+            "max_streams": top["streams"],
+            "requests_per_sec": top["requests_per_sec"],
+            "agg_tps": top["agg_tps"],
+            "per_stream_wall_tps": top["per_stream_wall_tps"],
+            "per_stream_mean_tps": top["per_stream_mean_tps"],
+            "ttft_p95_ms": top["ttft"]["p95_ms"],
+        }
+
+    return {"levels": results, "goodput_slo_ttft2s_ps15": best_goodput, "oom_or_limit": oom_or_limit}
 
 
 def run_depth_sweep(args, thinking, sampling):
@@ -744,6 +797,7 @@ def run_depth_sweep(args, thinking, sampling):
         }
         if r_cached and r_cached.get("ok"):
             rec["cached"] = {
+                "ok": True,
                 "prompt_tokens": r_cached["prompt_tokens"],
                 "cached_tokens": r_cached["cached_tokens"],
                 "cache_hit_rate": r_cached["cache_hit_rate"],
@@ -753,11 +807,17 @@ def run_depth_sweep(args, thinking, sampling):
                 "speedup_vs_cold": round(r_cold["ttft_s"] / r_cached["ttft_s"], 2) if (r_cold["ttft_s"] and r_cached["ttft_s"]) else None,
                 "memory": mem_cached,
             }
+        elif r_cached:
+            rec["cached"] = {"ok": False, "error": r_cached.get("error"), "memory": mem_cached}
+            if oom_threshold is None:
+                oom_threshold = {"depth_requested": d, "stage": "cached", "error": r_cached.get("error"), "memory": mem_cached}
         results.append(rec)
 
         c_str = ""
-        if rec["cached"]:
+        if rec["cached"] and rec["cached"].get("ok"):
             c_str = f" | cached TTFT={rec['cached']['ttft_s']}s ({rec['cached']['effective_prefill_tps']} tok/s, hit={rec['cached']['cache_hit_rate']*100:.0f}%)"
+        elif rec["cached"]:
+            c_str = f" | cached FAILED: {rec['cached'].get('error')}"
         print(
             f"[depth {'ON ' if thinking else 'OFF'} d={d:>7}] prompt={rec['cold']['prompt_tokens']:>7} "
             f"cold_prefill={rec['cold']['prefill_tps']} tok/s (TTFT={rec['cold']['ttft_s']}s) "
@@ -791,7 +851,7 @@ def mmlu_prompt(r):
 
 
 def mmlu_grade(r, text):
-    m = re.findall(r"Answer:\s*[*(\[]*([A-J])\b", text)
+    m = re.findall(r"(?:\*\*Answer:\*\*|\*\*Answer\*\*:|Answer:)\s*(?:\*\*)?[(\[]*([A-J])(?:\*\*)?(?:[)\].]|\s*$)", text, re.M)
     got = m[-1] if m else None
     return got == r["answer"], got, r["answer"]
 
@@ -824,9 +884,12 @@ def run_thinking_overhead(args, modes, sampling):
                 "finish_reason": r.get("finish_reason"),
             })
         ok = [x for x in rows if x["ok"]]
+        ttft_ok = [x["ttft_s"] for x in ok if x["ttft_s"] is not None]
+        ttfat_ok = [x["ttfat_s"] for x in ok if x["ttfat_s"] is not None]
         solo[key] = {
-            "mean_ttft_s": round(sum(x["ttft_s"] for x in ok if x["ttft_s"] is not None) / max(len(ok), 1), 4),
-            "mean_ttfat_s": round(sum(x["ttfat_s"] for x in ok if x["ttfat_s"] is not None) / max(sum(1 for x in ok if x["ttfat_s"] is not None), 1), 4) if any(x["ttfat_s"] is not None for x in ok) else None,
+            "error_count": len(rows) - len(ok),
+            "mean_ttft_s": round(sum(ttft_ok) / len(ttft_ok), 4) if ttft_ok else None,
+            "mean_ttfat_s": round(sum(ttfat_ok) / len(ttfat_ok), 4) if ttfat_ok else None,
             "mean_thinking_tokens": round(sum(x["reasoning_tokens"] for x in ok) / max(len(ok), 1), 1),
             "mean_answer_tokens": round(sum(x["answer_tokens"] for x in ok) / max(len(ok), 1), 1),
             "mean_wall_s": round(sum(x["wall_s"] for x in ok) / max(len(ok), 1), 3),
@@ -840,7 +903,15 @@ def run_thinking_overhead(args, modes, sampling):
         )
 
     # Paired MMLU-Pro quality delta (Thinking ON vs OFF on exact same subset)
-    items = load_mmlu_subset(args.quality_n) if args.quality_n > 0 else []
+    mmlu_status = "disabled"
+    items = []
+    if args.quality_n > 0:
+        items = load_mmlu_subset(args.quality_n)
+        if not items:
+            mmlu_status = "missing_dataset"
+            print(f"[think-mmlu] WARNING: dataset missing at {DATA / 'mmlu-pro-shuffled-4000.json'}; skipping", flush=True)
+        else:
+            mmlu_status = "ok"
     mmlu_res = {}
     if items:
         for mode_on in modes:
@@ -876,6 +947,7 @@ def run_thinking_overhead(args, modes, sampling):
             wall = time.perf_counter() - t0
             correct = sum(1 for x in out if x["correct"])
             cut = sum(1 for x in out if x["finish"] == "length")
+            error_count = sum(1 for x in out if not x["ok_req"])
             mean_think = sum(x["reasoning_tokens"] for x in out) / len(out)
             mean_ans = sum(x["answer_tokens"] for x in out) / len(out)
             mean_wall = sum(x["wall_s"] or 0.0 for x in out) / len(out)
@@ -884,6 +956,7 @@ def run_thinking_overhead(args, modes, sampling):
             mmlu_res[key] = {
                 "n": len(out),
                 "correct": correct,
+                "error_count": error_count,
                 "accuracy_pct": round(100.0 * correct / len(out), 2),
                 "cut_at_cap": cut,
                 "wall_total_s": round(wall, 2),
@@ -920,7 +993,7 @@ def run_thinking_overhead(args, modes, sampling):
                 "sign_test_p": round(sign_test_two_sided(on_only, off_only), 5),
             }
 
-    return {"solo_prompts": solo, "mmlu_pro_subset": mmlu_res}
+    return {"solo_prompts": solo, "mmlu_pro_status": mmlu_status, "mmlu_pro_subset": mmlu_res}
 
 
 # ---------------------------------------------------------------------------
@@ -938,7 +1011,7 @@ def grade_ruler_multi_needle(txt_mn, needles):
         return hits, True
     hits = sum(
         1 for k, v in needles
-        if re.search(rf"\b{re.escape(k)}\b[^\n]{{0,40}}\b{re.escape(str(v))}\b", txt_mn or "")
+        if re.search(rf"\b{re.escape(k)}\b[^,}}\n]{{0,24}}\b{re.escape(str(v))}\b", txt_mn or "")
     )
     return hits, False
 
@@ -971,8 +1044,8 @@ def run_ruler(args, sampling):
             + "\nReturn ONLY a JSON object mapping each key (ORBIT_ALPHA, ORBIT_BRAVO, ORBIT_CHARLIE, ORBIT_DELTA) to its 7-digit string value."
         )
         r_mn = stream_chat(args.url, args.model, [{"role": "user", "content": pr_mn}], 256, thinking=False, sampling=sampling, timeout=args.timeout)
-        txt_mn = r_mn.get("content_text", "")
-        hits_mn, parsed_json_mn = grade_ruler_multi_needle(txt_mn, needles)
+        txt_mn = r_mn.get("content_text", "") if r_mn.get("ok") else ""
+        hits_mn, parsed_json_mn = grade_ruler_multi_needle(txt_mn, needles) if r_mn.get("ok") else (0, False)
         mn_score = hits_mn / len(needles)
 
         # 5b: Aggregation (count exact occurrences of 3 unique markers)
@@ -992,34 +1065,40 @@ def run_ruler(args, sampling):
             + "\nReply ONLY with a JSON object like {\"ZIRCON_MARKER\": N, \"COBALT_MARKER\": N, \"QUARTZ_MARKER\": N}."
         )
         r_ag = stream_chat(args.url, args.model, [{"role": "user", "content": pr_ag}], 256, thinking=False, sampling=sampling, timeout=args.timeout)
-        txt_ag = r_ag.get("content_text", "")
+        txt_ag = r_ag.get("content_text", "") if r_ag.get("ok") else ""
         ag_exact = 0
         ag_near = 0
-        try:
-            m = re.search(r"\{[^{}]*\}", txt_ag, re.S)
-            parsed = json.loads(m.group(0)) if m else {}
-        except Exception:
-            parsed = {}
+        parsed_raw = extract_json(txt_ag) if r_ag.get("ok") else None
+        parsed = parsed_raw if isinstance(parsed_raw, dict) else {}
         for tag, cnt in tags:
             got = parsed.get(tag)
-            if isinstance(got, (int, float)) and not isinstance(got, bool):
-                if int(got) == cnt:
+            val = None
+            if type(got) is int:
+                val = got
+            elif isinstance(got, float) and math.isfinite(got) and got.is_integer():
+                val = int(got)
+            elif isinstance(got, str) and re.fullmatch(r"\d+", got.strip(), re.ASCII):
+                val = int(got.strip())
+            if val is not None:
+                if val == cnt:
                     ag_exact += 1
                     ag_near += 1
-                elif abs(int(got) - cnt) <= 1:
+                elif abs(val - cnt) <= 1:
                     ag_near += 1
         ag_score = ag_exact / len(tags)
 
-        # 5c: Multi-hop QA / Variable tracking (4 chained facts across haystack)
+        # 5c: Multi-hop QA / Variable tracking (4 chained facts across haystack + 2 distractor chains)
         city = f"Valdris-{d // 1024}"
         hops = [
             "MEMO_1: Project Helios is led by Engineer Mara Vance.",
+            "MEMO_D1: Project Orion is led by Engineer Tomas Lind; archives go to Vault B-12 in Solstice-X.",
             "MEMO_2: Engineer Mara Vance transfers all archives to Vault K-94.",
+            "MEMO_D2: Project Borealis is led by Engineer Priya Nair; archives go to Vault R-07 in Kestrel-Y.",
             "MEMO_3: Vault K-94 is physically located inside Observatory North.",
             f"MEMO_4: Observatory North sits in the city of {city}.",
         ]
         lines_qa = list(base_lines)
-        for hop, frac in zip(hops, (0.20, 0.45, 0.70, 0.90)):
+        for hop, frac in zip(hops, (0.15, 0.28, 0.42, 0.58, 0.72, 0.90)):
             pos = min(L - 1, max(1, int(L * frac)))
             lines_qa.insert(pos, f"[INTERNAL] {hop}\n")
         pr_qa = (
@@ -1028,16 +1107,36 @@ def run_ruler(args, sampling):
             + "\nQuestion: In which city are Project Helios's archives physically located? Reply with the exact city name."
         )
         r_qa = stream_chat(args.url, args.model, [{"role": "user", "content": pr_qa}], 128, thinking=False, sampling=sampling, timeout=args.timeout)
-        txt_qa = r_qa.get("content_text", "")
-        qa_ok = city.lower() in txt_qa.lower()
+        txt_qa = r_qa.get("content_text", "") if r_qa.get("ok") else ""
+        qa_ok = bool(r_qa.get("ok")) and bool(re.search(rf"\b{re.escape(city)}\b", txt_qa, re.I))
 
         overall = round((mn_score + ag_score + (1.0 if qa_ok else 0.0)) / 3.0 * 100.0, 1)
         rec = {
             "depth": d,
             "prompt_tokens_mn": r_mn.get("prompt_tokens"),
-            "multi_needle": {"hits": hits_mn, "of": len(needles), "pct": round(mn_score * 100.0, 1)},
-            "aggregation": {"exact": ag_exact, "within_1": ag_near, "of": len(tags), "pct": round(ag_score * 100.0, 1), "parsed": parsed},
-            "multihop_qa": {"pass": qa_ok, "expected": city, "got": txt_qa.strip()[:120]},
+            "multi_needle": {
+                "ok": bool(r_mn.get("ok")),
+                "error": r_mn.get("error"),
+                "hits": hits_mn,
+                "of": len(needles),
+                "pct": round(mn_score * 100.0, 1),
+            },
+            "aggregation": {
+                "ok": bool(r_ag.get("ok")),
+                "error": r_ag.get("error"),
+                "exact": ag_exact,
+                "within_1": ag_near,
+                "of": len(tags),
+                "pct": round(ag_score * 100.0, 1),
+                "parsed": parsed,
+            },
+            "multihop_qa": {
+                "ok": bool(r_qa.get("ok")),
+                "error": r_qa.get("error"),
+                "pass": qa_ok,
+                "expected": city,
+                "got": txt_qa.strip()[:120],
+            },
             "overall_pct": overall,
         }
         results.append(rec)
@@ -1049,34 +1148,57 @@ def run_ruler(args, sampling):
     return results
 
 
+def _logsumexp(vals):
+    m = max(vals)
+    return m + math.log(sum(math.exp(v - m) for v in vals))
+
+
 def compute_top_k_kl(b_top, c_top):
     """Exact renormalized KL divergence D_KL(P || Q) over union support of top-k logprobs.
 
-    P is normalized over b_top (0 outside b_top); Q is normalized over union(b_top, c_top)
-    with a positive floor mass exp(min(c_top) - 2.0) for baseline tokens missing from c_top.
-    By Gibbs' inequality this is always >= 0, equals 0 iff P == Q, and avoids the upward
-    bias of clamping per-term (log p - log q) at 0.
+    Uses log-sum-exp stabilization in log-space so arbitrarily negative logprobs never underflow
+    to 0.0. Returns None for empty inputs or any non-finite logprob value.
     """
     if not b_top or not c_top:
         return None
-    z_b = sum(math.exp(v) for v in b_top.values())
-    if z_b <= 0.0:
+    b_vals = list(b_top.values())
+    c_vals = list(c_top.values())
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in b_vals + c_vals):
         return None
-    floor_q = math.exp(min(c_top.values()) - 2.0)
-    raw_q = {tok: math.exp(lp) for tok, lp in c_top.items()}
+    log_z_b = _logsumexp(b_vals)
+    floor_lp = min(c_vals) - 2.0
+    c_ext = dict(c_top)
     for tok in b_top:
-        if tok not in raw_q:
-            raw_q[tok] = floor_q
-    z_q = sum(raw_q.values())
-    if z_q <= 0.0:
-        return None
+        if tok not in c_ext:
+            c_ext[tok] = floor_lp
+    log_z_q = _logsumexp(list(c_ext.values()))
     kl = 0.0
     for tok, blp in b_top.items():
-        p = math.exp(blp) / z_b
-        q = raw_q[tok] / z_q
-        if p > 0.0 and q > 0.0:
-            kl += p * math.log(p / q)
+        log_p = blp - log_z_b
+        log_q = c_ext[tok] - log_z_q
+        p = math.exp(log_p)
+        if p > 0.0:
+            kl += p * (log_p - log_q)
+    if not math.isfinite(kl):
+        return None
     return max(0.0, kl)
+
+
+def _extract_top_logprobs(pos):
+    out = {}
+    for t in (pos.get("top_logprobs") or []):
+        if not isinstance(t, dict) or "token" not in t:
+            continue
+        lp = t.get("logprob")
+        if lp is None or isinstance(lp, bool):
+            continue
+        try:
+            f = float(lp)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(f):
+            out[t["token"]] = f
+    return out
 
 
 def compare_logprob_sequences(base_rows, cand_rows):
@@ -1085,24 +1207,40 @@ def compare_logprob_sequences(base_rows, cand_rows):
     agree = 0
     aligned_positions = 0
     diverged_passages = 0
+    first_token_agree = 0
+    n_passages = 0
+    prefix_lengths = []
     for b_row, c_row in zip(base_rows, cand_rows):
-        for bp, cp in zip(b_row.get("logprobs", []), c_row.get("logprobs", [])):
+        b_lps = b_row.get("logprobs") or []
+        c_lps = c_row.get("logprobs") or []
+        if not b_lps or not c_lps:
+            continue
+        n_passages += 1
+        matched = 0
+        for idx, (bp, cp) in enumerate(zip(b_lps, c_lps)):
             # At this index, all preceding tokens matched, so P(.|x_<i) and Q(.|x_<i) share identical prefix.
             aligned_positions += 1
-            b_top = {t["token"]: float(t["logprob"]) for t in (bp.get("top_logprobs") or []) if "token" in t}
-            c_top = {t["token"]: float(t["logprob"]) for t in (cp.get("top_logprobs") or []) if "token" in t}
+            b_top = _extract_top_logprobs(bp)
+            c_top = _extract_top_logprobs(cp)
             kl = compute_top_k_kl(b_top, c_top)
             if kl is not None:
                 kls.append(kl)
-            if bp.get("token") == cp.get("token"):
+            bt, ct = bp.get("token"), cp.get("token")
+            if bt is not None and bt == ct:
                 agree += 1
+                matched += 1
+                if idx == 0:
+                    first_token_agree += 1
             else:
                 # Prefixes diverge from the next position onward; do not compare mismatched contexts.
                 diverged_passages += 1
                 break
+        prefix_lengths.append(matched)
     return {
         "aligned_positions": aligned_positions,
         "diverged_passages": diverged_passages,
+        "mean_matched_prefix_tokens": round(sum(prefix_lengths) / len(prefix_lengths), 2) if prefix_lengths else None,
+        "first_token_agree_rate": round(first_token_agree / n_passages, 4) if n_passages > 0 else None,
         "top1_agree_vs_baseline": round(agree / aligned_positions, 4) if aligned_positions > 0 else None,
         "kl_vs_baseline": round(sum(kls) / len(kls), 5) if kls else None,
     }
@@ -1178,59 +1316,87 @@ def run_ppl_kl(args, sampling):
 def validate_schema_1(obj):
     if not isinstance(obj, dict):
         return False
-    req = ("service", "version", "replicas", "healthy", "endpoints")
-    if not all(k in obj for k in req):
+    req = {"service", "version", "replicas", "healthy", "endpoints"}
+    if set(obj.keys()) != req:
         return False
-    if not isinstance(obj["service"], str) or not isinstance(obj["version"], str):
+    if not isinstance(obj["service"], str) or not obj["service"].strip():
         return False
-    if not isinstance(obj["replicas"], int) or isinstance(obj["replicas"], bool) or not isinstance(obj["healthy"], bool):
+    if not isinstance(obj["version"], str) or not obj["version"].strip():
+        return False
+    if (not isinstance(obj["replicas"], int) or isinstance(obj["replicas"], bool)
+            or obj["replicas"] < 0 or not isinstance(obj["healthy"], bool)):
         return False
     if not isinstance(obj["endpoints"], list) or len(obj["endpoints"]) < 2:
         return False
-    return all(isinstance(e, dict) and isinstance(e.get("path"), str) and e.get("method") in ("GET", "POST", "PUT", "DELETE") for e in obj["endpoints"])
+    return all(
+        isinstance(e, dict)
+        and set(e.keys()) == {"path", "method"}
+        and isinstance(e.get("path"), str)
+        and bool(e["path"].strip())
+        and e.get("method") in ("GET", "POST", "PUT", "DELETE")
+        for e in obj["endpoints"]
+    )
 
 
 def validate_schema_2(obj):
-    if not isinstance(obj, dict):
+    if not isinstance(obj, dict) or set(obj.keys()) != {"priority", "tags", "owner"}:
         return False
     if obj.get("priority") not in ("low", "medium", "high", "critical"):
         return False
-    if not isinstance(obj.get("tags"), list) or not all(isinstance(t, str) for t in obj["tags"]):
+    if not isinstance(obj.get("tags"), list) or not all(isinstance(t, str) and bool(t.strip()) for t in obj["tags"]):
         return False
     owner = obj.get("owner")
-    return isinstance(owner, dict) and isinstance(owner.get("name"), str) and isinstance(owner.get("team"), str)
+    return (
+        isinstance(owner, dict)
+        and set(owner.keys()) == {"name", "team"}
+        and isinstance(owner.get("name"), str)
+        and bool(owner["name"].strip())
+        and isinstance(owner.get("team"), str)
+        and bool(owner["team"].strip())
+    )
 
 
 def validate_schema_3(obj):
-    if not isinstance(obj, dict) or not isinstance(obj.get("items"), list) or len(obj["items"]) != 3:
+    if not isinstance(obj, dict) or set(obj.keys()) != {"currency", "items"}:
+        return False
+    if not isinstance(obj.get("items"), list) or len(obj["items"]) != 3:
         return False
     for it in obj["items"]:
-        if not isinstance(it, dict) or not isinstance(it.get("sku"), str):
+        if not isinstance(it, dict) or set(it.keys()) != {"sku", "qty", "unit_price"}:
+            return False
+        if not isinstance(it.get("sku"), str) or not it["sku"].strip():
             return False
         if (
             not isinstance(it.get("qty"), int)
             or isinstance(it.get("qty"), bool)
+            or it["qty"] < 0
             or not isinstance(it.get("unit_price"), (int, float))
             or isinstance(it.get("unit_price"), bool)
+            or not math.isfinite(it["unit_price"])
+            or it["unit_price"] < 0
         ):
             return False
-    return isinstance(obj.get("currency"), str) and len(obj["currency"]) == 3
+    return isinstance(obj.get("currency"), str) and bool(re.fullmatch(r"[A-Z]{3}", obj["currency"], re.ASCII))
 
 
 def extract_json(text):
-    text = text.strip()
-    m = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.S)
+    text = (text or "").strip()
+    m = re.search(r"```(?:json)?[ \t]*\r?\n(.*?)```", text, re.S | re.I)
     if m:
         text = m.group(1).strip()
     try:
         return json.loads(text)
     except Exception:
-        m2 = re.search(r"(\{.*\})", text, re.S)
-        if m2:
+        decoder = json.JSONDecoder()
+        pos = text.find("{")
+        while pos != -1:
             try:
-                return json.loads(m2.group(1))
+                obj, _ = decoder.raw_decode(text[pos:])
+                if isinstance(obj, dict):
+                    return obj
             except Exception:
-                return None
+                pass
+            pos = text.find("{", pos + 1)
     return None
 
 
@@ -1298,7 +1464,8 @@ def run_structured_and_tools(args, modes, sampling):
         response_format={"type": "json_schema", "json_schema": {"name": "ping", "strict": True, "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}}},
         timeout=args.timeout,
     )
-    native_grammar = bool(rf_probe.get("ok"))
+    rf_obj = extract_json(rf_probe.get("content_text", "")) if rf_probe.get("ok") else None
+    native_grammar = bool(rf_probe.get("ok")) and rf_obj == {"ok": True}
 
     long_hay = "".join(make_haystack(15500, seed=777, nonce="struct_long"))
     results = {"native_json_schema_grammar": native_grammar, "native_grammar_note": None if native_grammar else rf_probe.get("error"), "matrix": {}}
@@ -1319,6 +1486,7 @@ def run_structured_and_tools(args, modes, sampling):
                     j_pass += 1
 
             t_pass = 0
+            leak_re = re.compile(r"(?:<\s*[｜|]\s*DSML\s*[｜|]|<function_calls>|<tool_call>|</tool_call>|<invoke\s+name=|<\|im_end\|>)", re.I)
             for name, pr, exp_fn, arg_ok in tool_tasks:
                 r = stream_chat(
                     args.url, args.model, [{"role": "user", "content": prefix + pr}], max_toks,
@@ -1326,11 +1494,15 @@ def run_structured_and_tools(args, modes, sampling):
                 )
                 matched = False
                 if r.get("ok"):
-                    for tc in r.get("tool_calls") or []:
+                    tcs = r.get("tool_calls") or []
+                    leaked = bool(leak_re.search(r.get("content_text") or "") or leak_re.search(r.get("reasoning_text") or ""))
+                    if (not leaked and r.get("finish_reason") == "tool_calls" and len(tcs) == 1):
+                        tc = tcs[0]
                         fn = tc.get("function") or {}
-                        if fn.get("name") == exp_fn:
+                        tc_id = tc.get("id")
+                        if isinstance(tc_id, str) and tc_id.strip() and fn.get("name") == exp_fn:
                             try:
-                                a = json.loads(fn.get("arguments") or "{}")
+                                a = json.loads(fn.get("arguments") or "")
                                 if isinstance(a, dict) and arg_ok(a):
                                     matched = True
                             except Exception:
@@ -1357,15 +1529,20 @@ def run_structured_and_tools(args, modes, sampling):
 
 
 def eval_python_sandbox(code_text, test_snippet):
-    blocks = re.findall(r"```(?:python|py)?[ \t]*\n(.*?)```", code_text, re.S)
-    code = max(blocks, key=len) if blocks else code_text
+    py_blocks = re.findall(r"```(?:python[\d.]*|py)[ \t]*\r?\n(.*?)\r?\n?```", code_text, re.S | re.I)
+    any_blocks = py_blocks or re.findall(r"```[ \t]*\r?\n(.*?)\r?\n?```", code_text, re.S)
+    code = max(any_blocks, key=len) if any_blocks else code_text
+    safe_env = {
+        k: v for k, v in os.environ.items()
+        if k in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "LANG", "LC_ALL")
+    }
     d = os.path.realpath(tempfile.mkdtemp(prefix="stdbench-"))
     try:
         path = os.path.join(d, "sol.py")
         Path(path).write_text(code + "\n\n" + test_snippet + "\n", encoding="utf-8")
         if sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
             cmd = ["/usr/bin/sandbox-exec", "-p", SANDBOX_PROFILE.format(dir=d), sys.executable, "-I", path]
-            p = subprocess.run(cmd, cwd=d, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+            p = subprocess.run(cmd, cwd=d, env=safe_env, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
             return p.returncode == 0, (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1][:120]
         if shutil.which("docker"):
             docker_cmd = [
@@ -1374,7 +1551,7 @@ def eval_python_sandbox(code_text, test_snippet):
                 "-v", f"{d}:/work:ro", "-w", "/work",
                 "python:3.12-slim", "python", "-I", "/work/sol.py",
             ]
-            p = subprocess.run(docker_cmd, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+            p = subprocess.run(docker_cmd, env=safe_env, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
             stderr_lines = p.stderr.decode(errors="replace").strip().splitlines()
             if p.returncode != 0 and any("cannot connect to the docker daemon" in ln.lower() or "error during connect" in ln.lower() for ln in stderr_lines):
                 return False, "sandbox_unavailable: docker daemon not running"
@@ -1393,7 +1570,7 @@ def check_degeneration(text):
     words = re.findall(r"\S+", text)
     n_words = len(words)
     if n_words < 100:
-        return {"degenerate": True, "reason": "too_short", "words": n_words, "repeat16_ratio": 0.0, "max_consec_line": 0}
+        return {"degenerate": True, "reason": "too_short", "words": n_words, "repeat16_ratio": 0.0, "max_consec_line": 0, "tail_200_repeats": 0, "max_sub64_repeats": 0}
 
     # 16-word n-gram repeat fraction
     ngrams16 = [tuple(words[i:i + 16]) for i in range(n_words - 15)]
@@ -1405,24 +1582,37 @@ def check_degeneration(text):
     max_consec = 1
     cur = 1
     for a, b in zip(lines, lines[1:]):
-        if a == b and len(a) >= 12:
+        if a == b and len(a) >= 4:
             cur += 1
             max_consec = max(max_consec, cur)
         else:
             cur = 1
 
-    # Trailing cycle check: does the last 256 chars repeat 3+ times in the last 1200 chars?
+    # Trailing cycle check: does the last 200 chars repeat 3+ times in the last 1200 chars?
     tail = text[-1200:]
     tail_chunk = text[-200:] if len(text) >= 200 else ""
     tail_reps = tail.count(tail_chunk) if tail_chunk.strip() else 0
 
-    degen = (rep16 > 0.35) or (max_consec >= 6) or (tail_reps >= 3)
+    # 64-char repeated substring check inside the last 1600 chars
+    sub_window = text[-1600:]
+    max_sub64 = 0
+    if len(sub_window) >= 256:
+        counts = {}
+        for i in range(0, len(sub_window) - 63, 16):
+            chunk = sub_window[i:i + 64]
+            if chunk.strip():
+                counts[chunk] = counts.get(chunk, 0) + 1
+        if counts:
+            max_sub64 = max(counts.values())
+
+    degen = (rep16 > 0.35) or (max_consec >= 6) or (tail_reps >= 3) or (max_sub64 >= 4)
     return {
         "degenerate": degen,
         "words": n_words,
         "repeat16_ratio": round(rep16, 4),
         "max_consec_line": max_consec,
         "tail_200_repeats": tail_reps,
+        "max_sub64_repeats": max_sub64,
     }
 
 
@@ -1465,11 +1655,17 @@ def run_spot_and_long_output(args, modes, sampling):
         for name, pr, test_code in code_spots:
             r = stream_chat(args.url, args.model, [{"role": "user", "content": pr}], max_toks, thinking=mode_on, sampling=sampling, timeout=args.timeout)
             ok, err = eval_python_sandbox(r.get("content_text", ""), test_code) if r.get("ok") else (False, r.get("error", ""))
-            checks.append({"name": name, "kind": "code", "pass": ok, "note": "" if ok else err})
+            checks.append({
+                "name": name,
+                "kind": "code",
+                "pass": ok,
+                "sandbox_unavailable": str(err).startswith("sandbox_unavailable"),
+                "note": "" if ok else err,
+            })
         for name, pr, gold in math_spots:
             r = stream_chat(args.url, args.model, [{"role": "user", "content": pr}], max_toks, thinking=mode_on, sampling=sampling, timeout=args.timeout)
-            txt = r.get("content_text", "")
-            m = re.findall(r"Answer:\s*(-?\d+)", txt)
+            txt = r.get("content_text", "") if r.get("ok") else ""
+            m = re.findall(r"(?:\*\*Answer:\*\*|\*\*Answer\*\*:|Answer:)\s*(?:\*\*)?(-?\d+)", txt)
             got = m[-1] if m else None
             checks.append({"name": name, "kind": "reasoning", "pass": (got == gold), "got": got, "gold": gold})
         passed = sum(1 for c in checks if c["pass"])
@@ -1482,8 +1678,22 @@ def run_spot_and_long_output(args, modes, sampling):
                 args.url, args.model, [{"role": "user", "content": long_prompt}],
                 args.long_out_tokens, thinking=mode_on, sampling=sampling, timeout=args.timeout,
             )
-            full_txt = (r_long.get("content_text") or "") or (r_long.get("reasoning_text") or "")
-            deg = check_degeneration(full_txt) if r_long.get("ok") else {"degenerate": True, "reason": r_long.get("error")}
+            if r_long.get("ok"):
+                c_txt = r_long.get("content_text") or ""
+                r_txt = r_long.get("reasoning_text") or ""
+                c_deg = check_degeneration(c_txt) if c_txt.strip() else None
+                r_deg = check_degeneration(r_txt) if r_txt.strip() else None
+                if c_deg and r_deg:
+                    deg = dict(c_deg)
+                    deg["reasoning_degenerate"] = r_deg["degenerate"]
+                    deg["degenerate"] = c_deg["degenerate"] or r_deg["degenerate"]
+                    if r_deg["degenerate"] and not c_deg["degenerate"]:
+                        deg["reason"] = "reasoning_loop"
+                else:
+                    deg = c_deg or r_deg or {"degenerate": True, "reason": "empty_output"}
+            else:
+                deg = {"degenerate": True, "reason": r_long.get("error")}
+            tps_val = r_long.get("decode_tps")
             out["long_output_degeneration"][key] = {
                 "target_max_tokens": args.long_out_tokens,
                 "ok": r_long.get("ok"),
@@ -1491,7 +1701,7 @@ def run_spot_and_long_output(args, modes, sampling):
                 "reasoning_tokens": r_long.get("reasoning_tokens", 0),
                 "answer_tokens": r_long.get("answer_tokens", 0),
                 "finish_reason": r_long.get("finish_reason"),
-                "decode_tps": round(r_long.get("decode_tps", 0.0), 2),
+                "decode_tps": round(tps_val, 2) if isinstance(tps_val, (int, float)) else None,
                 "wall_s": round(r_long.get("wall_s", 0.0), 2),
                 **deg,
             }
@@ -1563,7 +1773,7 @@ def render_markdown(report):
             lines.append("|---|---|---|---|---|---|---|---|---|")
             for r in d["depths"]:
                 if not r.get("ok"):
-                    lines.append(f"| {r['depth_requested']} | FAIL | — | — | — | — | — | — | {r['memory']['peak_gpu_in_use_gib']} ({r.get('error', '')[:40]}) |")
+                    lines.append(f"| {r['depth_requested']} | FAIL | — | — | — | — | — | — | {r['memory']['peak_gpu_in_use_gib']} ({(r.get('error') or '')[:40]}) |")
                     continue
                 co = r["cold"]
                 ca = r.get("cached") or {}
@@ -1770,11 +1980,12 @@ def main():
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2))
+    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"Wrote JSON report: {out_path}", flush=True)
 
     md_path = Path(args.md) if args.md else out_path.with_suffix(".md")
-    md_path.write_text(render_markdown(report))
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text(render_markdown(report), encoding="utf-8")
     print(f"Wrote Markdown report: {md_path}", flush=True)
 
     if not args.no_dashboard and (ROOT / "build_dashboard.py").exists():

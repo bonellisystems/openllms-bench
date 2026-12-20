@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import statistics
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -33,12 +35,20 @@ DSML_LEAK_RE = re.compile(
     r"(?:<\s*[｜|]\s*DSML\s*[｜|]|<function_calls>|<tool_call>|</tool_call>|<invoke\s+name=|<\|im_end\|>|<think>|</think>)",
     re.IGNORECASE,
 )
+TOOL_LEAK_RE = re.compile(
+    r"(?:<\s*[｜|]\s*DSML\s*[｜|]|<function_calls>|<tool_call>|</tool_call>|<invoke\s+name=|<\|im_end\|>)",
+    re.IGNORECASE,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def normalize_v1_url(url: str) -> str:
     u = (url or "").strip().rstrip("/")
+    for suffix in ("/v1/chat/completions", "/chat/completions"):
+        if u.endswith(suffix):
+            u = u[:-len(suffix)]
+            break
     if not u.endswith("/v1"):
         u = u + "/v1"
     return u
@@ -169,7 +179,7 @@ def validate_strict_json(text: str) -> bool:
         return False
     if obj["status"] not in ("healthy", "degraded", "critical"):
         return False
-    if not isinstance(obj["latency_p99_ms"], (int, float)) or isinstance(obj["latency_p99_ms"], bool):
+    if not isinstance(obj["latency_p99_ms"], (int, float)) or isinstance(obj["latency_p99_ms"], bool) or not math.isfinite(obj["latency_p99_ms"]):
         return False
     incs = obj["incidents"]
     if not isinstance(incs, list) or len(incs) < 3:
@@ -183,7 +193,7 @@ def validate_strict_json(text: str) -> bool:
         if inc["severity"] not in ("sev1", "sev2", "sev3") or not isinstance(inc["mitigated"], bool):
             return False
     recs = obj["recommendations"]
-    if not isinstance(recs, list) or len(recs) < 3 or not all(isinstance(x, str) and x for x in recs):
+    if not isinstance(recs, list) or len(recs) < 3 or not all(isinstance(x, str) and x.strip() for x in recs):
         return False
     return True
 
@@ -209,72 +219,109 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
     usage: dict[str, Any] = {}
     finish_reason = None
 
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
-            try:
-                evt = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-            if evt.get("usage"):
-                usage = evt["usage"]
-            choices = evt.get("choices") or []
-            if not choices:
-                continue
-            ch = choices[0]
-            if ch.get("finish_reason"):
-                finish_reason = ch["finish_reason"]
-            delta = ch.get("delta") or {}
-            c_piece = delta.get("content")
-            r_piece = delta.get("reasoning_content") or delta.get("reasoning")
-            tcs = delta.get("tool_calls")
-            if c_piece or r_piece or tcs:
-                now = time.perf_counter()
-                if t_first is None:
-                    t_first = now
-                t_last = now
-            if c_piece:
-                content_parts.append(c_piece)
-            if r_piece:
-                reasoning_parts.append(r_piece)
-            if tcs:
-                for tc in tcs:
-                    idx = int(tc.get("index", 0))
-                    slot = tool_calls_by_idx.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                    if tc.get("id"):
-                        slot["id"] = tc["id"]
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        slot["function"]["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        slot["function"]["arguments"] += fn["arguments"]
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str:
+                    continue
+                if data_str == "[DONE]":
+                    break
+                try:
+                    evt = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(evt, dict):
+                    continue
+                if evt.get("error") is not None:
+                    return {
+                        "ok": False,
+                        "error": str(evt["error"])[:300],
+                        "ttft_ms": None,
+                        "decode_tps": None,
+                        "wall_s": round(time.perf_counter() - t_start, 3),
+                        "prompt_tokens": 0,
+                        "cached_tokens": 0,
+                        "completion_tokens": 0,
+                        "finish_reason": "error",
+                        "content": "",
+                        "reasoning_len": 0,
+                        "tool_calls": [],
+                        "leak": False,
+                    }
+                if evt.get("usage"):
+                    usage = evt["usage"]
+                choices = evt.get("choices") or []
+                if not choices:
+                    continue
+                ch = choices[0]
+                if ch.get("finish_reason"):
+                    finish_reason = ch["finish_reason"]
+                delta = ch.get("delta") or {}
+                c_piece = delta.get("content")
+                r_piece = delta.get("reasoning_content") or delta.get("reasoning")
+                tcs = delta.get("tool_calls")
+                if c_piece or r_piece or tcs:
+                    now = time.perf_counter()
+                    if t_first is None:
+                        t_first = now
+                    t_last = now
+                if c_piece:
+                    content_parts.append(c_piece)
+                if r_piece:
+                    reasoning_parts.append(r_piece)
+                if tcs:
+                    for tc in tcs:
+                        raw_idx = tc.get("index")
+                        idx = int(raw_idx) if type(raw_idx) is int and raw_idx >= 0 else 0
+                        slot = tool_calls_by_idx.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                        if tc.get("id"):
+                            slot["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            slot["function"]["arguments"] += fn["arguments"]
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+            "ttft_ms": None,
+            "decode_tps": None,
+            "wall_s": round(time.perf_counter() - t_start, 3),
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 0,
+            "finish_reason": "error",
+            "content": "",
+            "reasoning_len": 0,
+            "tool_calls": [],
+            "leak": False,
+        }
 
     t_end = time.perf_counter()
-    ttft_ms = ((t_first - t_start) * 1000.0) if t_first is not None else ((t_end - t_start) * 1000.0)
+    ttft_ms = round((t_first - t_start) * 1000.0, 1) if t_first is not None else None
     decode_s = (t_last - t_first) if (t_first is not None and t_last is not None) else 0.0
     comp_toks = int(usage.get("completion_tokens", 0) or 0)
     prompt_toks = int(usage.get("prompt_tokens", 0) or 0)
     cached_toks = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
-    # Standard decode tok/s = (comp_toks - 1) / decode_s; emit None if server omitted usage
-    if comp_toks > 1 and decode_s > 1e-6:
+    # Standard decode tok/s = (comp_toks - 1) / decode_s; emit None on omitted usage or single batched flush
+    if comp_toks > 1 and decode_s > 1e-4:
         decode_tps: float | None = round((comp_toks - 1) / decode_s, 1)
-    elif comp_toks > 0:
-        decode_tps = round(comp_toks / max(t_end - t_start, 1e-6), 1)
     else:
         decode_tps = None
 
     content = "".join(content_parts)
     reasoning = "".join(reasoning_parts)
     tool_calls = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx.keys())]
-    leak = bool(DSML_LEAK_RE.search(content))
+    leak = bool(DSML_LEAK_RE.search(content) or TOOL_LEAK_RE.search(reasoning))
 
     return {
-        "ttft_ms": round(ttft_ms, 1),
+        "ok": True,
+        "ttft_ms": ttft_ms,
         "decode_tps": decode_tps,
         "wall_s": round(t_end - t_start, 3),
         "prompt_tokens": prompt_toks,
@@ -291,21 +338,35 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
 def validate_tool_calls(tool_calls: list[dict[str, Any]]) -> bool:
     if not tool_calls:
         return False
-    valid_names = {"read_symbol", "run_build_check"}
+    matched_target = False
     for tc in tool_calls:
+        if not isinstance(tc, dict):
+            return False
+        tc_id = tc.get("id")
+        if not isinstance(tc_id, str) or not tc_id.strip():
+            return False
         fn = tc.get("function") or {}
         name = fn.get("name")
-        if name not in valid_names:
+        raw_args = fn.get("arguments")
+        if not isinstance(raw_args, str) or not raw_args.strip():
             return False
         try:
-            args = json.loads(fn.get("arguments") or "{}")
+            args = json.loads(raw_args)
         except Exception:
             return False
-        if name == "read_symbol" and not (isinstance(args.get("file"), str) and isinstance(args.get("symbol"), str)):
+        if not isinstance(args, dict):
             return False
-        if name == "run_build_check" and not isinstance(args.get("target"), str):
+        if name == "read_symbol":
+            file_arg = args.get("file")
+            sym_arg = args.get("symbol")
+            if (isinstance(file_arg, str) and "loop.zig" in file_arg
+                    and isinstance(sym_arg, str) and sym_arg.strip() == "LoopAdapter"):
+                matched_target = True
+            else:
+                return False
+        else:
             return False
-    return True
+    return matched_target
 
 
 def main() -> int:
@@ -317,6 +378,8 @@ def main() -> int:
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.reps < 1:
+        ap.error("--reps must be >= 1")
 
     repo_ctx = build_repo_context_7k()
 
@@ -390,7 +453,7 @@ def main() -> int:
                     "type": "json_schema",
                     "json_schema": {"name": "sre_report", "strict": True, "schema": JSON_SCHEMA},
                 },
-                "max_tokens": 768,
+                "max_tokens": 1024,
             },
         ),
         (
@@ -419,14 +482,18 @@ def main() -> int:
         ("max", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "max", "chat_template_kwargs": {"enable_thinking": True}}),
     ]
 
-    # Pre-warm the ~7K Agentic repo prefix once so Agentic measures steady cached-repo agent turns
-    print(f"Pre-warming ~7K Agentic repo prefix on {args.model}...", flush=True)
-    warm_body = dict(workloads[-1][1], model=args.model, temperature=0.0, chat_template_kwargs={"enable_thinking": False})
-    warm_r = stream_request(args.url, warm_body, api_key=args.api_key)
-    print(f"  warmed: prompt_tokens={warm_r['prompt_tokens']}, cached={warm_r['cached_tokens']}, ttft={warm_r['ttft_ms']} ms", flush=True)
-
     summary: dict[str, Any] = {"model": args.model, "reps": args.reps, "workloads": {}}
     for wname, wbase in workloads:
+        if wname == "Agentic":
+            # Pre-warm the ~7K Agentic repo prefix immediately before Agentic so cache stays hot
+            print(f"Pre-warming ~7K Agentic repo prefix on {args.model}...", flush=True)
+            warm_body = dict(wbase, model=args.model, temperature=0.0, chat_template_kwargs={"enable_thinking": False})
+            warm_r = stream_request(args.url, warm_body, api_key=args.api_key)
+            print(
+                f"  warmed: ok={warm_r.get('ok')} prompt_tokens={warm_r['prompt_tokens']}, "
+                f"cached={warm_r['cached_tokens']}, ttft={warm_r['ttft_ms']} ms",
+                flush=True,
+            )
         wres: dict[str, Any] = {"modes": {}, "leaks": 0, "valid_count": 0, "total_runs": 0}
         all_ttfts: list[float] = []
         for mname, mextra in modes:
@@ -438,30 +505,31 @@ def main() -> int:
                 if mname in ("low", "max"):
                     body["seed"] = 20261203 + rep
                     body["max_tokens"] = max(int(body.get("max_tokens", 512)), args.thinking_max_tokens)
-                elif wname == "JSON":
-                    body["max_tokens"] = 1024
                 r = stream_request(args.url, body, api_key=args.api_key)
-                valid = True
-                if wname == "JSON":
+                valid = bool(r.get("ok"))
+                if valid and wname == "JSON":
                     valid = validate_strict_json(r["content"])
-                elif wname == "Agentic":
+                elif valid and wname == "Agentic":
                     valid = validate_tool_calls(r["tool_calls"])
                 r["valid"] = valid
                 runs.append(r)
                 wres["leaks"] += int(r["leak"])
                 wres["valid_count"] += int(valid)
                 wres["total_runs"] += 1
-                all_ttfts.append(r["ttft_ms"])
+                if r["ttft_ms"] is not None:
+                    all_ttfts.append(r["ttft_ms"])
                 tps_str = f"{r['decode_tps']:6.1f}" if r["decode_tps"] is not None else "   n/a"
+                ttft_str = f"{r['ttft_ms']:6.1f}" if r["ttft_ms"] is not None else "   n/a"
                 print(
                     f"  [{wname:7s} | {mname:3s} | r{rep+1}] {tps_str} tok/s | "
-                    f"TTFT {r['ttft_ms']:6.1f} ms | toks={r['completion_tokens']:4d} | "
+                    f"TTFT {ttft_str} ms | toks={r['completion_tokens']:4d} | "
                     f"cached={r['cached_tokens']:4d} | valid={valid} | leak={r['leak']}",
                     flush=True,
                 )
             tps_vals = [x["decode_tps"] for x in runs if x["decode_tps"] is not None]
+            ttft_vals = [x["ttft_ms"] for x in runs if x["ttft_ms"] is not None]
             med_tps = round(statistics.median(tps_vals), 1) if tps_vals else None
-            med_ttft = round(statistics.median(x["ttft_ms"] for x in runs), 1)
+            med_ttft = round(statistics.median(ttft_vals), 1) if ttft_vals else None
             wres["modes"][mname] = {
                 "median_tps": med_tps,
                 "median_ttft_ms": med_ttft,
@@ -470,7 +538,7 @@ def main() -> int:
                     for x in runs
                 ],
             }
-        wres["median_ttft_ms"] = round(statistics.median(all_ttfts), 1)
+        wres["median_ttft_ms"] = round(statistics.median(all_ttfts), 1) if all_ttfts else None
         summary["workloads"][wname] = wres
 
     out_path = Path(args.out)
@@ -493,7 +561,8 @@ def main() -> int:
         else:
             val = f"`{w['leaks']}` leaks"
         fmt_tps = lambda v: f"{v:.1f}" if v is not None else "n/a"
-        print(f"| **{wname}** | {fmt_tps(off)} | {fmt_tps(low)} | {fmt_tps(mx)} | {ttft:.0f} | {val} |")
+        ttft_s = f"{ttft:.0f}" if ttft is not None else "n/a"
+        print(f"| **{wname}** | {fmt_tps(off)} | {fmt_tps(low)} | {fmt_tps(mx)} | {ttft_s} | {val} |")
     return 0
 
 

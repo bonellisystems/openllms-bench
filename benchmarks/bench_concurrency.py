@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import os
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -50,15 +51,19 @@ class StreamState:
             value = event.get(key)
             if value is not None and (not isinstance(value, str) or self.identity.setdefault(key, value) != value):
                 raise ValueError("Stream identity changed")
-        usage = event.get("usage") or {}
-        if "completion_tokens" in usage:
+        usage = event.get("usage")
+        if usage is None:
+            usage = {}
+        if not isinstance(usage, dict):
+            raise ValueError("Invalid streaming usage")
+        if "completion_tokens" in usage and usage["completion_tokens"] is not None:
             count = usage["completion_tokens"]
             previous = self.last_count
             details = usage.get("completion_tokens_details") or {}
-            thought = details.get("reasoning_tokens")
+            thought = details.get("reasoning_tokens") if isinstance(details, dict) else None
             if (type(count) is not int or not previous <= count <= self.max_tokens
                     or (thought is not None and (type(thought) is not int or not 0 <= thought <= count))
-                    or (self.finish and self.usage.get("completion_tokens") and previous != count)):
+                    or (self.finish and self.usage.get("completion_tokens") is not None and previous != count)):
                 raise ValueError("Inconsistent streaming token counts")
             self.usage = usage
             self.last_count = count
@@ -75,10 +80,11 @@ class StreamState:
         if any(not isinstance(part, str) for part in parts):
             raise ValueError("Non-text stream")
         self.has_text |= any(part.strip() for part in parts)
-        if any(parts) and "completion_tokens" not in usage:
-            # A previous usage event only covered the prefix up to that point.
+        finish = choice.get("finish_reason")
+        if (any(parts) or finish is not None) and usage.get("completion_tokens") is None:
+            # A previous usage event only covered the prefix up to that point (before this delta or EOS).
             self.usage = {}
-        self.finish = choice.get("finish_reason")
+        self.finish = finish
         if self.finish not in (None, "stop", "length", "max_tokens", "content_filter"):
             raise ValueError("Unsupported finish reason")
         return delta, any(parts)
@@ -93,6 +99,8 @@ def one_stream(
     thinking: str = "off",
     temperature: float = 0.0,
     api_key: str = "openllms",
+    no_template_kwargs: bool = False,
+    barrier: threading.Barrier | None = None,
 ) -> dict[str, Any]:
     prompt = (
         f"Write a clean, well-structured Python class implementing an AVL balanced binary search tree "
@@ -108,12 +116,18 @@ def one_stream(
     }
     if thinking == "off":
         payload["reasoning_effort"] = "none"
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if not no_template_kwargs:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
     else:
         payload["reasoning_effort"] = thinking
-        payload["chat_template_kwargs"] = {"enable_thinking": True}
+        if not no_template_kwargs:
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
 
     base = url.rstrip("/")
+    for suffix in ("/v1/chat/completions", "/chat/completions"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)]
+            break
     endpoint = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
     req = urllib.request.Request(
         endpoint,
@@ -121,16 +135,26 @@ def one_stream(
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key or 'openllms'}"},
         method="POST",
     )
+    if barrier is not None:
+        try:
+            barrier.wait(timeout=30.0)
+        except threading.BrokenBarrierError:
+            pass
     t0 = time.perf_counter()
     ttft = None
     last_token = None
     stream = StreamState(max_tok)
+    saw_sse = False
+    non_sse_lines: list[str] = []
     try:
         with urllib.request.urlopen(req, timeout=300) as r:
             for raw in r:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
+                    if not saw_sse and line and len(non_sse_lines) < 16:
+                        non_sse_lines.append(line)
                     continue
+                saw_sse = True
                 data = line[5:].strip()
                 if data == "[DONE]":
                     break
@@ -141,6 +165,15 @@ def one_stream(
                     last_token = time.perf_counter() - t0
                     if ttft is None:
                         ttft = last_token
+        if not saw_sse and non_sse_lines:
+            raw_body = "\n".join(non_sse_lines)
+            try:
+                err_obj = json.loads(raw_body)
+            except ValueError:
+                err_obj = None
+            if isinstance(err_obj, dict) and err_obj.get("error") is not None:
+                raise ValueError(f"Server error: {err_obj['error']}")
+            raise ValueError(f"Non-SSE response: {raw_body[:200]}")
         dt = time.perf_counter() - t0
         toks = stream.usage.get("completion_tokens")
         finish_reason = stream.finish
@@ -176,7 +209,10 @@ def main() -> int:
     ap.add_argument("--levels", default="1,4,8,16,32,64,96,128,192,256,320,360,368,384",
                     help="Comma-separated concurrency levels")
     ap.add_argument("--max-tokens", type=int, default=256)
-    ap.add_argument("--thinking", default="off", choices=["off", "low", "high", "xhigh", "max"])
+    ap.add_argument("--thinking", default="off", choices=["off", "low", "medium", "high", "xhigh", "max"])
+    ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs")
+    ap.add_argument("--warmup", type=int, default=0, help="Number of untimed warmup requests before sweep")
+    ap.add_argument("--no-stop-on-all-error", dest="stop_on_all_error", action="store_false", default=True)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--slo-ttft-s", type=float, default=2.0)
     ap.add_argument("--slo-min-per-stream", type=float, default=15.0)
@@ -187,12 +223,20 @@ def main() -> int:
     backends = [u.strip() for u in args.backends.split(",") if u.strip()]
     levels = [int(x) for x in args.levels.split(",") if x.strip()]
     if (not levels or not backends or min(levels) < 1 or levels != sorted(set(levels))
-            or args.max_tokens < 1 or not 0 <= args.temperature <= 2):
-        ap.error("Provide backends, increasing positive levels, a positive token budget and a valid temperature")
+            or args.max_tokens < 1 or args.warmup < 0 or not 0 <= args.temperature <= 2):
+        ap.error("Provide backends, increasing positive levels, a positive token budget, nonnegative warmup, and valid temperature")
+
+    for w in range(args.warmup):
+        one_stream(
+            backends[w % len(backends)], args.model, -(w + 1),
+            max_tok=min(64, args.max_tokens), thinking=args.thinking, temperature=args.temperature,
+            api_key=args.api_key, no_template_kwargs=args.no_template_kwargs,
+        )
 
     rows: list[dict[str, Any]] = []
     for c in levels:
         tasks = [(backends[i % len(backends)], i) for i in range(c)]
+        barrier = threading.Barrier(c) if c > 1 else None
         t0 = time.perf_counter()
         with ThreadPoolExecutor(max_workers=c) as ex:
             res = list(
@@ -200,7 +244,8 @@ def main() -> int:
                     lambda x: one_stream(
                         x[0], args.model, x[1],
                         max_tok=args.max_tokens, thinking=args.thinking, temperature=args.temperature,
-                        api_key=args.api_key,
+                        api_key=args.api_key, no_template_kwargs=args.no_template_kwargs,
+                        barrier=barrier,
                     ),
                     tasks,
                 )
@@ -211,12 +256,14 @@ def main() -> int:
         end_stop = sum(1 for r in ok_res if r.get("finish_reason") == "stop" and r["toks"] < args.max_tokens)
         tot_tok = sum(r["toks"] for r in ok_res)
         agg = tot_tok / wall if wall > 0 else 0.0
-        per_stream_wall = agg / c if c > 0 else 0.0
+        batch_agg_per_stream = agg / c if c > 0 else 0.0
+        wall_rates = [r["toks"] / r["dt"] for r in ok_res if r["dt"] > 0]
+        per_stream_wall = sum(wall_rates) / c if (c > 0 and wall_rates) else 0.0
         rates = [(r["toks"] - 1) / r["decode_s"] for r in ok_res if r["decode_s"] > 0 and r["toks"] > 1]
         per_stream_dec = sum(rates) / len(rates) if rates and len(rates) == c else None
         events = [(r["start"], 1) for r in ok_res] + [(r["start"] + r["dt"], -1) for r in ok_res]
         active = peak = 0
-        for _, change in sorted(events):
+        for _, change in sorted(events, key=lambda x: (x[0], -x[1])):
             active += change
             peak = max(peak, active)
         ttfts = [r["ttft"] for r in ok_res]
@@ -236,6 +283,7 @@ def main() -> int:
             "wall_s": round(wall, 2),
             "agg_tok_s": round(agg, 1),
             "per_stream_wall_tok_s": round(per_stream_wall, 2),
+            "batch_agg_per_stream_tok_s": round(batch_agg_per_stream, 2),
             "per_stream_dec_tok_s": round(per_stream_dec, 2) if per_stream_dec is not None else None,
             "p50_ttft_s": round(p50, 3) if p50 is not None else None,
             "p95_ttft_s": round(p95, 3) if p95 is not None else None,
@@ -250,6 +298,8 @@ def main() -> int:
             f"p50={p50_s} p95={p95_s} | SLO={'PASS' if slo_ok else 'CLIFF/FAIL'}",
             flush=True,
         )
+        if args.stop_on_all_error and len(ok_res) == 0:
+            break
 
     passed = [r for r in rows if r["slo_pass"]]
     best_slo = max(passed, key=lambda r: r["concurrency"]) if passed else None
@@ -270,7 +320,7 @@ def main() -> int:
     out_path.write_text(
         json.dumps(
             {
-                "schema": "openllms-concurrency-slo/2.3",
+                "schema": "openllms-concurrency-slo/2.4",
                 "backends": backends,
                 "model": args.model,
                 "max_tokens": args.max_tokens,

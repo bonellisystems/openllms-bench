@@ -86,32 +86,46 @@ def hottest_hid_die(hid: dict):
     return max(all_vals) if all_vals else None
 
 
+def _num_ok(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+
 def gpuph_busy_share(gpuph: dict):
-    if not gpuph:
+    if not isinstance(gpuph, dict) or not gpuph:
         return None
-    total = sum(v for v in gpuph.values() if isinstance(v, (int, float)) and v >= 0)
+    total = sum(v for v in gpuph.values() if _num_ok(v))
     if total <= 0:
         return None
     off = gpuph.get("OFF", 0)
+    if not _num_ok(off):
+        off = 0
     return max(0.0, min(1.0, 1.0 - (off / total)))
 
 
 def cltm_capped_share(gpu_cltm: dict):
-    if not gpu_cltm:
+    if not isinstance(gpu_cltm, dict) or not gpu_cltm:
         return None
-    total = sum(v for v in gpu_cltm.values() if isinstance(v, (int, float)) and v >= 0)
+    total = 0.0
+    no_cltm = 0.0
+    for k, v in gpu_cltm.items():
+        if not _num_ok(v):
+            continue
+        if k == "NO_CLTM":
+            total += v
+            no_cltm += v
+        elif pstate_num(k) is not None:
+            total += v
     if total <= 0:
-        return 0.0
-    no_cltm = gpu_cltm.get("NO_CLTM", 0)
+        return None
     return max(0.0, min(1.0, 1.0 - (no_cltm / total)))
 
 
 def deepest_cltm_state(gpu_cltm: dict):
-    if not gpu_cltm:
+    if not isinstance(gpu_cltm, dict) or not gpu_cltm:
         return None
     deepest = None
     for k, v in gpu_cltm.items():
-        if k == "NO_CLTM" or not isinstance(v, (int, float)) or v <= 0:
+        if k == "NO_CLTM" or not _num_ok(v) or v <= 0:
             continue
         n = pstate_num(k)
         if n is not None:
@@ -121,11 +135,11 @@ def deepest_cltm_state(gpu_cltm: dict):
 
 
 def highest_bst_state(bst: dict):
-    if not bst:
+    if not isinstance(bst, dict) or not bst:
         return None
     highest = None
     for k, v in bst.items():
-        if not isinstance(v, (int, float)) or v <= 0:
+        if not _num_ok(v) or v <= 0:
             continue
         n = pstate_num(k)
         if n is not None:
@@ -140,10 +154,13 @@ def analyze_samples(samples: list, machine: dict) -> dict:
     has_bst = any(isinstance(s.get("bstgpuph"), dict) and len(s["bstgpuph"]) > 0 for s in samples)
     has_gpu_w = any(isinstance(s.get("gpu_w"), (int, float)) for s in samples)
 
-    # Decide load rule: >50 W if the Mac ever reaches 50 W, otherwise >50% GPUPH busy.
-    ever_over_50w = any(
-        isinstance(s.get("gpu_w"), (int, float)) and s["gpu_w"] > 50.0 for s in samples
-    )
+    # Decide load rule: >50 W if at least 3 samples (or >=1.5s) exceed 50 W, otherwise >50% GPUPH busy.
+    over_50w_samples = [
+        float(s.get("dt") or 0.5)
+        for s in samples
+        if _num_ok(s.get("gpu_w")) and s["gpu_w"] > 50.0
+    ]
+    ever_over_50w = len(over_50w_samples) >= 3 or sum(over_50w_samples) >= 1.5
     if ever_over_50w:
         load_rule = ">50 W"
     else:
@@ -152,7 +169,7 @@ def analyze_samples(samples: list, machine: dict) -> dict:
     def is_under_load(s: dict) -> bool:
         if ever_over_50w:
             w = s.get("gpu_w")
-            return isinstance(w, (int, float)) and w > 50.0
+            return _num_ok(w) and w > 50.0
         b = gpuph_busy_share(s.get("gpuph"))
         return b is not None and b > 0.50
 
@@ -171,11 +188,11 @@ def analyze_samples(samples: list, machine: dict) -> dict:
         if hb is not None and (global_highest_bst is None or hb > global_highest_bst):
             global_highest_bst = hb
 
-    first_load_t = None
     cap_onset_s = None
     tvs1_at_onset = None
     load_time_s = 0.0
     capped_time_s = 0.0
+    has_cltm_under_load = False
     deepest_cltm = None
 
     busy_samples = 0
@@ -188,6 +205,7 @@ def analyze_samples(samples: list, machine: dict) -> dict:
     peak_fan_tgt = None
     peak_fan_act = None
     f0mx = None
+    f1mx = None
 
     hottest_die = None
     max_tvdg = None
@@ -197,43 +215,44 @@ def analyze_samples(samples: list, machine: dict) -> dict:
     gpuph_busy_load = []
 
     for s, smc in enriched:
-        dt = float(s.get("dt") or 0.5)
-        t = float(s.get("t") or 0.0)
+        raw_dt = s.get("dt")
+        dt = float(raw_dt) if _num_ok(raw_dt) and raw_dt > 0 else 0.5
 
         die = hottest_hid_die(s.get("hid"))
         if die is not None and (hottest_die is None or die > hottest_die):
             hottest_die = die
 
         tp = s.get("thermal_pressure")
-        if isinstance(tp, (int, float)) and (peak_tp is None or tp > peak_tp):
+        if _num_ok(tp) and (peak_tp is None or tp > peak_tp):
             peak_tp = int(tp)
 
         if smc:
             for fk in ("F0Tg", "F1Tg"):
                 v = smc.get(fk)
-                if isinstance(v, (int, float)) and (peak_fan_tgt is None or v > peak_fan_tgt):
+                if _num_ok(v) and (peak_fan_tgt is None or v > peak_fan_tgt):
                     peak_fan_tgt = v
             for fk in ("F0Ac", "F1Ac"):
                 v = smc.get(fk)
-                if isinstance(v, (int, float)) and (peak_fan_act is None or v > peak_fan_act):
+                if _num_ok(v) and (peak_fan_act is None or v > peak_fan_act):
                     peak_fan_act = v
-            if isinstance(smc.get("F0Mx"), (int, float)) and smc["F0Mx"] > 0:
+            if _num_ok(smc.get("F0Mx")) and smc["F0Mx"] > 0:
                 f0mx = smc["F0Mx"]
-            if isinstance(smc.get("TVDG"), (int, float)):
+            if _num_ok(smc.get("F1Mx")) and smc["F1Mx"] > 0:
+                f1mx = smc["F1Mx"]
+            if isinstance(smc.get("TVDG"), (int, float)) and not isinstance(smc.get("TVDG"), bool):
                 if max_tvdg is None or smc["TVDG"] > max_tvdg:
                     max_tvdg = smc["TVDG"]
-            if isinstance(smc.get("TVS1"), (int, float)):
+            if isinstance(smc.get("TVS1"), (int, float)) and not isinstance(smc.get("TVS1"), bool):
                 if max_tvs1 is None or smc["TVS1"] > max_tvs1:
                     max_tvs1 = smc["TVS1"]
 
-        if isinstance(s.get("smc"), dict) and isinstance(s["smc"].get("PD0R"), (int, float)):
+        if isinstance(s.get("smc"), dict) and _num_ok(s["smc"].get("PD0R")):
             pd0r_vals.append(s["smc"]["PD0R"])
 
         if not is_under_load(s):
             continue
 
-        if first_load_t is None:
-            first_load_t = t
+        load_before_s = load_time_s
         load_time_s += dt
 
         b = gpuph_busy_share(s.get("gpuph"))
@@ -244,31 +263,33 @@ def analyze_samples(samples: list, machine: dict) -> dict:
         if isinstance(s.get("bstgpuph"), dict) and global_highest_bst is not None:
             busy_samples += 1
             top_key = f"P{global_highest_bst}"
-            if s["bstgpuph"].get(top_key, 0) > 0:
+            top_val = s["bstgpuph"].get(top_key, 0)
+            if _num_ok(top_val) and top_val > 0:
                 top_bst_requested += 1
 
         cshare = cltm_capped_share(s.get("gpu_cltm")) if has_cltm else None
         if cshare is not None:
+            has_cltm_under_load = True
             capped_time_s += cshare * dt
             if cshare > 0.0 and cap_onset_s is None:
-                cap_onset_s = max(0.0, t - first_load_t)
-                if smc and isinstance(smc.get("TVS1"), (int, float)):
+                cap_onset_s = max(0.0, load_before_s)
+                if smc and isinstance(smc.get("TVS1"), (int, float)) and not isinstance(smc.get("TVS1"), bool):
                     tvs1_at_onset = smc["TVS1"]
             dc = deepest_cltm_state(s.get("gpu_cltm"))
             if dc is not None and (deepest_cltm is None or dc < deepest_cltm):
                 deepest_cltm = dc
 
         w = s.get("gpu_w")
-        if isinstance(w, (int, float)):
+        if _num_ok(w):
             w_all_load.append(w)
             if cshare is not None and cshare > 0.0:
                 w_while_capped.append(w)
             elif cap_onset_s is None:
                 w_before_cap.append(w)
 
-    pct_capped = (100.0 * capped_time_s / load_time_s) if (has_cltm and load_time_s > 0) else 0.0
+    pct_capped = (100.0 * capped_time_s / load_time_s) if (has_cltm_under_load and load_time_s > 0) else 0.0
 
-    if not has_cltm:
+    if not has_cltm or not has_cltm_under_load:
         verdict = "UNKNOWN"
     elif cap_onset_s is not None:
         verdict = "CAPPED"
@@ -303,6 +324,7 @@ def analyze_samples(samples: list, machine: dict) -> dict:
         "peak_fan_tgt": peak_fan_tgt,
         "peak_fan_act": peak_fan_act,
         "f0mx": f0mx,
+        "f1mx": f1mx,
         "hottest_die": hottest_die,
         "max_tvdg": max_tvdg,
         "max_tvs1": max_tvs1,
@@ -410,8 +432,7 @@ def run_self_check(samples: list) -> bool:
             print("WARNING: F0Mx out of 1,000..10,000 rpm — readings look wrong.")
             ok = False
     else:
-        print("WARNING: F0Mx missing from AppleSMC — readings look wrong.")
-        ok = False
+        print("INFO: F0Mx missing from AppleSMC (expected on fanless Macs).")
 
     # Print sample key presence for TVS1, TVDG, PD0R, F0Ac, F0Tg
     smc0 = next((s["smc"] for s in samples if isinstance(s.get("smc"), dict)), {})
@@ -437,10 +458,13 @@ def main():
 
         def handle_sig(signum, frame):
             stop_flag["stop"] = True
+            raise KeyboardInterrupt
 
         signal.signal(signal.SIGINT, handle_sig)
         signal.signal(signal.SIGTERM, handle_sig)
 
+        if args.jsonl:
+            Path(args.jsonl).parent.mkdir(parents=True, exist_ok=True)
         out_fp = open(args.jsonl, "w", encoding="utf-8") if args.jsonl else None
         if out_fp:
             out_fp.write(json.dumps({"machine": machine}) + "\n")
@@ -461,7 +485,7 @@ def main():
                     s = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if "t" not in s:
+                if not isinstance(s, dict) or "t" not in s:
                     continue
                 samples.append(s)
                 if out_fp:
@@ -515,7 +539,12 @@ def main():
                 line = line.strip()
                 if not line:
                     continue
-                obj = json.loads(line)
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
                 if "machine" in obj and "t" not in obj:
                     machine = obj["machine"]
                 elif "t" in obj:
@@ -535,7 +564,9 @@ def main():
             f"p50={res['gpu_w_p50_load']:.1f} W, p90={res['gpu_w_p90_load']:.1f} W, mean GPUPH busy={busy_s}]"
         )
     if args.summary_json:
-        Path(args.summary_json).write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        summary_path = Path(args.summary_json)
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -13,17 +13,28 @@ if [ ! -x "$DIR/sensors" ] || [ "$DIR/sensors.c" -nt "$DIR/sensors" ]; then
 fi
 
 SENSORS_PID=""
+TMPDIR_RUN=""
 cleanup() {
     if [ -n "$SENSORS_PID" ] && kill -0 "$SENSORS_PID" 2>/dev/null; then
-        kill -INT "$SENSORS_PID" 2>/dev/null || true
+        kill -TERM "$SENSORS_PID" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            kill -0 "$SENSORS_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$SENSORS_PID" 2>/dev/null; then
+            kill -KILL "$SENSORS_PID" 2>/dev/null || true
+        fi
         wait "$SENSORS_PID" 2>/dev/null || true
+    fi
+    if [ -n "$TMPDIR_RUN" ]; then
+        rm -rf "$TMPDIR_RUN"
     fi
 }
 trap cleanup EXIT
 
-FIFO="$(mktemp -u /tmp/thermal_check_fifo.XXXXXX)"
+TMPDIR_RUN="$(mktemp -d /tmp/thermal_check.XXXXXX)"
+FIFO="$TMPDIR_RUN/fifo"
 mkfifo "$FIFO"
-trap 'rm -f "$FIFO"; cleanup' EXIT
 
 "$DIR/sensors" > "$FIFO" &
 SENSORS_PID=$!
@@ -35,4 +46,8 @@ fi
 
 # Ignore SIGINT in parent shell so python handles Ctrl-C cleanly and still prints the report
 trap '' INT
-python3 "$DIR/report.py" --live --duration "$DURATION" --jsonl "$OUT_JSONL" "${EXTRA_ARGS[@]}" < "$FIFO" || true
+set +e
+python3 "$DIR/report.py" --live --duration "$DURATION" --jsonl "$OUT_JSONL" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} < "$FIFO"
+RC=$?
+set -e
+exit "$RC"

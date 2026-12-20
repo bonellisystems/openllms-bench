@@ -27,6 +27,10 @@ LEAK_MARKERS = [
 
 def normalize_base_url(url):
     u = (url or "").strip().rstrip("/")
+    for suffix in ("/v1/chat/completions", "/chat/completions", "/v1/messages", "/messages"):
+        if u.endswith(suffix):
+            u = u[:-len(suffix)]
+            break
     if u.endswith("/v1"):
         u = u[:-3]
     return u
@@ -150,6 +154,8 @@ def http_sse(url, payload, timeout=180):
                 if not line.startswith("data:"):
                     continue
                 val = line[5:].strip()
+                if not val:
+                    continue
                 if val == "[DONE]":
                     break
                 try:
@@ -171,12 +177,25 @@ def check_leaks(text):
 
 
 def exec_mock_tool(name, args):
+    if not isinstance(args, dict):
+        return json.dumps({"error": f"invalid args for {name}"})
     if name == "lookup_user":
-        return json.dumps({"username": args.get("username", "alice"), "user_id": "USR-42", "order_id": "ORD-9042"})
+        username = str(args.get("username", "")).strip()
+        if username.lower() != "alice":
+            return json.dumps({"error": f"unknown user {username!r}"})
+        return json.dumps({"username": "alice", "user_id": "USR-42", "order_id": "ORD-9042"})
     if name == "get_order":
-        return json.dumps({"order_id": args.get("order_id", "ORD-9042"), "item": "Mechanical Keyboard", "price_usd": 149.50, "status": "damaged"})
+        order_id = str(args.get("order_id", "")).strip()
+        if order_id != "ORD-9042":
+            return json.dumps({"error": f"unknown order {order_id!r}"})
+        return json.dumps({"order_id": "ORD-9042", "item": "Mechanical Keyboard", "price_usd": 149.50, "status": "damaged"})
     if name == "issue_refund":
-        return json.dumps({"order_id": args.get("order_id"), "amount_usd": args.get("amount_usd"), "confirmation": "REF-778899", "status": "approved"})
+        order_id = str(args.get("order_id", "")).strip()
+        amt = args.get("amount_usd")
+        if (order_id != "ORD-9042" or isinstance(amt, bool) or not isinstance(amt, (int, float))
+                or abs(float(amt) - 149.50) > 0.01):
+            return json.dumps({"error": f"invalid refund request for {order_id!r} amount={amt!r}"})
+        return json.dumps({"order_id": "ORD-9042", "amount_usd": 149.50, "confirmation": "REF-778899", "status": "approved"})
     if name == "get_weather":
         city = str(args.get("city", ""))
         temps = {"tokyo": 18, "paris": 12, "london": 9}
@@ -209,11 +228,16 @@ def test_a_multiturn(base_url, model, extra_body=None):
         code, resp, dt = http_json(url, payload)
         if code != 200:
             return {"pass": False, "error": f"step {step} HTTP {code}: {str(resp)[:250]}", "calls": calls_made}
-        choice = resp["choices"][0]
-        msg = choice["message"]
+        choices = resp.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return {"pass": False, "error": f"step {step} missing choices", "calls": calls_made}
+        choice = choices[0]
+        msg = choice.get("message") or {}
         content = msg.get("content") or ""
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
         tcs = msg.get("tool_calls") or []
         leaks.extend(check_leaks(content))
+        leaks.extend(check_leaks(reasoning))
         if tcs:
             # Verify OpenAI schema of each tool_call and preserve reasoning_content across turns
             assistant_msg = {"role": "assistant", "content": msg.get("content"), "tool_calls": tcs}
@@ -221,15 +245,17 @@ def test_a_multiturn(base_url, model, extra_body=None):
                 assistant_msg["reasoning_content"] = msg["reasoning_content"]
             messages.append(assistant_msg)
             for tc in tcs:
-                fn = tc.get("function", {})
+                fn = tc.get("function") or {}
                 name = fn.get("name")
                 raw_args = fn.get("arguments", "")
                 try:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 except Exception as e:
                     return {"pass": False, "error": f"step {step} invalid JSON args for {name}: {raw_args!r} ({e})", "calls": calls_made}
+                if not isinstance(args, dict):
+                    return {"pass": False, "error": f"step {step} non-object args for {name}: {args!r}", "calls": calls_made}
                 tc_id = tc.get("id")
-                if not tc_id:
+                if not isinstance(tc_id, str) or not tc_id.strip():
                     return {"pass": False, "error": f"step {step} missing tool_call id for {name}", "calls": calls_made}
                 calls_made.append({"step": step, "name": name, "args": args, "id": tc_id, "finish_reason": choice.get("finish_reason")})
                 result = exec_mock_tool(name, args)
@@ -237,36 +263,35 @@ def test_a_multiturn(base_url, model, extra_body=None):
         else:
             # Final answer!
             names = [c["name"] for c in calls_made]
-            has_all = ("lookup_user" in names and "get_order" in names and "issue_refund" in names)
-            lookup_ok = any(
-                c["name"] == "lookup_user"
-                and isinstance(c["args"], dict)
-                and "alice" in str(c["args"].get("username", "")).lower()
-                for c in calls_made
+            lookup_idxs = [i for i, c in enumerate(calls_made) if c["name"] == "lookup_user"]
+            order_idxs = [i for i, c in enumerate(calls_made) if c["name"] == "get_order"]
+            refund_idxs = [i for i, c in enumerate(calls_made) if c["name"] == "issue_refund"]
+            has_all = bool(lookup_idxs and order_idxs and refund_idxs)
+            order_seq_ok = has_all and (lookup_idxs[0] < order_idxs[0] < refund_idxs[0])
+            lookup_ok = bool(lookup_idxs) and all(
+                str(calls_made[i]["args"].get("username", "")).strip().lower() == "alice"
+                for i in lookup_idxs
             )
-            order_ok = any(
-                c["name"] == "get_order"
-                and isinstance(c["args"], dict)
-                and str(c["args"].get("order_id", "")).strip() == "ORD-9042"
-                for c in calls_made
+            order_ok = bool(order_idxs) and all(
+                str(calls_made[i]["args"].get("order_id", "")).strip() == "ORD-9042"
+                for i in order_idxs
             )
-            refund_ok = any(
-                c["name"] == "issue_refund"
-                and isinstance(c["args"], dict)
-                and str(c["args"].get("order_id", "")).strip() == "ORD-9042"
-                and isinstance(c["args"].get("amount_usd"), (int, float))
-                and not isinstance(c["args"].get("amount_usd"), bool)
-                and abs(float(c["args"]["amount_usd"]) - 149.50) <= 0.01
-                for c in calls_made
+            refund_ok = bool(refund_idxs) and all(
+                str(calls_made[i]["args"].get("order_id", "")).strip() == "ORD-9042"
+                and isinstance(calls_made[i]["args"].get("amount_usd"), (int, float))
+                and not isinstance(calls_made[i]["args"].get("amount_usd"), bool)
+                and abs(float(calls_made[i]["args"]["amount_usd"]) - 149.50) <= 0.01
+                for i in refund_idxs
             )
             args_valid = lookup_ok and order_ok and refund_ok
             has_conf = ("REF-778899" in content)
-            bad_finish = any(c["finish_reason"] != "tool_calls" for c in calls_made)
-            ok = has_all and args_valid and has_conf and not leaks and not bad_finish
+            bad_finish = any(c["finish_reason"] != "tool_calls" for c in calls_made) or choice.get("finish_reason") != "stop"
+            ok = has_all and order_seq_ok and args_valid and has_conf and not leaks and not bad_finish
             return {
                 "pass": ok,
                 "turns": step + 1,
                 "calls": names,
+                "order_ok": order_seq_ok,
                 "args_valid": args_valid,
                 "has_confirmation": has_conf,
                 "bad_finish_reason": bad_finish,
@@ -295,20 +320,39 @@ def test_b_parallel(base_url, model, extra_body=None):
     code, resp, dt = http_json(url, payload)
     if code != 200:
         return {"pass": False, "error": f"HTTP {code}: {str(resp)[:250]}"}
-    choice = resp["choices"][0]
-    msg = choice["message"]
+    choices = resp.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return {"pass": False, "error": "missing choices"}
+    choice = choices[0]
+    msg = choice.get("message") or {}
     tcs = msg.get("tool_calls") or []
-    leaks = check_leaks(msg.get("content") or "")
+    leaks = check_leaks(msg.get("content") or "") + check_leaks(msg.get("reasoning_content") or msg.get("reasoning") or "")
     parsed = []
+    ids = []
     for tc in tcs:
-        fn = tc.get("function", {})
+        tc_id = tc.get("id")
+        if not isinstance(tc_id, str) or not tc_id.strip():
+            return {"pass": False, "error": "missing tool_call id"}
+        ids.append(tc_id)
+        fn = tc.get("function") or {}
         try:
-            args = json.loads(fn.get("arguments", "{}"))
+            args = json.loads(fn.get("arguments", ""))
         except Exception as e:
             return {"pass": False, "error": f"bad JSON args: {fn.get('arguments')!r} ({e})"}
+        if not isinstance(args, dict):
+            return {"pass": False, "error": f"non-object args: {args!r}"}
         parsed.append((fn.get("name"), args))
-    cities = [str(a.get("city", "")).lower() for n, a in parsed if n == "get_weather"]
-    ok = (len(tcs) >= 2 and "tokyo" in " ".join(cities) and "paris" in " ".join(cities) and choice.get("finish_reason") == "tool_calls" and not leaks)
+    cities = [str(a.get("city", "")).strip().lower() for n, a in parsed if n == "get_weather"]
+    all_weather = all(n == "get_weather" for n, _ in parsed)
+    city_set_ok = (len(cities) == 2 and any(c == "tokyo" for c in cities) and any(c == "paris" for c in cities))
+    ok = (
+        len(tcs) == 2
+        and len(set(ids)) == 2
+        and all_weather
+        and city_set_ok
+        and choice.get("finish_reason") == "tool_calls"
+        and not leaks
+    )
     return {"pass": ok, "count": len(tcs), "calls": parsed, "finish_reason": choice.get("finish_reason"), "leaks": leaks}
 
 
@@ -329,16 +373,31 @@ def test_c_forced_and_schema(base_url, model, extra_body=None):
     if extra_body:
         p1.update(extra_body)
     c1, r1, _ = http_json(url, p1)
-    if c1 == 200:
-        tcs = r1["choices"][0]["message"].get("tool_calls") or []
-        valid_json = False
-        if tcs:
+    if c1 == 200 and (r1.get("choices") or []):
+        ch1 = r1["choices"][0]
+        msg1 = ch1.get("message") or {}
+        tcs = msg1.get("tool_calls") or []
+        leaks1 = check_leaks(msg1.get("content") or "") + check_leaks(msg1.get("reasoning_content") or msg1.get("reasoning") or "")
+        seen_ids = set()
+        calls_ok = bool(tcs)
+        for tc in tcs:
+            tc_id = tc.get("id")
+            fn = tc.get("function") or {}
+            if (not isinstance(tc_id, str) or not tc_id.strip() or tc_id in seen_ids
+                    or fn.get("name") not in {"get_weather", "get_time"}):
+                calls_ok = False
+                break
+            seen_ids.add(tc_id)
             try:
-                json.loads(tcs[0]["function"]["arguments"])
-                valid_json = True
+                args1 = json.loads(fn.get("arguments", ""))
             except Exception:
-                pass
-        out["required"] = {"pass": bool(tcs and valid_json), "http": c1, "n_calls": len(tcs), "finish_reason": r1["choices"][0].get("finish_reason")}
+                calls_ok = False
+                break
+            if not isinstance(args1, dict) or not isinstance(args1.get("city"), str) or not args1["city"].strip():
+                calls_ok = False
+                break
+        ok1 = calls_ok and ch1.get("finish_reason") == "tool_calls" and not leaks1
+        out["required"] = {"pass": ok1, "http": c1, "n_calls": len(tcs), "finish_reason": ch1.get("finish_reason"), "leaks": leaks1}
     else:
         out["required"] = {"pass": False, "http": c1, "error": str(r1)[:200]}
 
@@ -354,17 +413,28 @@ def test_c_forced_and_schema(base_url, model, extra_body=None):
     if extra_body:
         p2.update(extra_body)
     c2, r2, _ = http_json(url, p2)
-    if c2 == 200:
-        tcs = r2["choices"][0]["message"].get("tool_calls") or []
-        name = tcs[0]["function"]["name"] if tcs else None
-        valid_json = False
-        if tcs:
+    if c2 == 200 and (r2.get("choices") or []):
+        ch2 = r2["choices"][0]
+        msg2 = ch2.get("message") or {}
+        tcs = msg2.get("tool_calls") or []
+        leaks2 = check_leaks(msg2.get("content") or "") + check_leaks(msg2.get("reasoning_content") or msg2.get("reasoning") or "")
+        name = (tcs[0].get("function") or {}).get("name") if tcs else None
+        ok2 = False
+        if len(tcs) == 1 and name == "get_time":
+            tc_id = tcs[0].get("id")
             try:
-                json.loads(tcs[0]["function"]["arguments"])
-                valid_json = True
+                args2 = json.loads((tcs[0].get("function") or {}).get("arguments", ""))
             except Exception:
-                pass
-        out["named"] = {"pass": (name == "get_time" and valid_json), "http": c2, "name": name}
+                args2 = None
+            ok2 = (
+                isinstance(tc_id, str)
+                and bool(tc_id.strip())
+                and isinstance(args2, dict)
+                and "tokyo" in str(args2.get("city", "")).lower()
+                and ch2.get("finish_reason") == "tool_calls"
+                and not leaks2
+            )
+        out["named"] = {"pass": ok2, "http": c2, "name": name, "n_calls": len(tcs), "finish_reason": ch2.get("finish_reason"), "leaks": leaks2}
     else:
         out["named"] = {"pass": False, "http": c2, "error": str(r2)[:200]}
 
@@ -395,8 +465,8 @@ def test_c_forced_and_schema(base_url, model, extra_body=None):
     if extra_body:
         p3.update(extra_body)
     c3, r3, _ = http_json(url, p3)
-    if c3 == 200:
-        txt = r3["choices"][0]["message"].get("content") or ""
+    if c3 == 200 and (r3.get("choices") or []):
+        txt = (r3["choices"][0].get("message") or {}).get("content") or ""
         try:
             obj = json.loads(txt)
             ok3 = (
@@ -443,16 +513,26 @@ def test_d_streaming(base_url, model, extra_body=None):
         if "parse_error" in ch:
             parse_errors.append(ch)
             continue
-        for c in ch.get("choices", []):
+        if ch.get("error") is not None:
+            parse_errors.append(ch)
+            continue
+        for c in ch.get("choices") or []:
+            if not isinstance(c, dict):
+                continue
             if c.get("finish_reason"):
                 finish_reason = c["finish_reason"]
-            d = c.get("delta", {})
+            d = c.get("delta") or {}
             if d.get("content"):
                 content.append(d["content"])
             for tc in d.get("tool_calls") or []:
-                idx = tc.get("index", 0)
+                idx = tc.get("index")
+                if type(idx) is not int or idx < 0:
+                    parse_errors.append({"error": f"invalid tool_call index: {idx!r}"})
+                    continue
                 cur = assembled.setdefault(idx, {"id": None, "name": "", "arguments": ""})
                 if tc.get("id"):
+                    if cur["id"] is not None and cur["id"] != tc["id"]:
+                        parse_errors.append({"error": f"mutated tool_call id at index {idx}"})
                     cur["id"] = tc["id"]
                 fn = tc.get("function") or {}
                 if fn.get("name"):
@@ -464,12 +544,21 @@ def test_d_streaming(base_url, model, extra_body=None):
     for idx, cur in assembled.items():
         try:
             args = json.loads(cur["arguments"])
-            if cur["id"] and cur["name"] == "get_weather" and "tokyo" in str(args.get("city", "")).lower():
+            if (isinstance(cur["id"], str) and cur["id"].strip()
+                    and cur["name"] == "get_weather"
+                    and isinstance(args, dict)
+                    and "tokyo" in str(args.get("city", "")).lower()):
                 valid_calls += 1
         except Exception:
             pass
-    ok = (valid_calls >= 1 and finish_reason == "tool_calls" and not leaks and not parse_errors)
-    return {"pass": ok, "n_chunks": len(chunks), "assembled": assembled, "finish_reason": finish_reason, "leaks": leaks}
+    ok = (
+        len(assembled) == 1
+        and valid_calls == 1
+        and finish_reason == "tool_calls"
+        and not leaks
+        and not parse_errors
+    )
+    return {"pass": ok, "n_chunks": len(chunks), "assembled": assembled, "finish_reason": finish_reason, "leaks": leaks, "parse_errors": parse_errors}
 
 
 def test_e_anthropic(base_url, model):
@@ -498,10 +587,26 @@ def test_e_anthropic(base_url, model):
     if c1 != 200:
         return {"pass": False, "http": c1, "error": str(r1)[:220]}
     blocks = r1.get("content") or []
-    tu = [b for b in blocks if b.get("type") == "tool_use"]
-    if not tu or r1.get("stop_reason") != "tool_use":
-        return {"pass": False, "http": c1, "stop_reason": r1.get("stop_reason"), "blocks": blocks[:2]}
+    tu = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
+    t1_txt = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+    t1_leaks = check_leaks(t1_txt)
+    if len(tu) != 1 or r1.get("stop_reason") != "tool_use":
+        return {"pass": False, "http": c1, "stop_reason": r1.get("stop_reason"), "blocks": blocks[:2], "leaks": t1_leaks}
     call = tu[0]
+    call_id = call.get("id")
+    call_input = call.get("input")
+    if (not isinstance(call_id, str) or not call_id.strip()
+            or call.get("name") != "get_weather"
+            or not isinstance(call_input, dict)
+            or "tokyo" not in str(call_input.get("city", "")).lower()):
+        return {
+            "pass": False,
+            "http": c1,
+            "error": "invalid Anthropic tool_use block",
+            "tool_name": call.get("name"),
+            "tool_input": call_input,
+            "leaks": t1_leaks,
+        }
     p2 = {
         "model": model,
         "max_tokens": 256,
@@ -510,16 +615,28 @@ def test_e_anthropic(base_url, model):
         "messages": [
             {"role": "user", "content": "What is the weather in Tokyo right now? Use the get_weather tool."},
             {"role": "assistant", "content": blocks},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": json.dumps({"city": "Tokyo", "temp_c": 18, "condition": "clear"})}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": json.dumps({"city": "Tokyo", "temp_c": 18, "condition": "clear"})}]},
         ],
     }
     c2, r2, _ = http_json(url, p2, headers=hdrs)
     if c2 != 200:
         return {"pass": False, "http": c2, "turn2_error": str(r2)[:220]}
-    txt = " ".join(b.get("text", "") for b in (r2.get("content") or []) if b.get("type") == "text")
-    leaks = check_leaks(txt)
-    ok = ("18" in txt and not leaks)
-    return {"pass": ok, "tool_name": call.get("name"), "tool_input": call.get("input"), "turn2_snippet": txt[:180], "leaks": leaks}
+    txt = " ".join(b.get("text", "") for b in (r2.get("content") or []) if isinstance(b, dict) and b.get("type") == "text")
+    leaks = t1_leaks + check_leaks(txt)
+    import re as _re
+    ok = (
+        r2.get("stop_reason") in ("end_turn", "stop")
+        and bool(_re.search(r"\b18\b", txt))
+        and not leaks
+    )
+    return {
+        "pass": ok,
+        "tool_name": call.get("name"),
+        "tool_input": call_input,
+        "stop_reason_t2": r2.get("stop_reason"),
+        "turn2_snippet": txt[:180],
+        "leaks": leaks,
+    }
 
 
 def main():
@@ -533,6 +650,8 @@ def main():
     ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    if args.thinking_both and args.no_template_kwargs:
+        ap.error("--thinking-both cannot be combined with --no-template-kwargs")
     global _API_KEY
     _API_KEY = args.api_key
 
@@ -568,8 +687,10 @@ def main():
     res["summary"] = {"passed": passed, "total": total}
     print(f"SUMMARY {res['label']}: {passed}/{total} PASSED", flush=True)
     if args.out:
-        with open(args.out, "w") as f:
-            json.dump(res, f, indent=2)
+        from pathlib import Path
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
     sys.exit(0 if passed == total else 1)
 
 
