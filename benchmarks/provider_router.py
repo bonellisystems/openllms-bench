@@ -19,7 +19,10 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 PROVIDERS: tuple[str, ...] = (
@@ -147,6 +150,73 @@ def _fetch_token_via_cmd(token_cmd: str, timeout_s: int = 20) -> str:
     return tok[0].strip()
 
 
+def find_cli_binary(name: str, override_path: str = "") -> str | None:
+    """Locate an official CLI binary across process PATH, live Windows Registry PATH, and standard dirs."""
+    if override_path:
+        expanded = os.path.expandvars(os.path.expanduser(override_path.strip()))
+        if Path(expanded).is_file():
+            return str(Path(expanded))
+        found_ov = shutil.which(expanded)
+        if found_ov:
+            return found_ov
+        return None
+    if not name:
+        return None
+    direct = shutil.which(name)
+    if direct:
+        return direct
+
+    extra_dirs: list[str] = []
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for root_key, subkey in (
+                (winreg.HKEY_CURRENT_USER, r"Environment"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+            ):
+                try:
+                    with winreg.OpenKey(root_key, subkey) as key:
+                        raw_path, _ = winreg.QueryValueEx(key, "Path")
+                        if isinstance(raw_path, str):
+                            for entry in raw_path.split(os.pathsep):
+                                exp = os.path.expandvars(entry.strip())
+                                if exp and exp not in extra_dirs:
+                                    extra_dirs.append(exp)
+                except OSError:
+                    continue
+        except ImportError:
+            pass
+        for raw_dir in (
+            r"%LOCALAPPDATA%\Programs\OpenAI\Codex\bin",
+            r"%APPDATA%\npm",
+            r"%USERPROFILE%\.local\bin",
+            r"%USERPROFILE%\.cargo\bin",
+            r"%USERPROFILE%\.bun\bin",
+            r"%LOCALAPPDATA%\Microsoft\WinGet\Links",
+            r"%USERPROFILE%\scoop\shims",
+        ):
+            exp = os.path.expandvars(raw_dir)
+            if exp and exp not in extra_dirs:
+                extra_dirs.append(exp)
+    else:
+        for raw_dir in (
+            "~/.local/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "~/.npm-global/bin",
+            "~/.bun/bin",
+            "~/.cargo/bin",
+        ):
+            exp = os.path.expanduser(raw_dir)
+            if exp and exp not in extra_dirs:
+                extra_dirs.append(exp)
+
+    if extra_dirs:
+        return shutil.which(name, path=os.pathsep.join(extra_dirs))
+    return None
+
+
 def _fetch_google_adc_token(timeout_s: int = 20) -> str:
     """Resolve Google Application Default Credentials OAuth access token via official SDK or gcloud CLI."""
     try:
@@ -160,9 +230,7 @@ def _fetch_google_adc_token(timeout_s: int = 20) -> str:
     except Exception:
         pass
 
-    import shutil
-
-    gcloud = shutil.which("gcloud")
+    gcloud = find_cli_binary("gcloud")
     if not gcloud:
         raise RuntimeError(
             "Google ADC OAuth unavailable: install google-auth or gcloud CLI and run "

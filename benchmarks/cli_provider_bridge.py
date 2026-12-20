@@ -34,9 +34,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 try:
-    from .provider_router import redact_secrets, resolve_api_key
+    from .provider_router import find_cli_binary, redact_secrets, resolve_api_key
 except ImportError:
-    from provider_router import redact_secrets, resolve_api_key
+    from provider_router import find_cli_binary, redact_secrets, resolve_api_key
 
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 VALID_MODES = ("cli-claude", "cli-gemini", "cli-codex", "cli-custom", "anthropic", "google-vertex")
@@ -219,7 +219,7 @@ def build_cli_command(
 ) -> list[str]:
     """Construct verified non-interactive argv list (never shell=True, never prompt in argv)."""
     if mode == "cli-claude":
-        bin_path = executable or shutil.which("claude")
+        bin_path = find_cli_binary("claude", override_path=executable)
         if not bin_path:
             raise FileNotFoundError("Official 'claude' CLI binary not found on PATH.")
         cmd = [
@@ -240,7 +240,7 @@ def build_cli_command(
         return cmd
 
     if mode == "cli-gemini":
-        bin_path = executable or shutil.which("gemini")
+        bin_path = find_cli_binary("gemini", override_path=executable)
         if not bin_path:
             raise FileNotFoundError("Official 'gemini' CLI binary not found on PATH.")
         cmd = [bin_path, "-p", "", "-o", "json", "--approval-mode", "plan"]
@@ -249,12 +249,20 @@ def build_cli_command(
         return cmd
 
     if mode == "cli-codex":
-        bin_path = executable or shutil.which("codex")
+        bin_path = find_cli_binary("codex", override_path=executable)
         if not bin_path:
             raise FileNotFoundError("Official 'codex' CLI binary not found on PATH.")
-        cmd = [bin_path, "exec", "--sandbox", "read-only", "--json"]
+        cmd = [
+            bin_path,
+            "exec",
+            "--sandbox", "read-only",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--no-subagents",
+            "--json",
+        ]
         if model:
-            cmd.extend(["--model", model])
+            cmd.extend(["-m", model])
         cmd.append("-")
         return cmd
 
@@ -331,6 +339,7 @@ class _BridgeState:
         max_concurrency: int = 2,
         timeout_s: int = 600,
         custom_cmd: list[str] | None = None,
+        cli_path: str = "",
         api_key: str = "",
         api_key_env: str = "",
         auth_mode: str = "api_key",
@@ -345,6 +354,7 @@ class _BridgeState:
         self.sem = threading.Semaphore(max(1, int(max_concurrency)))
         self.timeout_s = max(10, int(timeout_s))
         self.custom_cmd = custom_cmd
+        self.cli_path = cli_path
         self.api_key = api_key
         self.api_key_env = api_key_env
         self.auth_mode = auth_mode
@@ -381,6 +391,7 @@ class _BridgeState:
                 system_prompt=sys_prompt,
                 effort=effort,
                 custom_cmd=self.custom_cmd,
+                executable=self.cli_path,
             )
         except (FileNotFoundError, ValueError) as exc:
             return 500, {"error": {"message": redact_secrets(str(exc)), "type": "cli_unavailable"}}
@@ -591,6 +602,7 @@ class BridgeHandle:
         max_concurrency: int = 2,
         timeout_s: int = 600,
         custom_cmd: list[str] | None = None,
+        cli_path: str = "",
         api_key: str = "",
         api_key_env: str = "",
         auth_mode: str = "api_key",
@@ -613,6 +625,7 @@ class BridgeHandle:
             max_concurrency=max_concurrency,
             timeout_s=timeout_s,
             custom_cmd=custom_cmd,
+            cli_path=cli_path,
             api_key=api_key,
             api_key_env=api_key_env,
             auth_mode=auth_mode,

@@ -1,26 +1,129 @@
-"""Rig, cluster, cloud API, and CLI target configuration & health probing."""
+"""Rig, cluster, cloud API, CLI target configuration, write-only .env keys, and health probing."""
 from __future__ import annotations
 
 import asyncio
 import json
 import os
 import re
-import shutil
 import threading
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from benchmarks.provider_router import AUTH_MODES, PROVIDERS, normalize_v1_url
+from benchmarks.provider_router import AUTH_MODES, PROVIDERS, find_cli_binary, normalize_v1_url
 
 DASHBOARD_DIR = Path(__file__).resolve().parent
 EXAMPLE_RIGS_PATH = DASHBOARD_DIR / "rigs.example.json"
 DEFAULT_LOCAL_RIGS_PATH = DASHBOARD_DIR / "local_rigs.json"
+DEFAULT_DOTENV_PATH = DASHBOARD_DIR / ".env"
 
 VALID_KINDS = ("local_rig", "local_cluster", "cloud_api", "cli_headless")
+MANAGED_ENV_VARS: tuple[str, ...] = (
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "XAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "OPENLLMS_API_KEY",
+)
+_PLACEHOLDER_URLS = frozenset(
+    {
+        "http://127.0.0.1:8080/v1",
+        "http://127.0.0.1:8081/v1",
+        "http://127.0.0.1:8082/v1",
+        "http://127.0.0.1:8083/v1",
+        "http://127.0.0.1:8084/v1",
+        "http://127.0.0.1:8090/v1",
+        "http://127.0.0.1:8091/v1",
+        "http://127.0.0.1:8895/v1",
+    }
+)
 _RIG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 _RAW_SECRET_RE = re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.)[A-Za-z0-9_\-]{12,}\b")
+_DOTENV_LOCK = threading.Lock()
+
+
+def _parse_dotenv(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        if k:
+            out[k] = v
+    return out
+
+
+def _write_dotenv(path: Path, values: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{k}={v}" for k, v in sorted(values.items()) if v != ""]
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    tmp.replace(path)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def load_dotenv_into_env(path: str | Path | None = None) -> dict[str, str]:
+    """Load key/value pairs from gitignored dashboard/.env without overriding existing process env vars."""
+    p = Path(path or os.environ.get("OPENLLMS_DOTENV_PATH") or DEFAULT_DOTENV_PATH)
+    loaded: dict[str, str] = {}
+    with _DOTENV_LOCK:
+        parsed = _parse_dotenv(p)
+        for k, v in parsed.items():
+            if v and not os.environ.get(k):
+                os.environ[k] = v
+                loaded[k] = "dotenv"
+    return loaded
+
+
+def get_env_status(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """Return ONLY set/unset status and source for managed env vars (never secret values!)."""
+    p = Path(path or os.environ.get("OPENLLMS_DOTENV_PATH") or DEFAULT_DOTENV_PATH)
+    with _DOTENV_LOCK:
+        file_vals = _parse_dotenv(p)
+    out: dict[str, dict[str, Any]] = {}
+    for var in MANAGED_ENV_VARS:
+        if var in file_vals and file_vals[var]:
+            out[var] = {"is_set": True, "source": "dotenv"}
+        elif os.environ.get(var):
+            out[var] = {"is_set": True, "source": "process"}
+        else:
+            out[var] = {"is_set": False, "source": "unset"}
+    return out
+
+
+def set_env_var(path: str | Path | None, name: str, value: str) -> dict[str, dict[str, Any]]:
+    """Write or clear a managed API key / project setting in gitignored dashboard/.env and live process env."""
+    if name not in MANAGED_ENV_VARS:
+        raise ValueError(f"Unsupported env var {name!r}; allowed: {list(MANAGED_ENV_VARS)}")
+    clean_val = (value or "").strip()
+    if "\n" in clean_val or "\r" in clean_val:
+        raise ValueError("Env var value must be a single line")
+    p = Path(path or os.environ.get("OPENLLMS_DOTENV_PATH") or DEFAULT_DOTENV_PATH)
+    with _DOTENV_LOCK:
+        cur = _parse_dotenv(p)
+        if clean_val:
+            cur[name] = clean_val
+            os.environ[name] = clean_val
+        else:
+            cur.pop(name, None)
+            os.environ.pop(name, None)
+        _write_dotenv(p, cur)
+    return get_env_status(p)
 
 
 def validate_rig(rig: dict[str, Any], known_ids: set[str] | None = None) -> dict[str, Any]:
@@ -39,7 +142,7 @@ def validate_rig(rig: dict[str, Any], known_ids: set[str] | None = None) -> dict
     if auth_mode not in AUTH_MODES:
         raise ValueError(f"Invalid auth_mode {auth_mode!r}; expected one of {AUTH_MODES}")
 
-    for field in ("base_url", "notes", "api_key_env", "token_cmd", "default_model", "label"):
+    for field in ("base_url", "notes", "api_key_env", "token_cmd", "default_model", "label", "cli_path"):
         val = str(rig.get(field) or "")
         if _RAW_SECRET_RE.search(val):
             raise ValueError(f"Refusing to persist secret token in field {field!r}; store env var name in api_key_env instead.")
@@ -70,6 +173,7 @@ def validate_rig(rig: dict[str, Any], known_ids: set[str] | None = None) -> dict
         "api_key_env": str(rig.get("api_key_env") or "").strip(),
         "token_cmd": str(rig.get("token_cmd") or "").strip(),
         "default_model": str(rig.get("default_model") or "").strip(),
+        "cli_path": str(rig.get("cli_path") or "").strip(),
         "max_concurrent_runs": max_conc,
         "notes": str(rig.get("notes") or "").strip(),
     }
@@ -131,6 +235,28 @@ class RigRegistry:
             self._write_raw(rigs)
             return clean
 
+    def upsert_many(self, updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not isinstance(updates, list):
+            raise ValueError("'rigs' must be a list of rig update objects")
+        with self._lock:
+            rigs = self._read_raw()
+            by_id = {str(r.get("id")): idx for idx, r in enumerate(rigs)}
+            known = set(by_id.keys()) | {str(u.get("id") or "").strip() for u in updates if isinstance(u, dict)}
+            for upd in updates:
+                if not isinstance(upd, dict):
+                    raise ValueError("Each rig update must be an object")
+                rid = str(upd.get("id") or "").strip()
+                if rid in by_id:
+                    merged = dict(rigs[by_id[rid]])
+                    merged.update(upd)
+                    rigs[by_id[rid]] = validate_rig(merged, known_ids=known)
+                else:
+                    clean = validate_rig(upd, known_ids=known)
+                    by_id[clean["id"]] = len(rigs)
+                    rigs.append(clean)
+            self._write_raw(rigs)
+            return [dict(r) for r in rigs]
+
     def delete_rig(self, rig_id: str) -> bool:
         with self._lock:
             rigs = self._read_raw()
@@ -149,53 +275,61 @@ _CLI_BIN_MAP = {
 
 
 async def probe_single_rig(rig: dict[str, Any], timeout_s: float = 3.0) -> dict[str, Any]:
-    """Non-invasive health check: HTTP /v1/models for local, env check for cloud, which() for CLI."""
+    """Non-invasive health check: HTTP /v1/models for local, env check for cloud, find_cli_binary for CLI."""
     rid = rig["id"]
     kind = rig.get("kind", "local_rig")
     provider = rig.get("provider", "local")
     auth_mode = rig.get("auth_mode", "none")
+    default_model = str(rig.get("default_model") or "")
 
     if kind == "cli_headless":
-        bin_name = _CLI_BIN_MAP.get(provider)
-        found = shutil.which(bin_name) if bin_name else None
+        bin_name = _CLI_BIN_MAP.get(provider, "")
+        found = find_cli_binary(bin_name, override_path=str(rig.get("cli_path") or ""))
+        bname = Path(found).name if found else ""
         return {
             "id": rid,
             "status": "ready" if found else "missing_cli",
-            "models": [rig["default_model"]] if rig.get("default_model") else [],
-            "detail": f"binary={bin_name} found" if found else f"binary={bin_name or 'custom'} not found on PATH",
+            "models": [],
+            "default_model": default_model,
+            "binary_name": bname,
+            "detail": f"Ready ({bname})" if found else f"{bin_name or 'CLI'} not found — click Edit to set CLI Path",
         }
 
     if kind == "cloud_api":
         if auth_mode == "oauth_adc":
             has_proj = bool(os.environ.get("GOOGLE_CLOUD_PROJECT"))
-            has_gcloud = bool(shutil.which("gcloud"))
+            has_gcloud = bool(find_cli_binary("gcloud"))
             ok = has_gcloud or has_proj
             return {
                 "id": rid,
                 "status": "configured" if ok else "needs_auth",
-                "models": [rig["default_model"]] if rig.get("default_model") else [],
-                "detail": f"oauth_adc gcloud={'yes' if has_gcloud else 'no'} project={'set' if has_proj else 'unset'}",
+                "models": [],
+                "default_model": default_model,
+                "detail": f"gcloud={'yes' if has_gcloud else 'no'} · project={'set' if has_proj else 'unset'}",
             }
-        env_name = rig.get("api_key_env") or ""
+        env_name = str(rig.get("api_key_env") or "")
         key_set = bool(env_name and os.environ.get(env_name))
         if not key_set and rig.get("token_cmd"):
             return {
                 "id": rid,
                 "status": "configured",
-                "models": [rig["default_model"]] if rig.get("default_model") else [],
+                "models": [],
+                "default_model": default_model,
                 "detail": "token_cmd configured",
             }
         return {
             "id": rid,
             "status": "configured" if key_set else "needs_key",
-            "models": [rig["default_model"]] if rig.get("default_model") else [],
-            "detail": f"{env_name}={'set' if key_set else 'unset'}" if env_name else "no api_key_env set",
+            "models": [],
+            "default_model": default_model,
+            "detail": f"{env_name} set" if key_set else (f"{env_name} not set — configure in API Keys tab" if env_name else "No api_key_env set"),
         }
 
     # local_rig or local_cluster: probe HTTP /v1/models
     base_url = normalize_v1_url(rig.get("base_url") or "")
     if not base_url:
-        return {"id": rid, "status": "unconfigured", "models": [], "detail": "No base_url set"}
+        return {"id": rid, "status": "unconfigured", "models": [], "is_placeholder": True, "detail": "No base_url set — click Edit to configure"}
+    is_placeholder = base_url in _PLACEHOLDER_URLS
     headers: dict[str, str] = {}
     if rig.get("api_key_env") and os.environ.get(rig["api_key_env"]):
         headers["Authorization"] = f"Bearer {os.environ[rig['api_key_env']]}"
@@ -209,11 +343,17 @@ async def probe_single_rig(rig: dict[str, Any], timeout_s: float = 3.0) -> dict[
                     "id": rid,
                     "status": "online",
                     "models": ids,
+                    "is_placeholder": False,
                     "detail": f"{len(ids)} model(s) loaded",
                 }
-            return {"id": rid, "status": "degraded", "models": [], "detail": f"HTTP {resp.status_code}"}
+            return {"id": rid, "status": "degraded", "models": [], "is_placeholder": is_placeholder, "detail": f"HTTP {resp.status_code}"}
     except Exception as exc:
-        return {"id": rid, "status": "offline", "models": [], "detail": type(exc).__name__}
+        detail = (
+            "Placeholder URL — click Edit or Quick Setup to set your node's /v1 URL"
+            if is_placeholder
+            else f"Server unreachable ({type(exc).__name__})"
+        )
+        return {"id": rid, "status": "offline", "models": [], "is_placeholder": is_placeholder, "detail": detail}
 
 
 async def probe_all_rigs(rigs: list[dict[str, Any]], timeout_s: float = 3.0) -> dict[str, dict[str, Any]]:

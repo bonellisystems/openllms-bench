@@ -162,6 +162,60 @@ class TestDashboardAndOrchestrator(unittest.TestCase):
         # Slowest -> fastest check: Prose (80) must appear before Code (120).
         self.assertLess(res["markdown"].index("**Prose**"), res["markdown"].index("**Code**"))
 
+    def test_bulk_update_test_endpoint_and_write_only_dotenv(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_key = "sk-" + "ant-" + "unit-test-secret-987654321"
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ANTHROPIC_API_KEY", None)
+                with DashboardServerHandle(
+                    rigs_path=tmp / "rigs.json",
+                    dotenv_path=tmp / ".env",
+                    db_path=tmp / "state.db",
+                    runs_root=tmp / "runs",
+                ) as base_url, httpx.Client(base_url=base_url, trust_env=False, timeout=10.0) as client:
+                    # Bulk update spark-1 URL
+                    bulk = client.post("/api/rigs/bulk", json={"rigs": [{"id": "spark-1", "base_url": "http://127.0.0.1:9991/v1", "label": "Spark One"}]})
+                    self.assertEqual(bulk.status_code, 200)
+                    rigs = client.get("/api/rigs").json()["rigs"]
+                    s1 = next(r for r in rigs if r["id"] == "spark-1")
+                    self.assertEqual(s1["base_url"], "http://127.0.0.1:9991/v1")
+                    self.assertEqual(s1["label"], "Spark One")
+
+                    # Test endpoint on unsaved cloud rig -> models MUST be empty (never default_model!)
+                    tst = client.post("/api/rigs/test", json={
+                        "id": "anthropic-api", "label": "Anthropic API", "kind": "cloud_api",
+                        "provider": "anthropic", "auth_mode": "api_key", "api_key_env": "ANTHROPIC_API_KEY",
+                        "default_model": "claude-opus-5-5",
+                    })
+                    self.assertEqual(tst.status_code, 200)
+                    self.assertEqual(tst.json()["health"]["status"], "needs_key")
+                    self.assertEqual(tst.json()["health"]["models"], [])
+
+                    # Save API key via write-only /api/env -> never echoed back, flips health to configured
+                    save = client.post("/api/env", json={"name": "ANTHROPIC_API_KEY", "value": fake_key})
+                    self.assertEqual(save.status_code, 200)
+                    self.assertNotIn(fake_key, save.text)
+                    self.assertTrue(save.json()["vars"]["ANTHROPIC_API_KEY"]["is_set"])
+
+                    get_env = client.get("/api/env")
+                    self.assertNotIn(fake_key, get_env.text)
+                    self.assertEqual(get_env.json()["vars"]["ANTHROPIC_API_KEY"]["source"], "dotenv")
+
+                    tst2 = client.post("/api/rigs/test", json={
+                        "id": "anthropic-api", "label": "Anthropic API", "kind": "cloud_api",
+                        "provider": "anthropic", "auth_mode": "api_key", "api_key_env": "ANTHROPIC_API_KEY",
+                    })
+                    self.assertEqual(tst2.json()["health"]["status"], "configured")
+
+                    # Clear API key -> flips back to needs_key
+                    clr = client.post("/api/env", json={"name": "ANTHROPIC_API_KEY", "value": ""})
+                    self.assertEqual(clr.status_code, 200)
+                    self.assertFalse(clr.json()["vars"]["ANTHROPIC_API_KEY"]["is_set"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,15 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from benchmarks.frontier_scorecard import _paired_holdout_diff, _read_json
-from dashboard.config import RigRegistry, probe_all_rigs
+from dashboard.config import (
+    RigRegistry,
+    get_env_status,
+    load_dotenv_into_env,
+    probe_all_rigs,
+    probe_single_rig,
+    set_env_var,
+    validate_rig,
+)
 from dashboard.exporter import export_retina_card_json, export_wave_markdown
 from dashboard.orchestrator import PRESETS, STAGES, Orchestrator, build_leaderboard
 from dashboard.state import DashboardStore
@@ -34,10 +42,13 @@ class _DashboardState:
         self,
         *,
         rigs_path: str | Path | None = None,
+        dotenv_path: str | Path | None = None,
         db_path: str | Path | None = None,
         runs_root: str | Path | None = None,
         stage_executor: Any = None,
     ) -> None:
+        self.dotenv_path = Path(dotenv_path) if dotenv_path else None
+        load_dotenv_into_env(self.dotenv_path)
         self.registry = RigRegistry(rigs_path)
         self.store = DashboardStore(db_path or DEFAULT_DB_PATH)
         self.orchestrator = Orchestrator(
@@ -176,6 +187,10 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"rigs": registry.list_rigs(), "locks": orch.locks.snapshot()})
                 return
 
+            if path == "/api/env":
+                self._send_json(200, {"vars": get_env_status(state.dotenv_path)})
+                return
+
             if path == "/api/rigs/health":
                 rigs = registry.list_rigs()
                 health = asyncio.run(probe_all_rigs(rigs))
@@ -264,6 +279,35 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(400, {"detail": str(exc)})
                     return
                 self._send_json(200, {"rig": saved})
+                return
+
+            if path == "/api/rigs/bulk":
+                try:
+                    saved_all = registry.upsert_many(body.get("rigs") or [])
+                except ValueError as exc:
+                    self._send_json(400, {"detail": str(exc)})
+                    return
+                self._send_json(200, {"rigs": saved_all, "locks": orch.locks.snapshot()})
+                return
+
+            if path == "/api/rigs/test":
+                try:
+                    known = {str(r.get("id")) for r in registry.list_rigs()} | {str(body.get("id") or "").strip()}
+                    clean = validate_rig(body, known_ids=known)
+                except ValueError as exc:
+                    self._send_json(400, {"detail": str(exc)})
+                    return
+                health = asyncio.run(probe_single_rig(clean))
+                self._send_json(200, {"health": health})
+                return
+
+            if path == "/api/env":
+                try:
+                    updated = set_env_var(state.dotenv_path, str(body.get("name") or ""), str(body.get("value") or ""))
+                except ValueError as exc:
+                    self._send_json(400, {"detail": str(exc)})
+                    return
+                self._send_json(200, {"vars": updated})
                 return
 
             if path == "/api/runs":
@@ -356,6 +400,7 @@ class DashboardServerHandle:
         self,
         *,
         rigs_path: str | Path | None = None,
+        dotenv_path: str | Path | None = None,
         db_path: str | Path | None = None,
         runs_root: str | Path | None = None,
         stage_executor: Any = None,
@@ -366,6 +411,7 @@ class DashboardServerHandle:
         self.port = port
         self._state = _DashboardState(
             rigs_path=rigs_path,
+            dotenv_path=dotenv_path,
             db_path=db_path,
             runs_root=runs_root,
             stage_executor=stage_executor,

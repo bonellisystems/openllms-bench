@@ -169,6 +169,19 @@
   .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; margin-bottom: 10px; }
   .check-item { display: flex; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font-size: 12px; }
   .check-item input { width: auto; }
+  .modal-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+  .modal-tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; padding: 8px 12px; color: var(--muted); }
+  .modal-tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
+  .modal-pane { display: none; }
+  .modal-pane.active { display: block; }
+  .setup-banner { display: none; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; background: rgba(56,189,248,.10); border: 1px solid rgba(56,189,248,.38); border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; }
+  .setup-banner.show { display: flex; }
+  .rig-actions { display: flex; gap: 6px; margin-top: 4px; }
+  .btn-xs { padding: 3px 8px; font-size: 11px; border-radius: 6px; font-weight: 600; }
+  tr.cfg-row { cursor: pointer; }
+  tr.cfg-row.selected td { background: rgba(56,189,248,.14) !important; }
+  .status-line { font-size: 11px; font-family: var(--mono); min-height: 16px; margin-top: 6px; }
+  .hidden { display: none !important; }
   .muted { color: var(--muted); }
   .mono { font-family: var(--mono); }
   .empty { padding: 24px; text-align: center; color: var(--muted); background: var(--panel); border: 1px dashed var(--border); border-radius: 10px; }
@@ -201,6 +214,13 @@
 <main>
   <!-- TAB 1: FLEET & LIVE PROGRESS -->
   <section id="tab-fleet" class="tab-pane active">
+    <div id="setupBanner" class="setup-banner">
+      <div><b>First-time setup:</b> Your local rigs are still pointing at placeholder <code>127.0.0.1</code> URLs. Update your 4× Spark + Mac Studio <code>/v1</code> addresses once and they're saved to gitignored <code>dashboard/local_rigs.json</code>.</div>
+      <div style="display:flex; gap:8px;">
+        <button class="primary" onclick="openConfigModal('quick')">Open Quick Fleet Setup</button>
+        <button onclick="dismissSetupBanner()">Dismiss</button>
+      </div>
+    </div>
     <h2>Local Rigs (5 Nodes)</h2>
     <div id="localRigsGrid" class="rig-grid"></div>
 
@@ -344,39 +364,88 @@
 
 <!-- CONFIG MODAL -->
 <div id="configModal" class="modal-backdrop">
-  <div class="modal">
-    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-      <h3 style="margin:0;">Configure Rigs & Cloud Targets (Saved to gitignored local_rigs.json)</h3>
+  <div class="modal" style="width:min(900px, 100%);">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <h3 style="margin:0;">Configure Rigs, Cloud Targets & API Keys</h3>
       <button onclick="closeModal('configModal')">Close</button>
     </div>
-    <div class="form-grid">
-      <div><label>Rig ID</label><input id="cfgId" placeholder="spark-1"></div>
-      <div><label>Label</label><input id="cfgLabel" placeholder="DGX Spark #1"></div>
-      <div>
-        <label>Kind</label>
-        <select id="cfgKind"><option value="local_rig">local_rig</option><option value="local_cluster">local_cluster</option><option value="cloud_api">cloud_api</option><option value="cli_headless">cli_headless</option></select>
-      </div>
-      <div>
-        <label>Provider</label>
-        <select id="cfgProvider"><option value="local">local</option><option value="openai">openai</option><option value="anthropic">anthropic</option><option value="google">google</option><option value="xai">xai</option><option value="openrouter">openrouter</option><option value="openai-compat">openai-compat</option><option value="cli-claude">cli-claude</option><option value="cli-gemini">cli-gemini</option><option value="cli-codex">cli-codex</option></select>
-      </div>
-      <div>
-        <label>Auth Mode</label>
-        <select id="cfgAuth"><option value="none">none</option><option value="api_key">api_key</option><option value="oauth_adc">oauth_adc</option><option value="bearer_oauth">bearer_oauth</option><option value="cli_headless">cli_headless</option></select>
-      </div>
-      <div><label>HTTP /v1 Base URL</label><input id="cfgUrl" placeholder="http://127.0.0.1:8081/v1"></div>
-      <div><label>API Key Env Var Name (never raw key)</label><input id="cfgEnv" placeholder="ANTHROPIC_API_KEY"></div>
-      <div><label>Cluster Members (comma-separated)</label><input id="cfgMembers" placeholder="spark-1,spark-2,spark-3,spark-4"></div>
+    <div class="modal-tabs">
+      <button id="mtQuick" class="active" onclick="switchConfigTab('quick')">Quick Fleet Setup</button>
+      <button id="mtEdit" onclick="switchConfigTab('edit')">Edit / Add Target</button>
+      <button id="mtEnv" onclick="switchConfigTab('env')">API Keys (.env)</button>
     </div>
-    <div style="display:flex; gap:8px; justify-content:flex-end; margin-bottom:14px;">
-      <button class="primary" onclick="saveRig()">Save / Update Target</button>
+
+    <!-- MODAL TAB 1: QUICK FLEET SETUP -->
+    <div id="mpQuick" class="modal-pane active">
+      <div class="muted" style="margin-bottom:10px;">Set the HTTP <code>/v1</code> base URLs for your 5 local nodes and multi-node clusters in one pass. Saved only to gitignored <code>dashboard/local_rigs.json</code>.</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Target</th><th>Kind</th><th>Label</th><th>HTTP /v1 Base URL</th></tr></thead>
+          <tbody id="quickFleetBody"></tbody>
+        </table>
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-top:12px;">
+        <div id="quickStatus" class="status-line"></div>
+        <button class="primary" onclick="saveQuickFleet()">Save All & Probe Health</button>
+      </div>
     </div>
-    <div id="cfgExistingList"></div>
+
+    <!-- MODAL TAB 2: EDIT / ADD TARGET -->
+    <div id="mpEdit" class="modal-pane">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <b id="cfgFormTitle">Add New Target</b>
+        <button class="btn-xs" onclick="resetRigForm()">+ New Target</button>
+      </div>
+      <div class="form-grid">
+        <div><label>Rig ID</label><input id="cfgId" placeholder="spark-1"></div>
+        <div><label>Label</label><input id="cfgLabel" placeholder="DGX Spark #1"></div>
+        <div>
+          <label>Kind</label>
+          <select id="cfgKind" onchange="syncCfgFieldVisibility()"><option value="local_rig">local_rig</option><option value="local_cluster">local_cluster</option><option value="cloud_api">cloud_api</option><option value="cli_headless">cli_headless</option></select>
+        </div>
+        <div>
+          <label>Provider</label>
+          <select id="cfgProvider"><option value="local">local</option><option value="openai">openai</option><option value="anthropic">anthropic</option><option value="google">google</option><option value="xai">xai</option><option value="openrouter">openrouter</option><option value="openai-compat">openai-compat</option><option value="cli-claude">cli-claude</option><option value="cli-gemini">cli-gemini</option><option value="cli-codex">cli-codex</option></select>
+        </div>
+        <div>
+          <label>Auth Mode</label>
+          <select id="cfgAuth"><option value="none">none</option><option value="api_key">api_key</option><option value="oauth_adc">oauth_adc</option><option value="bearer_oauth">bearer_oauth</option><option value="cli_headless">cli_headless</option></select>
+        </div>
+        <div id="wrapCfgUrl"><label>HTTP /v1 Base URL</label><input id="cfgUrl" placeholder="http://127.0.0.1:8081/v1"></div>
+        <div id="wrapCfgModel"><label>Default Model (optional)</label><input id="cfgDefaultModel" placeholder="e.g. claude-opus-5-5 or opus"></div>
+        <div id="wrapCfgEnv"><label>API Key Env Var Name (never raw key)</label><input id="cfgEnv" placeholder="ANTHROPIC_API_KEY"></div>
+        <div id="wrapCfgCli"><label>CLI Binary Path Override (optional)</label><input id="cfgCliPath" placeholder="auto-detect from PATH / Registry"></div>
+        <div id="wrapCfgMembers"><label>Cluster Members (comma-separated)</label><input id="cfgMembers" placeholder="spark-1,spark-2,spark-3,spark-4"></div>
+        <div><label>Max Concurrent Runs</label><input id="cfgMaxConc" type="number" min="1" value="1"></div>
+        <div><label>Notes</label><input id="cfgNotes" placeholder="Optional note"></div>
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px;">
+        <div id="cfgTestStatus" class="status-line"></div>
+        <div style="display:flex; gap:8px;">
+          <button onclick="testRigForm()">Test Connection</button>
+          <button class="primary" onclick="saveRig()">Save Target</button>
+        </div>
+      </div>
+      <div class="muted" style="margin-bottom:6px;">Click any row below (or its Edit button) to load it into the form above:</div>
+      <div id="cfgExistingList"></div>
+    </div>
+
+    <!-- MODAL TAB 3: API KEYS (.ENV) -->
+    <div id="mpEnv" class="modal-pane">
+      <div class="muted" style="margin-bottom:10px;">Keys are written ONLY to gitignored <code>dashboard/.env</code>, loaded live into this process, and <b>never echoed back</b> over HTTP.</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Variable</th><th>Status</th><th>Value (write-only)</th><th>Action</th></tr></thead>
+          <tbody id="envVarsBody"></tbody>
+        </table>
+      </div>
+      <div id="envStatus" class="status-line"></div>
+    </div>
   </div>
 </div>
 
 <script>
-let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md' };
+let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -434,16 +503,32 @@ function renderRigCard(rig) {
     : h.status === 'degraded' || h.status === 'needs_key' || h.status === 'needs_auth' ? 'warn'
     : h.status === 'offline' || h.status === 'missing_cli' ? 'bad' : '';
   const sub = rig.kind === 'local_cluster' ? `members: ${(rig.members || []).join(', ')}` : (rig.base_url || rig.api_key_env || rig.provider);
-  const modelsLine = (h.models || []).length ? `loaded: ${h.models.join(', ')}` : (h.detail || rig.auth_mode);
+  const loadedLine = (h.status === 'online' && (h.models || []).length)
+    ? `loaded: ${h.models.join(', ')}`
+    : (h.detail || rig.auth_mode);
+  const defaultLine = (rig.kind !== 'local_rig' && rig.kind !== 'local_cluster' && rig.default_model)
+    ? `<div class="rig-meta">default: ${esc(rig.default_model)}</div>` : '';
+  const setKeyBtn = (h.status === 'needs_key')
+    ? `<button class="btn-xs" onclick="openConfigModal('env')">Set Key</button>` : '';
   return `<div class="rig-card ${lockedBy ? 'locked' : ''}">
     <div class="rig-top">
       <div class="rig-title"><span class="dot ${dotCls}" style="margin-right:6px;"></span>${esc(rig.label)}</div>
       ${lockedBy ? `<span class="pill cyan">BUSY</span>` : `<span class="pill">${esc(h.status || 'idle')}</span>`}
     </div>
     <div class="rig-meta">${esc(sub)}</div>
-    <div class="rig-meta">${esc(modelsLine)}</div>
+    <div class="rig-meta">${esc(loadedLine)}</div>
+    ${defaultLine}
+    <div class="rig-actions">
+      <button class="btn-xs" onclick="editRigById('${esc(rig.id)}')">Edit</button>
+      ${setKeyBtn}
+    </div>
     ${lockedBy ? `<div class="rig-meta" style="color:#7dd3fc;">Lock: ${esc(lockedBy)}</div>` : ''}
   </div>`;
+}
+
+function dismissSetupBanner() {
+  STATE.bannerDismissed = true;
+  document.getElementById('setupBanner').classList.remove('show');
 }
 
 function renderRigs() {
@@ -457,6 +542,11 @@ function renderRigs() {
   const queued = STATE.runs.filter(r => r.status === 'queued').length;
   document.getElementById('rigCountPill').textContent = `${busyLocal}/${local.length} Local Rigs Active`;
   document.getElementById('queuePill').textContent = `${queued} Queued`;
+  const allPlaceholderOffline = local.length > 0 && local.every(r => {
+    const h = STATE.health[r.id];
+    return h && h.status === 'offline' && h.is_placeholder;
+  });
+  document.getElementById('setupBanner').classList.toggle('show', !STATE.bannerDismissed && allPlaceholderOffline);
 }
 
 function renderRuns() {
@@ -723,40 +813,225 @@ async function submitLaunch() {
   } catch (e) { alert('Launch failed: ' + e.message); }
 }
 
-function openConfigModal() {
+function switchConfigTab(tab) {
+  document.getElementById('mtQuick').classList.toggle('active', tab === 'quick');
+  document.getElementById('mtEdit').classList.toggle('active', tab === 'edit');
+  document.getElementById('mtEnv').classList.toggle('active', tab === 'env');
+  document.getElementById('mpQuick').classList.toggle('active', tab === 'quick');
+  document.getElementById('mpEdit').classList.toggle('active', tab === 'edit');
+  document.getElementById('mpEnv').classList.toggle('active', tab === 'env');
+  if (tab === 'quick') renderQuickFleet();
+  if (tab === 'edit') { renderConfigList(); syncCfgFieldVisibility(); }
+  if (tab === 'env') loadEnvVars();
+}
+function openConfigModal(tab = 'quick') {
+  renderQuickFleet();
   renderConfigList();
+  switchConfigTab(tab);
   openModal('configModal');
 }
-function renderConfigList() {
-  document.getElementById('cfgExistingList').innerHTML = `<div class="table-wrap"><table><thead><tr><th>ID</th><th>Kind</th><th>Provider</th><th>URL / Env</th><th></th></tr></thead><tbody>` +
-    STATE.rigs.map(r => `<tr>
-      <td class="mono">${esc(r.id)}</td><td>${esc(r.kind)}</td><td>${esc(r.provider)}</td>
-      <td class="mono">${esc(r.base_url || r.api_key_env || '')}</td>
-      <td><button class="danger" onclick="deleteRig('${esc(r.id)}')">Delete</button></td>
-    </tr>`).join('') + `</tbody></table></div>`;
+function editRigById(id) {
+  const rig = STATE.rigs.find(r => r.id === id);
+  if (!rig) return;
+  STATE.selectedRigId = id;
+  document.getElementById('cfgId').value = rig.id || '';
+  document.getElementById('cfgId').readOnly = true;
+  document.getElementById('cfgLabel').value = rig.label || '';
+  document.getElementById('cfgKind').value = rig.kind || 'local_rig';
+  document.getElementById('cfgProvider').value = rig.provider || 'local';
+  document.getElementById('cfgAuth').value = rig.auth_mode || 'none';
+  document.getElementById('cfgUrl').value = rig.base_url || '';
+  document.getElementById('cfgDefaultModel').value = rig.default_model || '';
+  document.getElementById('cfgEnv').value = rig.api_key_env || '';
+  document.getElementById('cfgCliPath').value = rig.cli_path || '';
+  document.getElementById('cfgMembers').value = (rig.members || []).join(', ');
+  document.getElementById('cfgMaxConc').value = rig.max_concurrent_runs || 1;
+  document.getElementById('cfgNotes').value = rig.notes || '';
+  document.getElementById('cfgFormTitle').textContent = `Editing: ${rig.label || rig.id}`;
+  document.getElementById('cfgTestStatus').textContent = '';
+  syncCfgFieldVisibility();
+  openConfigModal('edit');
 }
-async function saveRig() {
+function resetRigForm() {
+  STATE.selectedRigId = '';
+  document.getElementById('cfgId').value = '';
+  document.getElementById('cfgId').readOnly = false;
+  document.getElementById('cfgLabel').value = '';
+  document.getElementById('cfgKind').value = 'local_rig';
+  document.getElementById('cfgProvider').value = 'local';
+  document.getElementById('cfgAuth').value = 'none';
+  document.getElementById('cfgUrl').value = '';
+  document.getElementById('cfgDefaultModel').value = '';
+  document.getElementById('cfgEnv').value = '';
+  document.getElementById('cfgCliPath').value = '';
+  document.getElementById('cfgMembers').value = '';
+  document.getElementById('cfgMaxConc').value = 1;
+  document.getElementById('cfgNotes').value = '';
+  document.getElementById('cfgFormTitle').textContent = 'Add New Target';
+  document.getElementById('cfgTestStatus').textContent = '';
+  syncCfgFieldVisibility();
+  renderConfigList();
+}
+function syncCfgFieldVisibility() {
+  const kind = document.getElementById('cfgKind').value;
+  document.getElementById('wrapCfgUrl').classList.toggle('hidden', kind === 'cli_headless');
+  document.getElementById('wrapCfgCli').classList.toggle('hidden', kind !== 'cli_headless');
+  document.getElementById('wrapCfgMembers').classList.toggle('hidden', kind !== 'local_cluster');
+  document.getElementById('wrapCfgEnv').classList.toggle('hidden', kind === 'cli_headless');
+}
+function renderQuickFleet() {
+  const targets = STATE.rigs.filter(r => r.kind === 'local_rig' || r.kind === 'local_cluster');
+  document.getElementById('quickFleetBody').innerHTML = targets.map(r => {
+    const h = STATE.health[r.id] || {};
+    const dotCls = h.status === 'online' ? 'ok' : h.status === 'offline' ? 'bad' : h.status === 'degraded' ? 'warn' : '';
+    return `<tr>
+      <td class="mono"><span class="dot ${dotCls}" style="margin-right:6px;"></span>${esc(r.id)}</td>
+      <td>${esc(r.kind)}</td>
+      <td><input data-qf-id="${esc(r.id)}" data-qf-field="label" value="${esc(r.label || '')}"></td>
+      <td><input data-qf-id="${esc(r.id)}" data-qf-field="base_url" value="${esc(r.base_url || '')}" placeholder="http://HOST:PORT/v1"></td>
+    </tr>`;
+  }).join('');
+}
+async function saveQuickFleet() {
+  const statusEl = document.getElementById('quickStatus');
+  const map = {};
+  document.querySelectorAll('[data-qf-id]').forEach(inp => {
+    const id = inp.dataset.qfId;
+    map[id] = map[id] || { id };
+    map[id][inp.dataset.qfField] = inp.value.trim();
+  });
+  statusEl.textContent = 'Saving and probing...';
+  try {
+    await api('/api/rigs/bulk', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ rigs: Object.values(map) }) });
+    STATE.bannerDismissed = false;
+    await refreshAll();
+    await probeHealth();
+    renderQuickFleet();
+    statusEl.style.color = '#6ee7b7';
+    statusEl.textContent = 'Saved all URLs and refreshed health probes.';
+  } catch (e) {
+    statusEl.style.color = '#fda4af';
+    statusEl.textContent = 'Save failed: ' + e.message;
+  }
+}
+function renderConfigList() {
+  document.getElementById('cfgExistingList').innerHTML = `<div class="table-wrap"><table><thead><tr><th>ID</th><th>Kind</th><th>Provider</th><th>URL / Env / CLI</th><th>Actions</th></tr></thead><tbody>` +
+    STATE.rigs.map(r => {
+      const sel = STATE.selectedRigId === r.id ? 'selected' : '';
+      const info = r.kind === 'cli_headless' ? (r.cli_path || 'auto-detect') : (r.base_url || r.api_key_env || '');
+      return `<tr class="cfg-row ${sel}" onclick="editRigById('${esc(r.id)}')">
+        <td class="mono">${esc(r.id)}</td><td>${esc(r.kind)}</td><td>${esc(r.provider)}</td>
+        <td class="mono">${esc(info)}</td>
+        <td onclick="event.stopPropagation()" style="display:flex; gap:6px; justify-content:flex-end;">
+          <button class="btn-xs" onclick="editRigById('${esc(r.id)}')">Edit</button>
+          <button class="btn-xs" onclick="testRigById('${esc(r.id)}')">Test</button>
+          <button class="btn-xs danger" onclick="deleteRig('${esc(r.id)}')">Delete</button>
+        </td>
+      </tr>`;
+    }).join('') + `</tbody></table></div>`;
+}
+function readRigFormPayload() {
   const membersRaw = document.getElementById('cfgMembers').value.trim();
-  const payload = {
+  return {
     id: document.getElementById('cfgId').value.trim(),
     label: document.getElementById('cfgLabel').value.trim(),
     kind: document.getElementById('cfgKind').value,
     provider: document.getElementById('cfgProvider').value,
     auth_mode: document.getElementById('cfgAuth').value,
     base_url: document.getElementById('cfgUrl').value.trim(),
+    default_model: document.getElementById('cfgDefaultModel').value.trim(),
     api_key_env: document.getElementById('cfgEnv').value.trim(),
+    cli_path: document.getElementById('cfgCliPath').value.trim(),
     members: membersRaw ? membersRaw.split(',').map(s => s.trim()).filter(Boolean) : [],
+    max_concurrent_runs: parseInt(document.getElementById('cfgMaxConc').value || '1', 10),
+    notes: document.getElementById('cfgNotes').value.trim(),
   };
+}
+async function testRigForm() {
+  const el = document.getElementById('cfgTestStatus');
+  el.style.color = '#8fa1c7';
+  el.textContent = 'Probing...';
+  try {
+    const res = await api('/api/rigs/test', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(readRigFormPayload()) });
+    const h = res.health || {};
+    el.style.color = (h.status === 'online' || h.status === 'configured' || h.status === 'ready') ? '#6ee7b7' : '#fcd34d';
+    el.textContent = `${h.status}: ${h.detail || ''}`;
+  } catch (e) {
+    el.style.color = '#fda4af';
+    el.textContent = 'Test error: ' + e.message;
+  }
+}
+async function testRigById(id) {
+  const rig = STATE.rigs.find(r => r.id === id);
+  if (!rig) return;
+  editRigById(id);
+  await testRigForm();
+}
+async function saveRig() {
+  const el = document.getElementById('cfgTestStatus');
+  const payload = readRigFormPayload();
   try {
     await api('/api/rigs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    STATE.selectedRigId = payload.id;
     await refreshAll();
+    await probeHealth();
     renderConfigList();
-  } catch (e) { alert('Save failed: ' + e.message); }
+    el.style.color = '#6ee7b7';
+    el.textContent = `Saved ${payload.id} and refreshed health probes.`;
+  } catch (e) {
+    el.style.color = '#fda4af';
+    el.textContent = 'Save failed: ' + e.message;
+  }
 }
 async function deleteRig(id) {
   await api(`/api/rigs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (STATE.selectedRigId === id) resetRigForm();
   await refreshAll();
   renderConfigList();
+}
+async function loadEnvVars() {
+  const data = await api('/api/env');
+  STATE.envVars = data.vars || {};
+  document.getElementById('envVarsBody').innerHTML = Object.entries(STATE.envVars).map(([name, info]) => {
+    const badge = info.is_set ? `<span class="pill green">SET (${esc(info.source)})</span>` : `<span class="pill amber">UNSET</span>`;
+    return `<tr>
+      <td class="mono">${esc(name)}</td>
+      <td>${badge}</td>
+      <td><input type="password" id="env_${esc(name)}" placeholder="${info.is_set ? 'Enter new value to rotate' : 'Paste value'}"></td>
+      <td style="display:flex; gap:6px; justify-content:flex-end;">
+        <button class="btn-xs primary" onclick="saveEnvVar('${esc(name)}')">Save</button>
+        <button class="btn-xs danger" onclick="clearEnvVar('${esc(name)}')">Clear</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+async function saveEnvVar(name) {
+  const val = document.getElementById('env_' + name).value;
+  const st = document.getElementById('envStatus');
+  try {
+    await api('/api/env', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name, value: val }) });
+    document.getElementById('env_' + name).value = '';
+    await loadEnvVars();
+    await probeHealth();
+    st.style.color = '#6ee7b7';
+    st.textContent = `Updated ${name} in dashboard/.env and refreshed probes.`;
+  } catch (e) {
+    st.style.color = '#fda4af';
+    st.textContent = 'Error: ' + e.message;
+  }
+}
+async function clearEnvVar(name) {
+  const st = document.getElementById('envStatus');
+  try {
+    await api('/api/env', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name, value: '' }) });
+    await loadEnvVars();
+    await probeHealth();
+    st.style.color = '#fcd34d';
+    st.textContent = `Cleared ${name} and refreshed probes.`;
+  } catch (e) {
+    st.style.color = '#fda4af';
+    st.textContent = 'Error: ' + e.message;
+  }
 }
 
 function connectSSE() {

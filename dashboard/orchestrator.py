@@ -469,6 +469,8 @@ class Orchestrator:
             opts["api_key_env"] = rig["api_key_env"]
         if rig.get("token_cmd") and not opts.get("token_cmd"):
             opts["token_cmd"] = rig["token_cmd"]
+        if rig.get("cli_path") and not opts.get("cli_path"):
+            opts["cli_path"] = rig["cli_path"]
 
         rec = self.store.create_run(
             {
