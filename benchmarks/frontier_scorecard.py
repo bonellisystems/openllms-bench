@@ -38,7 +38,7 @@ except ImportError:
     import quant_compare as qc  # type: ignore
     from provider_router import redact_secrets  # type: ignore
 
-SCHEMA_VERSION = "openllms-frontier-scorecard/3.0"
+SCHEMA_VERSION = "openllms-frontier-scorecard/3.1"
 
 DETERMINISTIC_HEADROOM_PILLARS: tuple[str, ...] = (
     "bbeh_extra_hard",
@@ -193,6 +193,7 @@ def aggregate_artifacts(
     c1_doc: dict[str, Any] | None = None,
     concurrency_doc: dict[str, Any] | None = None,
     tool_audit_doc: dict[str, Any] | None = None,
+    gambit_docs: dict[str, dict[str, Any]] | None = None,
     receipt_paths: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a strictly gated Frontier IQ v3 unified scorecard dictionary."""
@@ -399,6 +400,42 @@ def aggregate_artifacts(
     if tool_audit_doc:
         speed_summary["tool_audit"] = tool_audit_doc.get("summary")
 
+    # 5. Full Gambit zero-Docker receipts (upstream_public, local_sandbox_public, open_reconstructed)
+    upstream_vals: list[float] = []
+    recon_vals: list[float] = []
+    family_buckets: dict[str, list[float]] = defaultdict(list)
+    for sid, gdoc in (gambit_docs or {}).items():
+        if not isinstance(gdoc, dict):
+            continue
+        gs = gdoc.get("summary") or {}
+        sc_pct = _finite_num(gs.get("score_pct"))
+        if gs.get("state") != "scored" or sc_pct is None:
+            continue
+        prov = str(gdoc.get("provenance") or "open_reconstructed")
+        fam = str(gdoc.get("family") or "Other")
+        is_trait = bool(gdoc.get("diagnostic_trait"))
+        pillars[sid] = {
+            "pillar": gdoc.get("name") or sid,
+            "score_pct": sc_pct,
+            "n": int(gs.get("n") or 0),
+            "source": "full_gambit",
+            "provenance": prov,
+            "family": fam,
+            "diagnostic_trait": is_trait,
+            "dsml_leaks": int(gs.get("leaks") or 0),
+            "state": "scored",
+        }
+        if not is_trait:
+            if prov in ("upstream_public", "local_sandbox_public"):
+                upstream_vals.append(sc_pct)
+            else:
+                recon_vals.append(sc_pct)
+            family_buckets[fam].append(sc_pct)
+
+    gambit_upstream_composite = round(sum(upstream_vals) / len(upstream_vals), 2) if upstream_vals else None
+    gambit_recon_composite = round(sum(recon_vals) / len(recon_vals), 2) if recon_vals else None
+    family_scores = {k: round(sum(v) / len(v), 2) for k, v in sorted(family_buckets.items()) if v}
+
     return {
         "schema": SCHEMA_VERSION,
         "model": model,
@@ -415,6 +452,11 @@ def aggregate_artifacts(
             "continuity_v2_composite": continuity_v2_composite,
             "headroom_v3_deterministic_composite": det_composite,
             "headroom_v3_composite": full_composite,
+            "gambit_upstream_composite": gambit_upstream_composite,
+            "gambit_reconstructed_composite": gambit_recon_composite,
+            "gambit_upstream_count": len(upstream_vals),
+            "gambit_reconstructed_count": len(recon_vals),
+            "family_scores": family_scores,
             "headroom_deterministic_pillars_scored": sum(1 for p in DETERMINISTIC_HEADROOM_PILLARS if p in pillars),
             "headroom_full_pillars_scored": sum(1 for p in FULL_HEADROOM_PILLARS if p in pillars),
             "dsml_leaks": iq_summary.get("dsml_leaks"),

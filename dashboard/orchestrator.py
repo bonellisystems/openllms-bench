@@ -18,6 +18,7 @@ from benchmarks.frontier_scorecard import (
     FULL_HEADROOM_PILLARS,
     aggregate_artifacts,
 )
+from benchmarks.suites import GAMBIT_CATALOG
 from benchmarks.provider_router import (
     default_auth_mode_for,
     is_cli_provider,
@@ -32,21 +33,85 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = REPO_ROOT / "benchmarks"
 DEFAULT_RUNS_ROOT = REPO_ROOT / "results" / "dashboard" / "runs"
 
-STAGES: dict[str, dict[str, Any]] = {
-    "iq_fast": {"label": "IQ Fast Gate (443)", "script": "iq_standard.py", "category": "intel", "needs_inspect": True, "default_total": 443},
-    "iq_v2": {"label": "Continuity IQ v2 (1,638)", "script": "iq_standard.py", "category": "intel", "needs_inspect": True, "default_total": 1638},
-    "iq_headroom": {"label": "IQ Headroom Slice (530)", "script": "iq_standard.py", "category": "intel", "needs_inspect": True, "default_total": 530},
-    "quant_screen": {"label": "Paired Screen (64)", "script": "mac_bench.py", "category": "intel", "needs_inspect": False, "default_total": 64},
-    "quant_holdout": {"label": "Paired Holdout (256)", "script": "mac_bench.py", "category": "intel", "needs_inspect": False, "default_total": 256},
-    "ifbench_all": {"label": "IFBench (300)", "script": "mac_bench.py", "category": "intel", "needs_inspect": False, "default_total": 300},
-    "omniscience_all": {"label": "AA-Omniscience (300)", "script": "mac_bench.py", "category": "intel", "needs_inspect": False, "default_total": 300},
-    "c1_5w": {"label": "Solo c=1 5-Workloads", "script": "c1_five_workloads.py", "category": "speed", "needs_inspect": False, "default_total": 45},
-    "concurrency_slo": {"label": "Concurrency SLO Ladder", "script": "bench_concurrency.py", "category": "speed", "needs_inspect": False, "default_total": 8},
-    "tool_audit": {"label": "Tool-Calling Audit", "script": "tool_audit.py", "category": "audit", "needs_inspect": False, "default_total": 7},
-    "standard_prefill": {"label": "Prefill & Quality Bench", "script": "standard_bench.py", "category": "speed", "needs_inspect": False, "default_total": 9},
+_IQ_INDIVIDUAL: dict[str, tuple[str, str, str, int, str]] = {
+    "iq_humaneval": ("HumanEval-164 Rush", "Coding & Terminal", "humaneval_rush", 164, "2"),
+    "iq_apps": ("APPS-Competition (30)", "Coding & Terminal", "apps_competition", 30, "2"),
+    "iq_aime": ("AIME 2025 + 2026 (60)", "Math & Science", "aime2025,aime2026", 60, "2"),
+    "iq_gpqa": ("GPQA Diamond (198)", "Math & Science", "gpqa_diamond", 198, "2"),
+    "iq_mmlu_pro": ("MMLU-Pro (200)", "General Reasoning", "mmlu_pro", 200, "2"),
+    "iq_bfcl": ("BFCL v3 Tools (256)", "Agentic & Enterprise", "bfcl_v3", 256, "2"),
+    "iq_ifeval": ("IFEval Strict (200)", "General Reasoning", "ifeval", 200, "2"),
+    "iq_bbeh": ("BBEH Extra Hard (230)", "General Reasoning", "bbeh_extra_hard", 230, "2"),
+    "iq_livebench": ("LiveBench (150)", "General Reasoning", "livebench", 150, "2"),
+    "iq_musr": ("MuSR Deductive (150)", "General Reasoning", "musr_murder_mysteries,musr_object_placements,musr_team_allocation", 150, "2"),
 }
 
+STAGES: dict[str, dict[str, Any]] = {
+    "iq_fast": {"label": "IQ Fast Gate (443)", "script": "iq_standard.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": True, "default_total": 443},
+    "iq_v2": {"label": "Continuity IQ v2 (1,638)", "script": "iq_standard.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": True, "default_total": 1638},
+    "iq_headroom": {"label": "IQ Headroom Slice (530)", "script": "iq_standard.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": True, "default_total": 530},
+    **{
+        k: {
+            "label": lbl, "script": "iq_standard.py", "category": "intel",
+            "family": fam, "provenance": "upstream_public", "modality": "text",
+            "needs_inspect": True, "default_total": tot, "iq_only": only_arg, "iq_tier": tier_arg,
+        }
+        for k, (lbl, fam, only_arg, tot, tier_arg) in _IQ_INDIVIDUAL.items()
+    },
+    "quant_screen": {"label": "Paired Screen (64)", "script": "mac_bench.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 64},
+    "quant_holdout": {"label": "Paired Holdout (256)", "script": "mac_bench.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 256},
+    "ifbench_all": {"label": "IFBench (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300},
+    "omniscience_all": {"label": "AA-Omniscience (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300},
+    "benchcad": {"label": "BenchCAD QA (24)", "script": "mac_bench.py", "category": "intel", "family": "Vision & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 24},
+    "benchcad_all": {"label": "BenchCAD QA Full (2,400)", "script": "mac_bench.py", "category": "intel", "family": "Vision & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 2400},
+    "svg_visual": {"label": "SVG Visual Coding (8)", "script": "mac_bench.py", "category": "intel", "family": "Vision & 3D", "provenance": "open_reconstructed", "modality": "text", "needs_inspect": False, "default_total": 8},
+    **{
+        sid: {
+            "label": meta["name"],
+            "script": "full_gambit.py",
+            "category": "gambit",
+            "family": meta["family"],
+            "provenance": meta["provenance"],
+            "modality": meta["modality"],
+            "needs_inspect": False,
+            "default_total": meta["default_n"],
+            "fast_total": meta["fast_n"],
+            "aa_counterpart": meta.get("aa_counterpart", ""),
+            "requires_hf_token": bool(meta.get("requires_hf_token")),
+            "diagnostic_trait": bool(meta.get("diagnostic_trait")),
+        }
+        for sid, meta in GAMBIT_CATALOG.items()
+    },
+    "c1_5w": {"label": "Solo c=1 5-Workloads", "script": "c1_five_workloads.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 45},
+    "concurrency_slo": {"label": "Concurrency SLO Ladder", "script": "bench_concurrency.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 8},
+    "tool_audit": {"label": "Tool-Calling Audit", "script": "tool_audit.py", "category": "audit", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 7},
+    "standard_prefill": {"label": "Prefill & Quality Bench", "script": "standard_bench.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 9},
+}
+
+_ALL_GAMBIT_TEXT = [sid for sid, m in GAMBIT_CATALOG.items() if m["modality"] == "text" and not m.get("requires_hf_token")]
+_ALL_GAMBIT_ALL = [sid for sid, m in GAMBIT_CATALOG.items() if not m.get("requires_hf_token")]
+
 PRESETS: dict[str, dict[str, Any]] = {
+    "full_gambit_all": {
+        "label": "Full Gambit · ALL Zero-Docker (40+)",
+        "description": "Every non-gated zero-Docker benchmark: IQ v2 + Holdout + IFBench + Omniscience + BenchCAD + SVG + all Upstream/Local-Sandbox/Open-RE suites + Speed & Audit",
+        "stages": ["iq_v2", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_ALL, "c1_5w", "concurrency_slo", "tool_audit"],
+    },
+    "full_gambit_text": {
+        "label": "Full Gambit · Text Only (Zero-Docker)",
+        "description": "Full Gambit excluding Vision-only MMMU-Pro & VIALS-AA",
+        "stages": ["iq_v2", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_TEXT, "c1_5w", "concurrency_slo", "tool_audit"],
+    },
+    "full_gambit_fast": {
+        "label": "Full Gambit · Fast Sweep (All Families)",
+        "description": "Rapid screening sweep across every single capability family (pair with Fast Mode)",
+        "stages": ["iq_fast", "quant_screen", "ifbench_all", *_ALL_GAMBIT_TEXT, "tool_audit"],
+    },
+    "aa_full_coverage": {
+        "label": "AA Full Taxonomy Coverage (Zero-Docker)",
+        "description": "All Artificial Analysis-mapped Upstream Public + Local-Sandbox + Open-Reconstructed suites",
+        "stages": ["iq_gpqa", "iq_mmlu_pro", "iq_aime", "ifbench_all", "omniscience_all", *_ALL_GAMBIT_ALL],
+    },
     "tier1_fast_quant": {
         "label": "Tier 1 · Fast Quant Gate",
         "description": "IQ Fast (443) + Paired Screen (64) + IFBench (300) + Tool Audit (zero Docker)",
@@ -177,8 +242,13 @@ def build_stage_command(
     api_key_env = str(opts.get("api_key_env") or rig.get("api_key_env") or "")
     token_cmd = str(opts.get("token_cmd") or rig.get("token_cmd") or "")
 
-    if stage in ("iq_fast", "iq_v2", "iq_headroom"):
-        tier = "fast" if stage == "iq_fast" else "2"
+    if stage in ("iq_fast", "iq_v2", "iq_headroom") or stage in _IQ_INDIVIDUAL:
+        if stage in _IQ_INDIVIDUAL:
+            tier = _IQ_INDIVIDUAL[stage][4]
+            only_arg = _IQ_INDIVIDUAL[stage][2]
+        else:
+            tier = "fast" if stage == "iq_fast" else "2"
+            only_arg = "bbeh_extra_hard,livebench,musr_murder_mysteries,musr_object_placements,musr_team_allocation" if stage == "iq_headroom" else ""
         out_path = run_dir / f"{stage}.json"
         cmd = [
             py, str(BENCH_DIR / "iq_standard.py"),
@@ -206,16 +276,19 @@ def build_stage_command(
             cmd.extend(["--api-key-env", api_key_env])
         if token_cmd:
             cmd.extend(["--token-cmd", token_cmd])
-        if stage == "iq_headroom":
-            cmd.extend(["--only", "bbeh_extra_hard,livebench,musr_murder_mysteries,musr_object_placements,musr_team_allocation"])
+        if only_arg:
+            cmd.extend(["--only", only_arg])
         return cmd, str(out_path)
 
-    if stage in ("quant_screen", "quant_holdout", "ifbench_all", "omniscience_all"):
+    if stage in ("quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "benchcad_all", "svg_visual"):
         suite_map = {
             "quant_screen": ("screen", "screen.json"),
             "quant_holdout": ("holdout", "holdout.json"),
             "ifbench_all": ("ifbench-all", "ifbench-all.json"),
             "omniscience_all": ("omniscience-all", "omniscience-all.json"),
+            "benchcad": ("benchcad", "benchcad.json"),
+            "benchcad_all": ("benchcad-all", "benchcad-all.json"),
+            "svg_visual": ("svg", "svg.json"),
         }
         suite_name, json_name = suite_map[stage]
         out_dir = run_dir / f"mac_{stage}"
@@ -245,6 +318,33 @@ def build_stage_command(
         if is_cloud_or_strict_openai(provider):
             cmd.append("--no-template-kwargs")
         return cmd, str(out_dir / json_name)
+
+    if stage in GAMBIT_CATALOG:
+        out_path = run_dir / f"{stage}.json"
+        cmd = [
+            py, str(BENCH_DIR / "full_gambit.py"),
+            "--suite", stage,
+            "--model", model,
+            "--provider", provider,
+            "--auth-mode", auth_mode,
+            "--effort", effort,
+            "--temperature", str(temperature if temperature is not None else 0.0),
+            "--progress-file", str(progress_file),
+            "--out", str(out_path),
+        ]
+        if url:
+            cmd.extend(["--url", url])
+        if api_key_env:
+            cmd.extend(["--api-key-env", api_key_env])
+        if token_cmd:
+            cmd.extend(["--token-cmd", token_cmd])
+        if opts.get("fast_mode"):
+            cmd.append("--fast")
+        if opts.get("judge_url") and opts.get("judge_model"):
+            cmd.extend(["--judge-url", str(opts["judge_url"]), "--judge-model", str(opts["judge_model"])])
+        if is_cloud_or_strict_openai(provider):
+            cmd.append("--no-template-kwargs")
+        return cmd, str(out_path)
 
     if stage == "c1_5w":
         out_path = run_dir / "c1_5w.json"
@@ -334,6 +434,11 @@ def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, 
     conc_path = stage_artifacts.get("concurrency_slo")
     ta_path = stage_artifacts.get("tool_audit")
 
+    gambit_docs = {
+        k: doc
+        for k, path in stage_artifacts.items()
+        if k in GAMBIT_CATALOG and path and (doc := _read_json_safe(path)) is not None
+    }
     sc = aggregate_artifacts(
         model=run_rec["model"],
         pack=run_rec["pack"],
@@ -350,6 +455,7 @@ def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, 
         c1_doc=_read_json_safe(c1_path) if c1_path else None,
         concurrency_doc=_read_json_safe(conc_path) if conc_path else None,
         tool_audit_doc=_read_json_safe(ta_path) if ta_path else None,
+        gambit_docs=gambit_docs,
         receipt_paths={k: v for k, v in stage_artifacts.items() if v},
     )
     run_dir = Path(run_rec["run_dir"])
@@ -862,6 +968,9 @@ def build_leaderboard(store: DashboardStore) -> list[dict[str, Any]]:
                 "headroom_v3": sc_sum.get("headroom_v3_composite"),
                 "headroom_det_5p": sc_sum.get("headroom_v3_deterministic_composite"),
                 "continuity_v2": sc_sum.get("continuity_v2_composite"),
+                "gambit_upstream": sc_sum.get("gambit_upstream_composite"),
+                "gambit_recon": sc_sum.get("gambit_reconstructed_composite"),
+                "family_scores": sc_sum.get("family_scores") or {},
                 "det_pillars_scored": sc_sum.get("headroom_deterministic_pillars_scored", 0),
                 "det_pillars_total": len(DETERMINISTIC_HEADROOM_PILLARS),
                 "full_pillars_scored": sc_sum.get("headroom_full_pillars_scored", 0),

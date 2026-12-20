@@ -260,12 +260,13 @@
             <th>Headroom v3 (6P)</th>
             <th>Det (5P)</th>
             <th>IQ v2</th>
+            <th>Upstream Avg</th>
+            <th>Open-RE Avg</th>
             <th>IFBench (300)</th>
             <th>Omniscience</th>
             <th>Holdout (256)</th>
             <th>BBEH</th>
             <th>LiveBench</th>
-            <th>MuSR</th>
             <th>GPQA</th>
             <th>BFCL (leaks)</th>
             <th>Solo tok/s</th>
@@ -337,8 +338,13 @@
         <input id="launchModel" placeholder="e.g. DeepSeek-V4.1-Flash or claude-opus-5-5">
       </div>
     </div>
-    <label>Stages (customizable)</label>
-    <div id="launchStagesChecks" class="check-grid"></div>
+    <div style="display:flex; justify-content:space-between; align-items:center; margin:8px 0 4px;">
+      <label style="margin:0;">Stages (<span id="selectedStageCount">0</span> selected · strictly zero-Docker)</label>
+      <label class="check-item" style="margin:0; padding:4px 8px; text-transform:none; letter-spacing:0;">
+        <input type="checkbox" id="launchFastMode"> Fast Mode (capped items/suite)
+      </label>
+    </div>
+    <div id="launchStagesChecks" style="max-height:260px; overflow:auto; padding-right:4px; margin-bottom:10px;"></div>
     <div class="form-grid">
       <div><label>Pack / Quant Label</label><input id="launchPack" placeholder="e.g. Q8_0 / BF16 / Cloud-Stock"></div>
       <div><label>Wave Slug</label><input id="launchWave" placeholder="e.g. w24"></div>
@@ -654,12 +660,13 @@ function renderLeaderboard() {
       <td><b>${fmtPct(r.headroom_v3)}</b></td>
       <td>${fmtPct(r.headroom_det_5p)}</td>
       <td>${fmtPct(r.continuity_v2)}</td>
+      <td>${fmtPct(r.gambit_upstream)}</td>
+      <td>${fmtPct(r.gambit_recon)}</td>
       <td>${fmtPct(p(r, 'ifbench_all'))}</td>
       <td>${omniStr}</td>
       <td>${fmtPct(p(r, 'quant_holdout'))}</td>
       <td>${fmtPct(p(r, 'bbeh_extra_hard'))}</td>
       <td>${fmtPct(p(r, 'livebench'))}</td>
-      <td>${fmtPct(p(r, 'musr_deductive'))}</td>
       <td>${fmtPct(p(r, 'gpqa_diamond'))}</td>
       <td>${bfclStr}</td>
       <td>${fmtNum(r.solo_off_median_tps)}</td>
@@ -671,15 +678,15 @@ function renderLeaderboard() {
     html += `<tr class="aa-ref">
       <td><b>AA Top Published Ref</b><div style="font-size:10px;">${esc(STATE.aaRef.source)}</div></td>
       <td><span class="pill amber">REF ONLY</span></td>
-      <td>—</td><td>—</td><td>—</td>
+      <td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>
       <td>${fmtPct(byId.ifbench_all?.score_pct)}</td>
       <td>${fmtPct(byId.omniscience_all?.score_pct)}</td>
-      <td>—</td><td>—</td><td>—</td><td>—</td>
+      <td>—</td><td>—</td><td>—</td>
       <td>${fmtPct(byId.gpqa_diamond?.score_pct)}</td>
       <td>—</td><td>—</td>
     </tr>`;
   }
-  tb.innerHTML = html || `<tr><td colspan="14" style="text-align:center; padding:22px; color:var(--muted);">No scored runs yet.</td></tr>`;
+  tb.innerHTML = html || `<tr><td colspan="15" style="text-align:center; padding:22px; color:var(--muted);">No scored runs yet.</td></tr>`;
 }
 
 function renderScatter() {
@@ -773,6 +780,22 @@ function downloadExport() {
   a.click();
 }
 
+function provTag(st) {
+  if (st.provenance === 'open_reconstructed') return '<span class="pill amber" style="padding:1px 5px; font-size:9px;">OPEN-RE</span>';
+  if (st.provenance === 'local_sandbox_public') return '<span class="pill purple" style="padding:1px 5px; font-size:9px;">LOCAL-SBX</span>';
+  if (st.provenance === 'serving') return '<span class="pill cyan" style="padding:1px 5px; font-size:9px;">SPEED</span>';
+  if (st.modality === 'vision') return '<span class="pill green" style="padding:1px 5px; font-size:9px;">VISION</span>';
+  return '<span class="pill green" style="padding:1px 5px; font-size:9px;">UPSTREAM</span>';
+}
+function updateSelectedStageCount() {
+  const n = document.querySelectorAll('.lr-stage:checked').length;
+  const el = document.getElementById('selectedStageCount');
+  if (el) el.textContent = String(n);
+}
+function toggleFamilyStages(fam, checked) {
+  document.querySelectorAll(`.lr-stage[data-family="${CSS.escape(fam)}"]`).forEach(cb => cb.checked = checked);
+  updateSelectedStageCount();
+}
 function openLaunchModal() {
   document.getElementById('launchRigsChecks').innerHTML = STATE.rigs.map(r =>
     `<label class="check-item"><input type="checkbox" class="lr-rig" value="${esc(r.id)}"> ${esc(r.label)}</label>`
@@ -780,8 +803,24 @@ function openLaunchModal() {
   document.getElementById('launchPreset').innerHTML = Object.entries(STATE.presets).map(([k, v]) =>
     `<option value="${esc(k)}">${esc(v.label)}</option>`
   ).join('');
-  document.getElementById('launchStagesChecks').innerHTML = Object.entries(STATE.stages).map(([k, v]) =>
-    `<label class="check-item"><input type="checkbox" class="lr-stage" value="${esc(k)}"> ${esc(v.label)}</label>`
+  const byFam = {};
+  for (const [k, v] of Object.entries(STATE.stages)) {
+    const f = v.family || 'Other';
+    (byFam[f] = byFam[f] || []).push([k, v]);
+  }
+  document.getElementById('launchStagesChecks').innerHTML = Object.entries(byFam).map(([fam, items]) =>
+    `<div style="margin-bottom:8px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+        <b style="font-size:11px; color:var(--accent); text-transform:uppercase;">${esc(fam)} (${items.length})</b>
+        <span style="display:flex; gap:6px;">
+          <button type="button" class="btn-xs" onclick="toggleFamilyStages('${esc(fam)}', true)">All</button>
+          <button type="button" class="btn-xs" onclick="toggleFamilyStages('${esc(fam)}', false)">None</button>
+        </span>
+      </div>
+      <div class="check-grid" style="margin-bottom:0;">
+        ${items.map(([k, v]) => `<label class="check-item" style="justify-content:space-between;"><span style="display:flex; align-items:center; gap:5px;"><input type="checkbox" class="lr-stage" data-family="${esc(fam)}" value="${esc(k)}" onchange="updateSelectedStageCount()"> ${esc(v.label)}</span>${provTag(v)}</label>`).join('')}
+      </div>
+    </div>`
   ).join('');
   applyPresetStages();
   openModal('launchModal');
@@ -790,6 +829,7 @@ function applyPresetStages() {
   const pk = document.getElementById('launchPreset').value;
   const set = new Set(STATE.presets[pk]?.stages || []);
   document.querySelectorAll('.lr-stage').forEach(cb => cb.checked = set.has(cb.value));
+  updateSelectedStageCount();
 }
 async function submitLaunch() {
   const rig_ids = Array.from(document.querySelectorAll('.lr-rig:checked')).map(cb => cb.value);
@@ -808,6 +848,7 @@ async function submitLaunch() {
       effort: document.getElementById('launchEffort').value,
       temperature: parseFloat(document.getElementById('launchTemp').value || '0'),
       concurrency: parseInt(document.getElementById('launchConc').value || '16', 10),
+      fast_mode: document.getElementById('launchFastMode').checked,
       judge_url: document.getElementById('launchJudgeUrl').value.trim(),
       judge_model: document.getElementById('launchJudgeModel').value.trim(),
     },
