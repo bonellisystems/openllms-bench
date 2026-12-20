@@ -4,12 +4,13 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 import re
 import urllib.request
 from xml.etree import ElementTree
 from pathlib import Path
 
-VERSION = "openllms-paired/4"
+VERSION = "openllms-paired/5"
 # Original source files only. Do not publish the generated manifests or raw answers.
 SOURCES = {
     "finqa": (
@@ -138,7 +139,11 @@ def science_selection(rows):
     # 86d96737b48b4892968a6b049b394bfc stores 7e-5 (3+4) instead of 5e-5 (sqrt(3^2+4^2))
     # for perpendicular concentric coils. Replace with verified photoelectric item.
     by_id = {r[0]: r for r in rows[80:]}
-    sci_replacements = {"86d96737b48b4892968a6b049b394bfc": "833a17ffc4334e8495501d678669aae8"}
+    sci_replacements = {
+        "86d96737b48b4892968a6b049b394bfc": "833a17ffc4334e8495501d678669aae8",
+        # OCR/unit corruption: prompt has '30 em'/'50 em'/'60 ern' and key '760/3 m' (100x off vs cm).
+        "dd1e79c55b12477092044e5b18d165d4": "839d24c8b61e4f1dbf8c2c4fb107a4c7",
+    }
     return [by_id[sci_replacements[r[0]]] if r[0] in sci_replacements else r for r in selected]
 
 
@@ -194,13 +199,17 @@ def visible_candidate(root, ns):
             continue
         seen.add(node)
         tag = node.tag[len(ns):]
-        style = dict(node.attrib)
+        style = {k.lower(): v for k, v in node.attrib.items()}
         for pair in node.get("style", "").split(";"):
             if ":" in pair:
                 key, value = pair.split(":", 1)
-                style[key.strip()] = value.strip()
-        if (style.get("display") == "none" or style.get("visibility") == "hidden"
-                or re.fullmatch(r"0+(?:\.0+)?%?", style.get("opacity", "1"))):
+                style[key.strip().lower()] = value.strip()
+
+        def style_val(k, default=""):
+            return re.sub(r"\s*!important\s*$", "", style.get(k, default), flags=re.I).strip().lower()
+
+        if (style_val("display") == "none" or style_val("visibility") == "hidden"
+                or re.fullmatch(r"(?:0+(?:\.0+)?|\.0+)%?", style_val("opacity", "1"))):
             continue
         if tag == "use":
             link = node.get("href") or node.get("{http://www.w3.org/1999/xlink}href", "")
@@ -224,6 +233,24 @@ def visible_candidate(root, ns):
     return False
 
 
+def _normalize_css(css):
+    """Strip CSS comments, unwrap line continuations, and decode CSS hex/char escapes."""
+    text = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    text = re.sub(r"\\\r?\n", "", text)
+
+    def _decode_hex(match):
+        code = int(match.group(1), 16)
+        if code == 0 or code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            return "\ufffd"
+        return chr(code)
+
+    text = re.sub(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?", _decode_hex, text)
+    return re.sub(r"\\(.)", r"\1", text)
+
+
+_BAD_CSS_RE = re.compile(r"@import|@keyframes|\banimation(?:-name)?\s*:|url\s*\((?!\s*['\"]?#)", re.I)
+
+
 def svg_status(answer):
     """Structural screen only. A human still has to check visibility and quality."""
     if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b|<\?xml-stylesheet", answer, re.I):
@@ -236,15 +263,18 @@ def svg_status(answer):
     if root.tag != ns + "svg":
         return "invalid_svg"
     for node in root.iter():
-        tag = node.tag.split("}")[-1].lower()
+        if not node.tag.startswith(ns):
+            return "invalid_svg"
+        tag = node.tag[len(ns):].lower()
         if tag.startswith("animate") or tag in {"script", "set", "foreignobject", "discard"}:
             return "invalid_svg"
         for key, value in node.attrib.items():
             name = key.split("}")[-1].lower()
-            if name.startswith("on") or (name == "href" and not value.strip().startswith("#")):
+            if (name.startswith("on") or name in {"src", "data", "http-equiv"}
+                    or (name == "href" and not value.strip().startswith("#"))):
                 return "invalid_svg"
         css = " ".join([*node.attrib.values(), "".join(node.itertext()) if tag == "style" else ""])
-        if re.search(r"@import|@keyframes|\banimation(?:-name)?\s*:|url\((?!\s*['\"]?#)", css, re.I):
+        if _BAD_CSS_RE.search(css) or _BAD_CSS_RE.search(_normalize_css(css)):
             return "invalid_svg"
     return "review" if visible_candidate(root, ns) else "invalid_svg"
 
@@ -269,11 +299,14 @@ def grade(item, text):
             return "format"
         passed = answer.upper() == target
     elif area == "finqa":
-        if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", answer):
+        if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", answer, re.ASCII):
             return "format"
-        passed = abs(float(answer) - target) <= 0.00001000001
+        value = float(answer)
+        if not math.isfinite(value):
+            return "format"
+        passed = abs(value - target) <= 0.00001000001
     elif area == "bbeh":
-        if not re.fullmatch(r"[+-]?\d{1,50}", answer):
+        if not re.fullmatch(r"[+-]?\d{1,50}", answer, re.ASCII):
             return "format"
         passed = int(answer) == target
     elif area == "crux":

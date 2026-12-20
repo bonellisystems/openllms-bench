@@ -57,7 +57,8 @@ class Integrity(unittest.TestCase):
                                base_revision="a", machine="m", timeout_s=10,
                                request=dict(temperature=0, top_p=1, max_tokens=10)),
                    ids=[r["id"] for r in items], areas=["svg"] * 8,
-                   rows=[dict(id=r["id"], seconds=1, status="review", answer="<svg/>",
+                   rows=[dict(id=r["id"], seconds=1, status="review",
+                              answer='<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>',
                               finish="stop") for r in items])
         with tempfile.TemporaryDirectory() as td:
             mb.save(Path(td), run)

@@ -20,9 +20,9 @@ import httpx
 import mac_grading as grades
 import mac_panels as panels
 import quant_compare as qc
-from quant_panels import digest
+from quant_panels import digest, svg_status
 
-VERSION = "openllms-mac/4"
+VERSION = "openllms-mac/5"
 CORE = ("screen", "ifbench", "benchcad", "omniscience")
 TERMINAL = ("terminal", "science", "science-one")
 AGENTS = (*TERMINAL, "enterprise")
@@ -245,7 +245,9 @@ def save(dest, run):
 
 
 def judge_label(match, key):
-    label = match.get("answer", "").strip()
+    if not isinstance(match, dict) or not isinstance(match.get("answer"), str):
+        raise ValueError(f"Invalid judge output for {key}")
+    label = match["answer"].strip()
     if (match.get("id") != key or match.get("finish") != "stop"
             or match.get("status") != "pending" or label not in LABELS):
         raise ValueError(f"Invalid judge output for {key}")
@@ -253,12 +255,30 @@ def judge_label(match, key):
 
 
 def verify_controls(run):
+    if not run["panel"].startswith("omniscience"):
+        raise ValueError("Unexpected judge metadata on non-Omniscience panel")
+    meta = run.get("judge")
+    if not isinstance(meta, dict):
+        raise ValueError("Missing judge metadata")
+    for field in ("model", "revision", "prompt"):
+        if not isinstance(meta.get(field), str) or not meta[field].strip():
+            raise ValueError(f"Invalid judge {field}")
     controls = run.get("judge_controls", {})
-    if set(controls) != JUDGE_CONTROLS.keys() or run["judge"].get("controls") != digest(JUDGE_CONTROLS):
+    if set(controls) != JUDGE_CONTROLS.keys() or meta.get("controls") != digest(JUDGE_CONTROLS):
         raise ValueError("Missing judge controls")
     for label, match in controls.items():
         if judge_label(match, "control/" + label) != label:
             raise ValueError(f"Judge failed control {label}. No grades saved.")
+    judge_rows = list(controls.values()) + [
+        row["match"] for row in run.get("rows", []) if isinstance(row.get("match"), dict)
+    ]
+    judge_served = qc.check_model(judge_rows)
+    if meta.get("served_model") is not None and judge_served != meta["served_model"]:
+        raise ValueError("Judge served model mismatch")
+    cand_served = qc.check_model(run.get("rows", []))
+    cand_ids = {x for x in (run.get("model"), cand_served) if x}
+    if meta["model"] in cand_ids or (judge_served and judge_served in cand_ids):
+        raise ValueError("Judge model must be separate from evaluated model")
 
 
 def verify_grade(panel, row, judged):
@@ -283,6 +303,10 @@ def verify_grade(panel, row, judged):
         expected = "pass" if passed else "wrong"
     elif row["finish"] != "stop":
         expected = qc.outcome(None, row)
+    elif status == "empty" and not isinstance(row.get("answer"), str):
+        raise ValueError(f"Missing answer string for empty row {row['id']}")
+    elif not isinstance(row.get("answer", ""), str):
+        raise ValueError(f"Invalid answer type for {row['id']}")
     elif not row.get("answer", "").strip():
         expected = "empty"
     elif panel.startswith("omniscience"):
@@ -316,9 +340,7 @@ def verify_grade(panel, row, judged):
             raise ValueError("Missing passing test count")
         return
     elif panel in {"svg", "svg-load"}:
-        if status not in {"review", "invalid_svg"}:
-            raise ValueError(f"Invalid SVG status for {row['id']}")
-        return
+        expected = svg_status(row.get("answer", ""))
     elif panel in {"screen", "holdout"}:
         if status not in {"pass", "wrong", "format"}:
             raise ValueError(f"Invalid deterministic panel status for {row['id']}")
@@ -335,8 +357,14 @@ def validate(run):
     if len(run["areas"]) != len(run["ids"]) or not math.isfinite(run["wall_s"]) or run["wall_s"] <= 0:
         raise ValueError("Invalid area count or duration")
     rows = run["rows"] + run.get("background", [])
-    if any(not 0 <= row["seconds"] <= run["wall_s"] + 1e-6 for row in rows):
+    if any(isinstance(row["seconds"], bool) or not math.isfinite(row["seconds"])
+           or not 0 <= row["seconds"] <= run["wall_s"] + 1e-6 for row in rows):
         raise ValueError("Invalid task duration")
+    for field in ("grade_s", "judge_wall_s"):
+        if field in run:
+            val = run[field]
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or val < 0:
+                raise ValueError(f"Invalid {field}")
     verify_layout(run["panel"], run["config"]["smoke"], run["panel_sha256"], run["ids"], run["areas"])
     if run.get("run_sha256") != qc.checksum(run):
         raise ValueError("Saved run checksum mismatch")
@@ -356,6 +384,8 @@ def validate(run):
 def compare(a, b, cross=False, sweep=False):
     validate(a)
     validate(b)
+    if a.get("run_sha256") and a["run_sha256"] == b.get("run_sha256"):
+        raise ValueError("A repeat requires fresh generations")
     if a.get("batch_id") and a["batch_id"] == b.get("batch_id"):
         raise ValueError("A repeat requires fresh generations")
     if a.get("expected_panels") != b.get("expected_panels"):
@@ -437,7 +467,8 @@ def judge(args):
     questions.sort(key=lambda q: digest(q["id"]))
     args.model = args.judge_model
     args.url, args.model = connect(args.url, args.model)
-    if args.model == original["model"]:
+    cand_ids = {x for x in (original.get("model"), qc.check_model(original["rows"])) if x}
+    if args.model in cand_ids:
         raise ValueError("Use a separate fixed judge model")
     args.effort = getattr(args, "judge_effort", "default")
     args.temperature, args.top_p = 0, 1
@@ -445,7 +476,7 @@ def judge(args):
     args.settings = args.engine = args.base_revision = args.pack = args.machine = "matcher"
     result = asyncio.run(qc.run(questions, args, classify=grades.pending))
     served = qc.check_model(result["rows"])
-    if served and served in {original["model"], qc.check_model(original["rows"])}:
+    if served and served in cand_ids:
         raise ValueError("Judge endpoint returned the evaluated model")
     matches = {r["id"]: r for r in result["rows"]}
     original["judge"] = {"model": args.model, "revision": args.judge_revision, "prompt": digest(template),
@@ -468,10 +499,13 @@ def report(args):
     runs = []
     seen = set()
     batches = set()
+    gen_fps = set()
     for folder in args.runs:
         batch = {}
         for f in sorted(folder.glob("*.json")):
             run = qc.read(f)
+            if not isinstance(run, dict):
+                continue
             if str(run.get("schema", "")).startswith("openllms-mac/") and run["schema"] != VERSION:
                 raise ValueError(f"Different scoring version in {f}. Regenerate the runs together.")
             if run.get("schema") == VERSION:
@@ -484,21 +518,35 @@ def report(args):
                 batch[run["panel"]] = run
         if not batch:
             raise ValueError(f"No runs in {folder}")
+        only = next(iter(batch.values()))
         standalone_judged = (
             len(batch) == 1
-            and next(iter(batch)).startswith("omniscience")
-            and "judge" in next(iter(batch.values()))
+            and only["panel"].startswith("omniscience")
+            and "judge" in only
+            and only["panel"] in (only.get("expected_panels") or [])
         )
         if not standalone_judged:
+            expected = only.get("expected_panels")
+            if (not isinstance(expected, list) or len(expected) != len(set(expected))
+                    or set(expected) != batch.keys()):
+                raise ValueError(f"Missing or unexpected panels in {folder}")
             for r in batch.values():
-                if set(r["expected_panels"]) != batch.keys():
+                if r.get("expected_panels") != expected:
                     raise ValueError(f"Missing or unexpected panels in {folder}")
         if len({r["batch_id"] for r in batch.values()}) != 1:
             raise ValueError(f"Mixed generations from different runs in {folder}")
-        batch_id = next(iter(batch.values()))["batch_id"]
+        batch_id = only["batch_id"]
         if batch_id and batch_id in batches:
             raise ValueError(f"Duplicate batch in {folder}. A repeat requires fresh generations.")
         batches.add(batch_id)
+        if not batch_id:
+            gen_fp = digest([
+                (p, b_run.get("started"), b_run["wall_s"], b_run["config"], b_run["rows"], b_run.get("background"))
+                for p, b_run in sorted(batch.items())
+            ])
+            if gen_fp in gen_fps:
+                raise ValueError(f"Duplicate batch in {folder}. A repeat requires fresh generations.")
+            gen_fps.add(gen_fp)
         qc.check_model([row for r in batch.values() for row in r["rows"] + r.get("background", [])])
         for key in ("model", "pack"):
             if len({r[key] for r in batch.values()}) != 1:

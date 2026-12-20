@@ -14,36 +14,75 @@ import quant_compare as qc
 PYTHON = "python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14"
 # Inputs only. Expected outputs stay outside this disposable container.
 CHECKER = """
-import json, resource, subprocess, sys, tempfile
+import json, os, resource, signal, subprocess, sys, tempfile, time
+out_fd = os.dup(1)
+devnull = os.open(os.devnull, os.O_WRONLY)
+os.dup2(devnull, 1)
+os.close(devnull)
+def emit(obj):
+    raw = json.dumps(obj).encode()
+    view = memoryview(raw)
+    while view:
+        n = os.write(out_fd, view)
+        view = view[n:]
+    os.close(out_fd)
+def limit_child():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))
 data = json.load(sys.stdin)
 try:
     compile(data['code'], '<submission>', 'exec')
 except (SyntaxError, ValueError, RecursionError):
-    print(json.dumps([['compile_error', '']]))
+    emit([['compile_error', '']])
     sys.exit(0)
-resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))
+deadline = time.monotonic() + 180.0
 results = []
 for inp in data['inputs']:
-    with tempfile.TemporaryFile() as out:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        results.append(['case_timeout', ''])
+        break
+    with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout:
+        fin.write(inp.encode())
+        fin.seek(0)
+        p = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c', data['code']],
+            stdin=fin, stdout=fout, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True, preexec_fn=limit_child,
+        )
         try:
-            p = subprocess.run([sys.executable, '-I', '-B', '-c', data['code']],
-                               input=inp.encode(), stdout=out, stderr=subprocess.DEVNULL, timeout=4)
+            rc = p.wait(timeout=min(4.0, remaining))
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
             results.append(['case_timeout', ''])
             break
-        if p.returncode:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if rc:
             results.append(['runtime_error', ''])
             break
-        out.seek(0)
-        output = out.read(257)
+        fout.seek(0)
+        output = fout.read(257)
         results.append(['ok', output.decode(errors='replace') if len(output) <= 256 else ''])
-print(json.dumps(results))
+emit(results)
 """
 
 
+def _extract_code(answer):
+    py_blocks = re.findall(r"```(?:python[\d.]*|py)[ \t]*\r?\n(.*?)\r?\n?```", answer, re.S | re.I)
+    if py_blocks:
+        return py_blocks[-1]
+    any_blocks = re.findall(r"```[ \t]*\r?\n(.*?)\r?\n?```", answer, re.S)
+    return any_blocks[-1] if any_blocks else answer
+
+
 def code_grade(item, answer):
-    block = re.fullmatch(r"\s*```(?:python3?|py)?\s*\n(.*?)\n```\s*", answer, re.S | re.I)
-    program = block[1] if block else answer
+    program = _extract_code(answer)
     cases = item["target"]
     name = "openllms-" + uuid.uuid4().hex
     cmd = ["docker", "run", "--name", name, "--rm", "-i", "--network=none", "--read-only",
@@ -55,10 +94,20 @@ def code_grade(item, answer):
                               capture_output=True, text=True, timeout=200)
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        raise RuntimeError("LiveCodeBench worker exceeded its wall limit")
+        return {"status": "case_timeout", "first_failed_case": -1, "wall_timeout": True}
+    except BaseException:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        raise
+    if proc.returncode in (134, 135, 136, 137, 139):
+        return {"status": "runtime_error", "first_failed_case": -1}
     if proc.returncode:
         raise RuntimeError("Docker grader failed: " + proc.stderr[-300:])
-    results = json.loads(proc.stdout)
+    try:
+        results = json.loads(proc.stdout)
+    except ValueError:
+        return {"status": "runtime_error", "first_failed_case": -1}
+    if not isinstance(results, list):
+        return {"status": "runtime_error", "first_failed_case": -1}
     for i, (case, result) in enumerate(zip(cases, results)):
         status, output = result
         if status in {"compile_error", "runtime_error", "case_timeout"}:

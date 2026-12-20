@@ -50,10 +50,16 @@ def drawings(runs, labels):
     parts = ['<details open><summary>Geometry · target and generated parts</summary>']
     for sample in zip(*(run["rows"] for run in runs), strict=True):
         ref = sample[0]
-        parts.append(f'<p>{escape(ref["instruction"])}</p><div class="parts">')
-        parts.append(preview(ref["target_svg"], "Target", f'Original IoU {ref["baseline"]:.3f}'))
+        base_val = ref.get("baseline")
+        base_txt = f"Original IoU {base_val:.3f}" if isinstance(base_val, (int, float)) else "Original IoU —"
+        parts.append(f'<p>{escape(ref.get("instruction", ""))}</p><div class="parts">')
+        parts.append(preview(ref.get("target_svg"), "Target", base_txt))
         for row, name in zip(sample, labels, strict=True):
-            caption = f'{escape(row["status"])} · IoU {row["iou"]:.3f} · improvement {row["improvement"]:.1%}'
+            iou_val = row.get("iou")
+            imp_val = row.get("improvement")
+            iou_txt = f"{iou_val:.3f}" if isinstance(iou_val, (int, float)) else "—"
+            imp_txt = f"{imp_val:.1%}" if isinstance(imp_val, (int, float)) else "—"
+            caption = f'{escape(row["status"])} · IoU {iou_txt} · improvement {imp_txt}'
             parts.append(preview(row.get("predicted_svg"), name, caption))
         parts.append("</div>")
     return "".join(parts) + "</details>"
@@ -111,6 +117,7 @@ def render(batches, diffs, cross, path):
                          f'<b>{m["solved"]}/{n}</b> · {m["pass_pct"]:.2f}%')
                 for metric, name in (("strict_pct", "strict"), ("mean_ratio_pct", "magnitude ratio"),
                                      ("net_pct", "net"), ("hallucination_pct", "hallucination"),
+                                     ("non_hallucination_pct", "non-hallucination"),
                                      ("verifier_pass_pct", "SQL checks"),
                                      ("mean_improvement_pct", "mean normalized IoU")):
                     if metric in m:
@@ -183,7 +190,7 @@ def render(batches, diffs, cross, path):
                 groups.append(row)
             html.append("<details open><summary>Results by area</summary>" +
                         table(["Area", *labels], groups) + "</details>")
-    html.append("<footer>Wall time excludes offline grading. Agent runs include tool and verifier work. "
+    html.append("<footer>Wall time excludes offline grading and agent verification (reported in Grading s). "
                 "A dash means unavailable. Shared output covers mutual solves. The loss bound assumes independent "
                 "tasks. Holm adjusts the overall pass tests in this report. Per-area tests are exploratory. "
                 "<a href='comparison.json'>Download paired details</a></footer></main></html>")

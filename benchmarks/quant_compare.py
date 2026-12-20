@@ -20,7 +20,7 @@ from quant_panels import VERSION, digest, grade, prepare
 # Freeze the complete selection, order, prompts and answer keys across machines.
 PANELS = {
     "screen": "7bd29755da8864d90c79080da4050f1b50032d5f2857262c0d64b5a5b25f9554",
-    "holdout": "568e981a13dc42792e2ae858a0374b34cc97d5859c1928fa98a55a269ca3a989",
+    "holdout": "3b1a04f05c0a1772ab59558d4e77c57911355f9038903221f11731d337bbe904",
     "svg": "2612c9033a53e770cc665e70b5ab56bff107eb6295a8ad3358fe4403465307e6",
 }
 

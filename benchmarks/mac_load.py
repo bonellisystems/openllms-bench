@@ -99,14 +99,22 @@ def metrics(run):
     p95 = percentile(ttft, 95) if len(ttft) == n else None
     tokens = qc.total(rows, "output")
     per_stream_wall = tokens / run["wall_s"] / n if tokens is not None else None
-    stream_rates = [r["output"] / r["seconds"] for r in rows if r.get("output") and r.get("seconds", 0) > 0]
+
+    def _valid_output(row):
+        return type(row.get("output")) is int and row["output"] > 0
+
+    def _valid_seconds(row):
+        sec = row.get("seconds")
+        return isinstance(sec, (int, float)) and not isinstance(sec, bool) and sec > 0
+
+    stream_rates = [r["output"] / r["seconds"] for r in rows if _valid_output(r) and _valid_seconds(r)]
     mean_stream = sum(stream_rates) / n if len(stream_rates) == n else None
     median_stream = statistics.median(stream_rates) if len(stream_rates) == n else None
     min_stream = min(stream_rates) if len(stream_rates) == n else None
-    incomplete = sum(r["status"] != "review" or not r.get("output") for r in rows)
+    incomplete = sum(r["status"] != "review" or not _valid_output(r) for r in rows)
     events = [(r["offset_s"], 1) for r in rows] + [(r["offset_s"] + r["seconds"], -1) for r in rows]
     active = peak = 0
-    for _, change in sorted(events):
+    for _, change in sorted(events, key=lambda x: (x[0], -x[1])):
         active += change
         peak = max(active, peak)
     return {"streams": n, "peak_client_requests": peak, "incomplete": incomplete, "batch_output_tokens": tokens,
@@ -115,5 +123,5 @@ def metrics(run):
             "median_stream_tps": round(median_stream, 2) if median_stream is not None else None,
             "min_stream_tps": round(min_stream, 2) if min_stream is not None else None,
             "per_stream_wall_tps": round(per_stream_wall, 2) if per_stream_wall is not None else None,
-            "slo_pass": peak == n and incomplete == 0 and p95 is not None and p95 < 2
+            "slo_pass": peak == n and incomplete == 0 and tokens is not None and p95 is not None and p95 < 2
                         and mean_stream is not None and mean_stream >= 15}
