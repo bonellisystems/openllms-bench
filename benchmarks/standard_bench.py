@@ -1634,7 +1634,7 @@ def check_degeneration(text, *, allow_short=False):
             max_sub64 = max(counts.values())
 
     degen = (rep16 > 0.35) or (max_consec >= 6) or (tail_reps >= 3) or (max_sub64 >= 4)
-    return {
+    out = {
         "degenerate": degen,
         "words": n_words,
         "repeat16_ratio": round(rep16, 4),
@@ -1642,6 +1642,9 @@ def check_degeneration(text, *, allow_short=False):
         "tail_200_repeats": tail_reps,
         "max_sub64_repeats": max_sub64,
     }
+    if allow_short and n_words < 100:
+        out["reason"] = "loop" if degen else "ok"
+    return out
 
 
 def run_spot_and_long_output(args, modes, sampling):

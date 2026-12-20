@@ -217,12 +217,14 @@ class TestAAHarnessC1(unittest.TestCase):
             self.assertEqual(norm["results"][0]["pass_at_1_pct"], 75.0)
             self.assertEqual(norm["results"][1]["source_format"], "harbor_trial")
             self.assertEqual(norm["results"][1]["pass_at_1_pct"], 100.0)
-            # cut/empty rows do NOT nullify judged Omniscience metrics
+            # cut/empty rows keep accuracy_pct but withhold hallucination/net metrics (matching mac_bench.py)
             omni_res = norm["results"][2]
             self.assertEqual(omni_res["unjudged"], 0)
             self.assertEqual(omni_res["benchmark"], "omniscience")
             self.assertEqual(omni_res["accuracy_pct"], 25.0)
-            self.assertIsNotNone(omni_res["hallucination_pct"])
+            self.assertIsNone(omni_res["hallucination_pct"])
+            self.assertIsNone(omni_res["non_hallucination_pct"])
+            self.assertIsNone(omni_res["net_score_pct"])
             # Pooling aggregates repeats of ifbench-all
             pooled_if = norm["pooled_by_benchmark"]["ifbench-all"]
             self.assertEqual(pooled_if["n_runs"], 2)

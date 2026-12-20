@@ -12,6 +12,7 @@ Verifies:
 
 from __future__ import annotations
 
+import importlib.util
 import multiprocessing
 import os
 import subprocess
@@ -53,6 +54,10 @@ class TestMacOSForkAndAmpsHard(unittest.TestCase):
         self.assertEqual(proc.stdout.strip(), "fork")
 
     def test_amps_hard_direct_unit_no_pickle_crash(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("macOS-specific fork pickle regression check")
+        if importlib.util.find_spec("livebench") is None:
+            self.skipTest("optional dependency 'livebench' not installed")
         from livebench.process_results.math.AMPS_Hard.utils import amps_hard_process_results
 
         with warnings.catch_warnings(record=True) as caught:
@@ -117,6 +122,8 @@ class TestMacOSForkAndAmpsHard(unittest.TestCase):
 
 class TestTimeoutAndStreamingConfig(unittest.TestCase):
     def test_cli_defaults_and_model_timeout_wiring(self) -> None:
+        if importlib.util.find_spec("inspect_ai") is None:
+            self.skipTest("optional dependency 'inspect_ai' not installed")
         from inspect_ai.model import GenerateConfig, get_model
 
         os.environ["LOCAL_BASE_URL"] = "http://127.0.0.1:18080/v1"
@@ -142,6 +149,8 @@ class TestTimeoutAndStreamingConfig(unittest.TestCase):
         self.assertEqual(model.config.stream_idle_timeout, 600)
 
     def test_dry_run_fast_tier(self) -> None:
+        if importlib.util.find_spec("inspect_ai") is None or importlib.util.find_spec("inspect_evals") is None:
+            self.skipTest("optional dependencies 'inspect_ai'/'inspect_evals' not installed")
         proc = subprocess.run(
             [
                 sys.executable,
