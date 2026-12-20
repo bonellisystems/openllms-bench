@@ -430,7 +430,7 @@ class TestMacBenchAndLoadV4(unittest.TestCase):
 
 class TestQuantPanelsAndStatsV4(unittest.TestCase):
     def test_v4_excludes_broken_supergpqa_and_finqa_keys(self):
-        self.assertEqual(quant_panels.VERSION, "openllms-paired/4")
+        self.assertEqual(quant_panels.VERSION, "openllms-paired/5")
         cache = REPO_ROOT / "results" / "independent" / "cache"
         if not cache.exists():
             self.skipTest("local verified cache absent")
@@ -484,7 +484,7 @@ class TestQuantPanelsAndStatsV4(unittest.TestCase):
     def test_bench_concurrency_empty_ttft_is_none(self):
         self.assertIsNone(bench_concurrency.percentile([], 95))
         src = (BENCH_DIR / "bench_concurrency.py").read_text(encoding="utf-8")
-        self.assertIn("openllms-concurrency-slo/2.3", src)
+        self.assertIn("openllms-concurrency-slo/2.4", src)
 
 
 class TestStandardBenchToolAuditC1(unittest.TestCase):
@@ -877,6 +877,7 @@ class TestVulcanProxyIQCardsAndAAHarness(unittest.TestCase):
             omni_p.write_text(json.dumps({
                 "schema": mac_bench.VERSION,
                 "panel": "omniscience-all",
+                "judge": {"model": "matcher", "revision": "r1"},
                 "rows": [
                     {"status": "pass"},
                     {"status": "wrong"},

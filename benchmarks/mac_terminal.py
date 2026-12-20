@@ -153,7 +153,7 @@ SHELL_WRAPPER = (
     'f=$(mktemp /tmp/openllms_cmd.XXXXXX) || exit 1; '
     'exec 3>"$f" 4<"$f"; '
     'rm -f "$f"; '
-    'timeout -k 2 "$1" bash -c \'ulimit -f 32768; exec bash -c -- "$1"\' _ "$2" >&3 2>&1; '
+    'timeout -k 2 "$1" bash -c \'ulimit -f 32768 2>/dev/null || true; exec bash -c -- "$1"\' _ "$2" >&3 2>&1; '
     'rc=$?; '
     'exec 3>&-; '
     'head -c 16000 <&4; '
