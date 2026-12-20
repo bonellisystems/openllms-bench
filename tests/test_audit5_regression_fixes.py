@@ -76,9 +76,17 @@ class TestStep1SvgQuantMacAndAgents(unittest.TestCase):
             '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5" style="background: \\75&#13;&#10;rl(http://evil)"/></svg>',
             '<svg xmlns="http://www.w3.org/2000/svg"><style>@im\\\rport "http://evil";</style><circle r="5"/></svg>',
             '<svg xmlns="http://www.w3.org/2000/svg"><style>@im\\\fport "http://evil";</style><circle r="5"/></svg>',
-            '<svg xmlns="http://www.w3.org/2000/svg"><style>/* unclosed comment',
+            '<svg xmlns="http://www.w3.org/2000/svg"><style title="/*">@\\69mport "https://evil.example/x.css";</style><circle r="5"/></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5" id="/*" style="background: \\75rl(https://evil.example/x.png)"/></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5" a="/*" style="background: \\75rl(https://evil.example/x.png)" b="*/"/></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg"><style>.a{content:"/*"} .b{background:\\75rl(https://evil.example/x.png)}</style><circle r="5"/></svg>',
         ):
             self.assertEqual(quant_panels.svg_status(payload), "invalid_svg", payload)
+        # Benign unclosed comment with no forbidden directive does not fail XML parsing
+        self.assertEqual(
+            quant_panels.svg_status('<svg xmlns="http://www.w3.org/2000/svg"><style>/* harmless</style><circle r="5"/></svg>'),
+            "review",
+        )
 
     def test_verify_grade_and_verify_controls_type_guards(self) -> None:
         with self.assertRaises(ValueError):
@@ -103,6 +111,19 @@ class TestStep1SvgQuantMacAndAgents(unittest.TestCase):
         ans_py = "Trace:\n```text\n1 2\n```\n```py\nprint(1)\n```\n```\nprint(2)\n```"
         self.assertEqual(mac_grading._extract_code(ans_py), "print(1)")
         self.assertEqual(mac_grading._extract_code("no fence"), "no fence")
+        # Inline backticks or echoed ```python phrase in prose must not consume the real fence
+        self.assertEqual(
+            mac_grading._extract_code("Note: do not output ``` in stdout.\n```python\nprint(42)\n```"),
+            "print(42)",
+        )
+        self.assertEqual(
+            mac_grading._extract_code("Here is the ```python code block:\n\n```python\nprint(99)\n```\n"),
+            "print(99)",
+        )
+        self.assertEqual(
+            mac_grading._extract_code("````python\nx = '```'\nprint(x)\n````"),
+            "x = '```'\nprint(x)",
+        )
 
     def test_mac_terminal_shell_wrapper_in_bash(self) -> None:
         git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
@@ -131,6 +152,26 @@ class TestStep1SvgQuantMacAndAgents(unittest.TestCase):
             capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(r3.returncode, 124)
+
+        # Background child must not hang temp-file capture waiting on inherited pipe FD
+        t0 = time.perf_counter()
+        r_bg = subprocess.run(
+            [bash, "-c", mac_terminal.SHELL_WRAPPER, "_", "5", "sleep 5 & echo started"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertLess(time.perf_counter() - t0, 2.0)
+        self.assertEqual(r_bg.returncode, 0)
+        self.assertEqual(r_bg.stdout, "started\n")
+
+        t0 = time.perf_counter()
+        r_bg2 = subprocess.run(
+            [bash, "-c", mac_terminal.SHELL_WRAPPER, "_", "5",
+             f'sleep 5 & "{py_posix}" -c "import sys; sys.stdout.write(\'Y\'*20000)"'],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertLess(time.perf_counter() - t0, 2.0)
+        self.assertEqual(r_bg2.returncode, 0)
+        self.assertIn("[output truncated: 20000 bytes total]", r_bg2.stdout)
 
     def test_mac_terminal_verifier_failures_and_nop_control(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -203,6 +244,41 @@ class TestStep1SvgQuantMacAndAgents(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mac_terminal.run([item], args, {}, "controls")
 
+            # 5) cat reward.txt TimeoutExpired and test.sh OSError mark status="error" on model and raise on nop
+            with (
+                mock.patch.object(mac_terminal, "isolated", side_effect=fake_isolated),
+                mock.patch.object(mac_terminal, "docker", side_effect=["", subprocess.TimeoutExpired(["docker"], 300)]),
+                mock.patch.object(mac_terminal, "transfer", return_value=True),
+                mock.patch.object(mac_terminal, "agent", return_value={"id": "demo", "status": "finished", "seconds": 0.2}),
+                mock.patch.object(
+                    mac_terminal.subprocess, "run",
+                    return_value=subprocess.CompletedProcess(["docker"], 0, b"", b""),
+                ),
+            ):
+                row_cat_to = mac_terminal.trial(item, args, mock.MagicMock(), {}, "model", ["env", "tests"])
+            self.assertEqual(row_cat_to["status"], "error")
+            self.assertEqual(row_cat_to["verifier_error"], "TimeoutExpired")
+
+            with (
+                mock.patch.object(mac_terminal, "isolated", side_effect=fake_isolated),
+                mock.patch.object(mac_terminal, "docker", return_value=""),
+                mock.patch.object(mac_terminal, "transfer", return_value=True),
+                mock.patch.object(mac_terminal, "agent", return_value={"id": "demo", "status": "finished", "seconds": 0.2}),
+                mock.patch.object(mac_terminal.subprocess, "run", side_effect=OSError("docker missing")),
+            ):
+                row_os = mac_terminal.trial(item, args, mock.MagicMock(), {}, "model", ["env", "tests"])
+            self.assertEqual(row_os["status"], "error")
+            self.assertEqual(row_os["verifier_error"], "OSError")
+
+            with (
+                mock.patch.object(mac_terminal, "isolated", side_effect=fake_isolated),
+                mock.patch.object(mac_terminal, "docker", return_value=""),
+                mock.patch.object(mac_terminal, "transfer", return_value=True),
+                mock.patch.object(mac_terminal.subprocess, "run", side_effect=OSError("docker missing")),
+            ):
+                with self.assertRaises(OSError):
+                    mac_terminal.trial(item, args, mock.MagicMock(), {}, "nop", ["env", "tests"])
+
     def test_mac_enterprise_malformed_choices_and_message(self) -> None:
         args = types.SimpleNamespace(timeout=10, model="stub", url="http://127.0.0.1:0/v1")
         for body in (
@@ -249,10 +325,46 @@ class TestStep2CompactionAndProxy(unittest.TestCase):
     def test_md_table_sep_redos_is_linear(self) -> None:
         t0 = time.perf_counter()
         self.assertIsNone(cc._MD_TABLE_SEP_RE.fullmatch("-" * 60 + " Section 1"))
+        self.assertIsNone(cc._MD_TABLE_SEP_RE.fullmatch("---" + " " * 40000 + "abcdefghijklmnopqrstuvwxyz"))
+        self.assertIsNone(cc._MD_TABLE_SEP_RE.fullmatch(" " * 1000 + "---" + " " * 1000 + "x"))
         elapsed = time.perf_counter() - t0
-        self.assertLess(elapsed, 0.1)
+        self.assertLess(elapsed, 0.05)
         self.assertIsNotNone(cc._MD_TABLE_SEP_RE.fullmatch("| --- | :---: | ---: |"))
         self.assertIsNotNone(cc._MD_TABLE_SEP_RE.fullmatch("------------------------"))
+
+    def test_from_override_handles_inf_and_noid_verify_offsets(self) -> None:
+        base = cc.CompactionConfig(trigger_tokens=12_345)
+        self.assertEqual(cc.CompactionConfig.from_override({"trigger_tokens": float("inf")}, base=base).trigger_tokens, 12_345)
+
+        for label, msgs in (
+            ("edit_then_noid_fail", [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "edit_file", "arguments": "{}"}},
+                    {"function": {"name": "run_tests", "arguments": '{"cmd":"pytest"}'}},
+                ]},
+                {"role": "tool", "content": "wrote file"},
+                {"role": "tool", "content": "exit_code: 1"},
+            ]),
+            ("noid_pass_then_noid_fail", [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "run_tests", "arguments": '{"cmd":"ruff"}'}},
+                    {"function": {"name": "run_tests", "arguments": '{"cmd":"pytest"}'}},
+                ]},
+                {"role": "tool", "content": "exit_code: 0"},
+                {"role": "tool", "content": "exit_code: 1"},
+            ]),
+            ("id_pass_then_noid_fail", [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "v1", "function": {"name": "run_tests", "arguments": '{"cmd":"ruff"}'}},
+                    {"function": {"name": "run_tests", "arguments": '{"cmd":"pytest"}'}},
+                ]},
+                {"role": "tool", "tool_call_id": "v1", "content": "exit_code: 0"},
+                {"role": "tool", "content": "exit_code: 1"},
+            ]),
+        ):
+            res = cc.assess_pre_exit_verification(msgs, min_tool_turns=1)
+            self.assertTrue(res["unresolved_failure"], label)
+            self.assertTrue(res["should_nudge"], label)
 
     def test_parallel_verification_preserves_failure(self) -> None:
         msgs = [
@@ -377,9 +489,10 @@ class TestStep2CompactionAndProxy(unittest.TestCase):
             conn.close()
 
             # 2) Malformed SSE delta survives to clean terminating chunk
+            #    and valid JSON 1e500 (inf) in compact_context does not crash proxy with OverflowError
             body = json.dumps({
                 "model": "m", "stream": True,
-                "compact_context": {"enabled": False, "trigger_tokens": True},
+                "compact_context": {"enabled": False, "trigger_tokens": 1e500},
                 "messages": [{"role": "user", "content": "hi"}],
             }).encode("utf-8")
             conn = http.client.HTTPConnection("127.0.0.1", proxy.server_address[1], timeout=5)
@@ -403,10 +516,29 @@ class TestStep3SpeedToolC1IqAaThermalCards(unittest.TestCase):
         self.assertEqual(r_short["reason"], "ok")
         self.assertTrue(standard_bench.check_degeneration("Too short.")["degenerate"])
 
-        for txt in ("Answer: B (42)", "Answer: B - Paris", "Answer: B, which is 42", "Answer: B: Paris", "**Answer:** B"):
+        for txt in ("Answer: B (42)", "Answer: B - Paris", "Answer: B—Paris", "Answer: B, which is 42", "Answer: B: Paris", "**Answer:** B"):
             self.assertEqual(standard_bench.mmlu_grade({"answer": "B"}, txt)[0], True, txt)
-        for bad in ("Answer: A cat jumped", "Answer: Apple", "Answer: A/B"):
+        for bad in ("Answer: A cat jumped", "Answer: Apple", "Answer: A/B", "Answer: A-B", "Answer: A-bomb was tested."):
             self.assertEqual(standard_bench.mmlu_grade({"answer": "A"}, bad)[0], False, bad)
+        for bad_e in ("Answer: B-cell lymphoma is option E.", "Answer: C-section rate is option E."):
+            self.assertEqual(standard_bench.mmlu_grade({"answer": "E"}, bad_e)[1], None, bad_e)
+
+        # Inline backticks and 4-backtick outer fences in eval_python_sandbox
+        self.assertEqual(
+            standard_bench._parse_fenced_blocks("Here is the ```python code block:\n\n```python\nprint(1)\n```\n"),
+            [("python", "print(1)")],
+        )
+        self.assertEqual(
+            standard_bench._parse_fenced_blocks("````python\nx = '```'\nprint(x)\n````"),
+            [("python", "x = '```'\nprint(x)")],
+        )
+        # Empty content_text + short reasoning_text must fail long-output check
+        c_txt = ""
+        r_txt = "Let me think briefly about this."
+        c_deg = standard_bench.check_degeneration(c_txt) if c_txt.strip() else None
+        r_deg = standard_bench.check_degeneration(r_txt, allow_short=bool(c_txt.strip())) if r_txt.strip() else None
+        self.assertTrue((c_deg or r_deg)["degenerate"])
+        self.assertEqual((c_deg or r_deg)["reason"], "too_short")
 
         ans = "Trace:\n```text\n1 2\n```\nSolution:\n```\nprint(42)\n```"
         calls = []
@@ -505,6 +637,8 @@ class TestStep3SpeedToolC1IqAaThermalCards(unittest.TestCase):
             r_empty = c1_five_workloads.stream_request(url, {"model": "m", "messages": []})
             self.assertFalse(r_empty["ok"])
             self.assertEqual(r_empty["error"], "empty stream")
+            self.assertIsNone(r_empty["ttft_ms"])
+            self.assertIsNone(r_empty["decode_tps"])
         finally:
             srv.shutdown()
             srv.server_close()
@@ -523,6 +657,8 @@ class TestStep3SpeedToolC1IqAaThermalCards(unittest.TestCase):
         self.assertIsNone(iq_standard._sample_score_fraction(types.SimpleNamespace(scores={"a": types.SimpleNamespace(value="UNKNOWN")})))
         self.assertEqual(iq_standard._sample_score_fraction(types.SimpleNamespace(scores={"a": types.SimpleNamespace(value="C")})), 1.0)
         self.assertEqual(iq_standard._sample_score_fraction(types.SimpleNamespace(scores={"a": types.SimpleNamespace(value="I")})), 0.0)
+        self.assertEqual(iq_standard._sample_score_fraction(types.SimpleNamespace(scores={"a": types.SimpleNamespace(value="N")})), 0.0)
+        self.assertEqual(iq_standard._sample_score_fraction(types.SimpleNamespace(scores={"a": types.SimpleNamespace(value="P")})), 0.5)
 
         src = (BENCH_DIR / "iq_standard.py").read_text(encoding="utf-8")
         self.assertIn('low.startswith("ifeval") or low.endswith("/ifeval")', src)
@@ -589,6 +725,39 @@ class TestStep3SpeedToolC1IqAaThermalCards(unittest.TestCase):
             p_svg = d / "svg.json"
             p_svg.write_text(json.dumps({"schema": "openllms-mac/5", "panel": "svg", "rows": [{"status": "review"}]}))
             self.assertIsNone(aa_harness._normalize_mac_bench_result(p_svg)["pass_at_1_pct"])
+
+            # Audit 6: errored trial in trial_results, passed=None preservation, reward_stats bounds/fractions, invalid non-omni
+            p_tr_err = d / "h_tr_err.json"
+            p_tr_err.write_text(json.dumps({
+                "stats": {"evals": {"tb": {"n_trials": 2, "n_errors": 1}}},
+                "trial_results": [
+                    {"exception_info": {"type": "Timeout"}, "reward": 1.0},
+                    {"reward": 0.0},
+                ],
+            }))
+            r_te = aa_harness.normalize_results([p_tr_err])
+            self.assertEqual(r_te["results"][0]["n_errors"], 1)
+            self.assertEqual(r_te["results"][0]["passed"], 0)
+            self.assertIsNone(r_te["results"][0]["pass_at_1_pct"])
+
+            self.assertIsNone(r_empty["pooled_by_benchmark"]["tb"]["total_passed"])
+
+            p_frac = d / "h_frac.json"
+            p_frac.write_text(json.dumps({"stats": {"evals": {"tb": {"n_trials": 3, "n_errors": 0, "reward_stats": {"reward": {"0.5": ["a", "b", "c"]}}}}}}))
+            r_fr = aa_harness.normalize_results([p_frac])
+            self.assertIsNone(r_fr["results"][0]["passed"])
+            self.assertEqual(r_fr["results"][0]["pass_at_1_pct"], 50.0)
+            self.assertEqual(r_fr["pooled_by_benchmark"]["tb"]["mean_run_pct"], 50.0)
+            self.assertEqual(r_fr["pooled_by_benchmark"]["tb"]["pooled_pct"], 50.0)
+
+            p_oob = d / "h_oob.json"
+            p_oob.write_text(json.dumps({"stats": {"evals": {"tb": {"n_trials": 2, "n_errors": 0, "reward_stats": {"reward": {"2.0": ["a", "b"]}}}}}}))
+            r_oob = aa_harness.normalize_results([p_oob])
+            self.assertIsNone(r_oob["results"][0]["pass_at_1_pct"])
+
+            p_inv = d / "if_inv.json"
+            p_inv.write_text(json.dumps({"schema": "openllms-mac/5", "panel": "ifbench-all", "rows": [{"status": "pass"}, {"status": "invalid"}]}))
+            self.assertIsNone(aa_harness._normalize_mac_bench_result(p_inv)["pass_at_1_pct"])
 
     def test_thermal_report_nan_bool_and_bad_dt(self) -> None:
         self.assertIsNone(thermal_report.hottest_hid_die({"die": True}))
