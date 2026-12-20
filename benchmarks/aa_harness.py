@@ -421,9 +421,11 @@ def build_target_plan(
             commands.append([
                 py_exe, str(REPO_ROOT / "benchmarks" / "mac_bench.py"), "judge",
                 "--url", normalize_v1_url(judge_url),
-                "--model", judge_model,
-                "--in", str(Path(target_out) / "omniscience-all.json"),
-                "--out", str(Path(target_out) / "omniscience-all.judged.json"),
+                "--judge-model", judge_model,
+                "--judge-revision", judge_model,
+                "--cache", cache_dir,
+                "--run", str(Path(target_out) / "omniscience-all.json"),
+                "--out", str(Path(target_out) / "judged"),
             ])
     elif target_id == "ifbench":
         for rep in range(1, reps + 1):
@@ -558,7 +560,7 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
     rows = data.get("rows") or []
     n = len(rows)
     if panel.startswith("omniscience"):
-        correct = sum(1 for r in rows if r.get("status") == "correct")
+        correct = sum(1 for r in rows if r.get("status") in ("pass", "correct"))
         wrong = sum(1 for r in rows if r.get("status") == "wrong")
         partial = sum(1 for r in rows if r.get("status") == "partial")
         abstain = sum(1 for r in rows if r.get("status") == "abstain")
@@ -594,7 +596,8 @@ def normalize_results(paths: list[Path]) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     for p in paths:
         data = json.loads(p.read_text(encoding="utf-8"))
-        if str(data.get("version", "")).startswith("openllms-mac/"):
+        schema_str = str(data.get("schema") or data.get("version") or "")
+        if schema_str.startswith("openllms-mac/"):
             entries.append(_normalize_mac_bench_result(p))
         else:
             entries.append(_normalize_harbor_result(p))
