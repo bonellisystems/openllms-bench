@@ -41,6 +41,7 @@ class StreamState:
         self.identity = {}
         self.finish = None
         self.usage = {}
+        self.usage_at_finish = False
         self.last_count = 0
         self.has_text = False
 
@@ -63,10 +64,12 @@ class StreamState:
             thought = details.get("reasoning_tokens") if isinstance(details, dict) else None
             if (type(count) is not int or not previous <= count <= self.max_tokens
                     or (thought is not None and (type(thought) is not int or not 0 <= thought <= count))
-                    or (self.finish and self.usage.get("completion_tokens") is not None and previous != count)):
+                    or (self.finish and self.usage_at_finish and previous != count)):
                 raise ValueError("Inconsistent streaming token counts")
             self.usage = usage
             self.last_count = count
+            if self.finish:
+                self.usage_at_finish = True
         choices = event.get("choices") or []
         if not choices:
             return {}, False
@@ -81,9 +84,11 @@ class StreamState:
             raise ValueError("Non-text stream")
         self.has_text |= any(part.strip() for part in parts)
         finish = choice.get("finish_reason")
-        if (any(parts) or finish is not None) and usage.get("completion_tokens") is None:
-            # A previous usage event only covered the prefix up to that point (before this delta or EOS).
+        if any(parts) and usage.get("completion_tokens") is None:
+            # A previous usage event only covered the prefix up to that point (before this delta).
             self.usage = {}
+        if finish is not None and usage.get("completion_tokens") is not None:
+            self.usage_at_finish = True
         self.finish = finish
         if self.finish not in (None, "stop", "length", "max_tokens", "content_filter"):
             raise ValueError("Unsupported finish reason")
@@ -100,6 +105,7 @@ def one_stream(
     temperature: float = 0.0,
     api_key: str = "openllms",
     no_template_kwargs: bool = False,
+    no_reasoning_effort: bool = False,
     barrier: threading.Barrier | None = None,
 ) -> dict[str, Any]:
     prompt = (
@@ -115,11 +121,13 @@ def one_stream(
         "stream_options": {"include_usage": True},
     }
     if thinking == "off":
-        payload["reasoning_effort"] = "none"
+        if not no_reasoning_effort:
+            payload["reasoning_effort"] = "none"
         if not no_template_kwargs:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
     else:
-        payload["reasoning_effort"] = thinking
+        if not no_reasoning_effort:
+            payload["reasoning_effort"] = thinking
         if not no_template_kwargs:
             payload["chat_template_kwargs"] = {"enable_thinking": True}
 
@@ -211,6 +219,7 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--thinking", default="off", choices=["off", "low", "medium", "high", "xhigh", "max"])
     ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs")
+    ap.add_argument("--no-reasoning-effort", action="store_true", help="Omit reasoning_effort for strict non-reasoning endpoints")
     ap.add_argument("--warmup", type=int, default=0, help="Number of untimed warmup requests before sweep")
     ap.add_argument("--no-stop-on-all-error", dest="stop_on_all_error", action="store_false", default=True)
     ap.add_argument("--temperature", type=float, default=0.0)
@@ -226,11 +235,24 @@ def main() -> int:
             or args.max_tokens < 1 or args.warmup < 0 or not 0 <= args.temperature <= 2):
         ap.error("Provide backends, increasing positive levels, a positive token budget, nonnegative warmup, and valid temperature")
 
+    if max(levels) >= 128:
+        try:
+            import resource
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            want = max(levels) * 4 + 256
+            if soft < want:
+                target = want if hard == resource.RLIM_INFINITY else min(hard, want)
+                if target > soft:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except Exception:
+            pass
+
     for w in range(args.warmup):
         one_stream(
             backends[w % len(backends)], args.model, -(w + 1),
             max_tok=min(64, args.max_tokens), thinking=args.thinking, temperature=args.temperature,
             api_key=args.api_key, no_template_kwargs=args.no_template_kwargs,
+            no_reasoning_effort=args.no_reasoning_effort,
         )
 
     rows: list[dict[str, Any]] = []
@@ -245,6 +267,7 @@ def main() -> int:
                         x[0], args.model, x[1],
                         max_tok=args.max_tokens, thinking=args.thinking, temperature=args.temperature,
                         api_key=args.api_key, no_template_kwargs=args.no_template_kwargs,
+                        no_reasoning_effort=args.no_reasoning_effort,
                         barrier=barrier,
                     ),
                     tasks,
@@ -272,6 +295,7 @@ def main() -> int:
         models = sorted({r["served_model"] for r in ok_res if r.get("served_model")})
         slo_ok = (errs == 0 and len(models) <= 1 and peak == c and p95 is not None and p95 < args.slo_ttft_s
                   and per_stream_wall >= args.slo_min_per_stream)
+        err_samples = sorted({str(r.get("err") or "")[:160] for r in res if not r["ok"] and r.get("err")})[:5]
         row = {
             "concurrency": c,
             "served_models": models,
@@ -289,13 +313,16 @@ def main() -> int:
             "p95_ttft_s": round(p95, 3) if p95 is not None else None,
             "slo_pass": slo_ok,
         }
+        if err_samples:
+            row["error_samples"] = err_samples
         rows.append(row)
         p50_s = f"{p50:5.2f}s" if p50 is not None else "  n/a "
         p95_s = f"{p95:5.2f}s" if p95 is not None else "  n/a "
+        err_note = f" | err_sample={err_samples[0]!r}" if err_samples else ""
         print(
             f"c={c:3d} | ok={len(ok_res):3d}/{c:3d} err={errs} stop={end_stop} | "
             f"peak={peak} agg={agg:7.1f} tok/s | per_str={per_stream_wall:5.2f} tok/s | "
-            f"p50={p50_s} p95={p95_s} | SLO={'PASS' if slo_ok else 'CLIFF/FAIL'}",
+            f"p50={p50_s} p95={p95_s} | SLO={'PASS' if slo_ok else 'CLIFF/FAIL'}{err_note}",
             flush=True,
         )
         if args.stop_on_all_error and len(ok_res) == 0:

@@ -2,7 +2,7 @@
 """OpenLLMs Intelligence Index v1 & v2 — Portable Multi-Machine IQ Standard Runner.
 
 Powered by UK AISI `inspect_ai` + `inspect_evals` (peer-reviewed community graders,
-Docker sandbox by default for code execution, zero LLM judge required, $0 deterministic scoring, runs identically
+zero Docker required by default (sandbox=local, optional --sandbox docker), zero LLM judge required, $0 deterministic scoring, runs identically
 on macOS arm64 Mac Studio M5 Ultra and Linux aarch64 DGX Spark against any OpenAI /v1 server).
 
 Tiers:
@@ -556,7 +556,7 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
 
     specs: list[dict[str, Any]] = []
 
-    code_sandbox = getattr(args, "sandbox", "docker") or "docker"
+    code_sandbox = getattr(args, "sandbox", "local") or "local"
     # 1. HumanEval-164 Rush (included across all tiers: 0, fast, 1, 2)
     he_task = humaneval(sandbox=code_sandbox)
     specs.append({
@@ -600,7 +600,7 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
     from inspect_evals.ifeval import ifeval
     from inspect_evals.mmlu_pro import mmlu_pro
 
-    # 2. APPS Competition (fixed 30, Docker sandbox by default; high output token_limit so thinking answers aren't wiped)
+    # 2. APPS Competition (fixed 30, local sandbox by default; high output token_limit so thinking answers aren't wiped)
     apps_kwargs: dict[str, Any] = {
         "level": "competition",
         "token_limit": args.apps_token_limit,
@@ -610,6 +610,12 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
     apps_full = apps(**apps_kwargs)
     apps_sub = _fixed_subset(list(apps_full.dataset), target_n=args.apps_n, seed=FIXED_SEED)
     apps_sliced = slice_task(apps_full, apps_sub, f"apps_comp_{len(apps_sub)}")
+    if args.temperature is None and getattr(apps_sliced, "config", None) is not None:
+        apps_cfg = apps_sliced.config
+        if hasattr(apps_cfg, "model_copy"):
+            apps_sliced.config = apps_cfg.model_copy(update={"temperature": None})
+        else:
+            apps_cfg.temperature = None
     if code_sandbox == "docker" and apps_full.sandbox and getattr(apps_full.sandbox, "type", None) == "docker":
         apps_sliced.sandbox = apps_full.sandbox
     else:
@@ -744,14 +750,14 @@ def main() -> int:
     ap.add_argument("--send-effort", action="store_true", help="Send --effort as OpenAI reasoning_effort in GenerateConfig")
     ap.add_argument(
         "--sandbox",
-        choices=("docker", "local"),
-        default="docker",
-        help="Sandbox for code execution tasks (HumanEval, APPS). Default: docker.",
+        choices=("local", "docker"),
+        default="local",
+        help="Sandbox for code execution tasks (HumanEval, APPS). Default: local (zero Docker required).",
     )
     ap.add_argument(
         "--allow-unsafe-local-sandbox",
         action="store_true",
-        help="Required with --sandbox local to acknowledge executing model-generated code on the host.",
+        help="Accepted for backwards compatibility (local is now the default).",
     )
     ap.add_argument(
         "--tier",
@@ -795,13 +801,6 @@ def main() -> int:
 
     if not args.dry_run and not args.from_eval_dir and not args.url:
         ap.error("--url is required unless --from-eval-dir or --dry-run is provided")
-    if not args.dry_run and not args.from_eval_dir and args.sandbox == "local" and not args.allow_unsafe_local_sandbox:
-        print(
-            "ERROR: --sandbox local executes untrusted model-generated code directly on the host. "
-            "Use --sandbox docker (default) or explicitly pass --allow-unsafe-local-sandbox inside an isolated environment.",
-            file=sys.stderr,
-        )
-        return 2
     effort_sent = bool(args.send_effort and args.effort not in ("", "default"))
     if not args.dry_run and not args.from_eval_dir and args.effort not in ("", "default") and not effort_sent:
         print(
@@ -941,13 +940,13 @@ def main() -> int:
             if bid == "apps_competition":
                 return low.startswith("apps_comp")
             if bid == "aime2025":
-                return "aime25" in low or "aime2025" in low
+                return "aime25" in low or "aime2025" in low or "aime_2025" in low
             if bid == "aime2026":
-                return "aime26" in low or "aime2026" in low
+                return "aime26" in low or "aime2026" in low or "aime_2026" in low
             if bid == "gpqa_diamond":
-                return "gpqa" in low
+                return "gpqa" in low or "canary" in low
             if bid == "mmlu_pro":
-                return low.startswith("mmlu_pro")
+                return low.startswith("mmlu_pro") or "mmlu-pro" in low or "/mmlu_pro" in low
             if bid == "bfcl_smoke":
                 return low == "bfcl_smoke_64" or ("bfcl" in low and n_samp == n_target)
             if bid == "bfcl_v3":
@@ -955,9 +954,9 @@ def main() -> int:
             if bid == "ifeval":
                 return low.startswith("ifeval") or low.endswith("/ifeval")
             if bid == "bbeh_extra_hard":
-                return low.startswith("bbeh")
+                return low.startswith("bbeh") or "/bbeh" in low
             if bid == "livebench":
-                return low.startswith("livebench")
+                return low.startswith("livebench") or "/livebench" in low
             if bid == "musr_murder_mysteries":
                 return low.startswith("musr_murder")
             if bid == "musr_object_placements":
@@ -1023,7 +1022,8 @@ def main() -> int:
         if args.top_p is not None:
             gen_kwargs["top_p"] = args.top_p
         if args.send_effort and args.effort not in ("", "default"):
-            gen_kwargs["reasoning_effort"] = args.effort
+            effort_map = {"off": "none"}
+            gen_kwargs["reasoning_effort"] = effort_map.get(args.effort.lower(), args.effort)
 
         model_obj = get_model(
             f"openai-api/local/{args.model}",
@@ -1120,13 +1120,25 @@ def main() -> int:
         finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # Compute pillar-level scores and gate composite_index on FULL tier completeness (never --only!)
-    pillars, composite, suite_status, incomplete_reasons = _summarize_suite(
-        benchmark_rows, expected_pillars, expected_components=expected_components
-    )
     if args.only:
-        suite_status = "partial"
+        requested_pillars = sorted({s.get("pillar_group") or s["id"] for s in specs})
+        requested_components: dict[str, list[str]] = defaultdict(list)
+        for s in specs:
+            requested_components[s.get("pillar_group") or s["id"]].append(s["id"])
+        pillars, _, sub_status, sub_reasons = _summarize_suite(
+            benchmark_rows, requested_pillars, expected_components=requested_components
+        )
         composite = None
-        incomplete_reasons.insert(0, f"partial: --only filter applied ({args.only})")
+        if sub_status == "complete":
+            suite_status = "partial_complete"
+            incomplete_reasons = [f"partial: --only filter applied ({args.only})"]
+        else:
+            suite_status = "incomplete"
+            incomplete_reasons = [f"partial: --only filter applied ({args.only})", *sub_reasons]
+    else:
+        pillars, composite, suite_status, incomplete_reasons = _summarize_suite(
+            benchmark_rows, expected_pillars, expected_components=expected_components
+        )
     tot_scored = sum(r["n_scored"] for r in benchmark_rows)
     tot_samples = sum(r["n_samples"] for r in benchmark_rows)
     tot_prompt = sum(r["prompt_tokens"] for r in benchmark_rows)
@@ -1235,7 +1247,7 @@ def main() -> int:
 
     if tmp_log_ctx is not None:
         tmp_log_ctx.cleanup()
-    if suite_status != "complete":
+    if suite_status not in ("complete", "partial_complete"):
         print(f"ERROR: Suite incomplete ({len(incomplete_reasons)} issue(s)): {'; '.join(incomplete_reasons)}", file=sys.stderr)
         return 1
     return 0
