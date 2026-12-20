@@ -425,6 +425,8 @@ def main() -> int:
     ap.add_argument("--model", default="DeepSeek-V4.1-Flash")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--thinking-max-tokens", type=int, default=4096, help="Minimum max_tokens for thinking low/max modes on standard servers")
+    ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
+    ap.add_argument("--max-effort", default="max", help="reasoning_effort value for the max thinking mode (default: max; e.g. high on strict servers)")
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -526,18 +528,28 @@ def main() -> int:
         ),
     ]
 
-    modes: list[tuple[str, dict[str, Any]]] = [
-        ("off", {"temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False}}),
-        ("low", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True}}),
-        ("max", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "max", "chat_template_kwargs": {"enable_thinking": True}}),
-    ]
+    if args.no_template_kwargs:
+        modes: list[tuple[str, dict[str, Any]]] = [
+            ("off", {"temperature": 0.0}),
+            ("low", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "low"}),
+            ("max", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": args.max_effort}),
+        ]
+    else:
+        modes = [
+            ("off", {"temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False}}),
+            ("low", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True}}),
+            ("max", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": args.max_effort, "chat_template_kwargs": {"enable_thinking": True}}),
+        ]
 
     summary: dict[str, Any] = {"model": args.model, "reps": args.reps, "workloads": {}}
+    total_ok = 0
     for wname, wbase in workloads:
         if wname == "Agentic":
             # Pre-warm the ~7K Agentic repo prefix immediately before Agentic so cache stays hot
             print(f"Pre-warming ~7K Agentic repo prefix on {args.model}...", flush=True)
-            warm_body = dict(wbase, model=args.model, temperature=0.0, chat_template_kwargs={"enable_thinking": False})
+            warm_body = dict(wbase, model=args.model, temperature=0.0)
+            if not args.no_template_kwargs:
+                warm_body["chat_template_kwargs"] = {"enable_thinking": False}
             warm_r = stream_request(args.url, warm_body, api_key=args.api_key)
             print(
                 f"  warmed: ok={warm_r.get('ok')} prompt_tokens={warm_r['prompt_tokens']}, "
@@ -556,6 +568,8 @@ def main() -> int:
                     body["seed"] = 20261203 + rep
                     body["max_tokens"] = max(int(body.get("max_tokens", 512)), args.thinking_max_tokens)
                 r = stream_request(args.url, body, api_key=args.api_key)
+                if r.get("ok"):
+                    total_ok += 1
                 valid = bool(r.get("ok"))
                 if valid and wname == "JSON":
                     valid = validate_strict_json(r["content"])
@@ -613,7 +627,7 @@ def main() -> int:
         fmt_tps = lambda v: f"{v:.1f}" if v is not None else "n/a"
         ttft_s = f"{ttft:.0f}" if ttft is not None else "n/a"
         print(f"| **{wname}** | {fmt_tps(off)} | {fmt_tps(low)} | {fmt_tps(mx)} | {ttft_s} | {val} |")
-    return 0
+    return 0 if total_ok > 0 else 1
 
 
 if __name__ == "__main__":

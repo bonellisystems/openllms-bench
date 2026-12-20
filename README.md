@@ -23,7 +23,7 @@ Start with the [paired quantization guide](docs/quantization.md) and the [public
 
 | Component | What It Measures / Provides | Key Metrics |
 |---|---|---|
-| [`benchmarks/iq_standard.py`](benchmarks/iq_standard.py) | **OpenLLMs Intelligence Index v1 & v2** (UK AISI `inspect_ai` + `inspect_evals`, `$0` local deterministic grading, `--sandbox docker` default for code tasks, zero LLM judge — `--tier 0` sanity `228`, `--tier fast` gate `443`, `--tier 1` IQ v1 `1,108`, `--tier 2` Frontier IQ v2 `1,638` VulcanBench replacement) | Composite IQ (`0–100`, withheld if incomplete), **BBEH Extra Hard** (`115`/`230`), **LiveBench** (`100`/`150`), **MuSR Deductive** (`150`), HumanEval-164 Rush, APPS-Competition, AIME 25+26, GPQA Diamond, MMLU-Pro, BFCL v3, IFEval, leaks/empty/cuts/errors |
+| [`benchmarks/iq_standard.py`](benchmarks/iq_standard.py) | **OpenLLMs Intelligence Index v1 & v2** (UK AISI `inspect_ai` + `inspect_evals`, `$0` local deterministic grading, zero Docker required by default (`sandbox=local`, optional `--sandbox docker`), zero LLM judge — `--tier 0` sanity `228`, `--tier fast` gate `443`, `--tier 1` IQ v1 `1,108`, `--tier 2` Frontier IQ v2 `1,638` VulcanBench replacement) | Composite IQ (`0–100`, withheld if incomplete), **BBEH Extra Hard** (`115`/`230`), **LiveBench** (`100`/`150`), **MuSR Deductive** (`150`), HumanEval-164 Rush, APPS-Competition, AIME 25+26, GPQA Diamond, MMLU-Pro, BFCL v3, IFEval, leaks/empty/cuts/errors |
 | [`benchmarks/aa_harness.py`](benchmarks/aa_harness.py) | **Artificial Analysis Open-Harness Planner & Normalizer** (`matrix`, `check`, `plan`, `normalize` for Harbor + `mini-swe-agent`, `ArtificialAnalysis/Stirrup` Python SDK, `mac_bench.py`, and `agentperf-local`) | Exact AA Intelligence Index v5.1 public/private weight matrix, Harbor `--n-samples`/`--base-url`/nested `step_limit` commands, `mac_bench.py` v5 commands, `agentperf-local run`, real Harbor `JobResult`/`TrialResult` normalization without fake AA composite claims |
 | [`benchmarks/bench_concurrency.py`](benchmarks/bench_concurrency.py) | **Goodput SLO & Concurrency Cliff Ladder** (`openllms-concurrency-slo/2.4`, simultaneous barrier-synced burst streams `c=1..384+`) | Max Goodput SLO (`0 err`, `p95 TTFT < 2.0s`, mean per-stream wall `>= 15.0 tok/s/stream`), `batch_agg_per_stream_tok_s`, peak aggregate `tok/s`, exact cliff concurrency, early-stop (`end=stop`) count |
 | [`benchmarks/standard_bench.py`](benchmarks/standard_bench.py) | **Long-Context Prefill (`4K → 1M`), Warm TTFT, Concurrency, RULER Multi-Needle, JSON/Tools & 4K Stability** | Cold/warm prefill (`0K–1M`), cache hit %, decode at depth, key-verified RULER Multi-Needle/AGG/QA, prefix-aligned top-k KL, `12/12` JSON, `8/8` Tools, 4K `rep16` degeneration, peak VRAM & swap delta |
@@ -52,9 +52,9 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-### 2. Run OpenLLMs Intelligence Index (UK AISI `inspect_ai` — `$0` Local Grading, Docker-Isolated Code Tasks)
+### 2. Run OpenLLMs Intelligence Index (UK AISI `inspect_ai` — `$0` Local Grading, Zero Docker Required by Default)
 
-**Fast Wave Iteration Gate (`--tier fast`: `443` items — HumanEval-164 + BFCL-64 + BBEH Extra Hard 115 + LiveBench 100).** Runtime depends on the serving stack, generated tokens and concurrency. Code execution defaults to `--sandbox docker` (pass `--sandbox local --allow-unsafe-local-sandbox` only inside an already-isolated host). Preserve `--log-dir` for audits.
+**Fast Wave Iteration Gate (`--tier fast`: `443` items — HumanEval-164 + BFCL-64 + BBEH Extra Hard 115 + LiveBench 100).** Runtime depends on the serving stack, generated tokens and concurrency. Code execution defaults to `--sandbox local` (zero Docker required, matching baseline Rush timing; pass `--sandbox docker` for Docker-isolated code tasks). Preserve `--log-dir` for audits.
 
 ```bash
 .venv/bin/python benchmarks/iq_standard.py \

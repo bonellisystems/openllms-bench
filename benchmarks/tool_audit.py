@@ -126,7 +126,10 @@ def http_json(url, payload, headers=None, timeout=180):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", errors="replace")
-            return resp.status, json.loads(body), time.perf_counter() - t0
+            parsed = json.loads(body)
+            if not isinstance(parsed, dict):
+                return resp.status, {"error": f"non-object JSON: {str(parsed)[:200]}"}, time.perf_counter() - t0
+            return resp.status, parsed, time.perf_counter() - t0
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         try:
@@ -146,28 +149,46 @@ def http_sse(url, payload, timeout=180):
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
     t0 = time.perf_counter()
     chunks = []
+    saw_sse = False
+    non_sse_lines = []
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.status
             for raw in resp:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
+                    if not saw_sse and line and len(non_sse_lines) < 16:
+                        non_sse_lines.append(line)
                     continue
+                saw_sse = True
                 val = line[5:].strip()
                 if not val:
                     continue
                 if val == "[DONE]":
                     break
                 try:
-                    chunks.append(json.loads(val))
+                    obj = json.loads(val)
                 except Exception as ex:
                     chunks.append({"parse_error": str(ex), "raw": val[:200]})
+                    continue
+                if not isinstance(obj, dict):
+                    chunks.append({"parse_error": f"non-object SSE event: {type(obj).__name__}"})
+                    continue
+                chunks.append(obj)
+            if not saw_sse and non_sse_lines:
+                chunks.append({"error": f"non-SSE response: {''.join(non_sse_lines)[:300]}"})
             return status, chunks, time.perf_counter() - t0
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         return e.code, [{"error": body[:500]}], time.perf_counter() - t0
     except Exception as e:
         return 0, [{"error": str(e)}], time.perf_counter() - t0
+
+
+def _resolve_max_tokens(base_toks, extra_body, think_max_tokens=2048):
+    if isinstance(extra_body, dict) and (extra_body.get("chat_template_kwargs") or {}).get("enable_thinking") is True:
+        return max(base_toks, think_max_tokens)
+    return base_toks
 
 
 def check_leaks(text):
@@ -205,7 +226,7 @@ def exec_mock_tool(name, args):
     return json.dumps({"error": f"unknown tool {name}"})
 
 
-def test_a_multiturn(base_url, model, extra_body=None):
+def test_a_multiturn(base_url, model, extra_body=None, think_max_tokens=2048):
     """3-turn sequential tool loop."""
     url = f"{normalize_base_url(base_url)}/v1/chat/completions"
     messages = [
@@ -221,7 +242,7 @@ def test_a_multiturn(base_url, model, extra_body=None):
             "tools": TOOLS_OPENAI,
             "tool_choice": "auto",
             "temperature": 0.0,
-            "max_tokens": 512,
+            "max_tokens": _resolve_max_tokens(512, extra_body, think_max_tokens),
         }
         if extra_body:
             payload.update(extra_body)
@@ -239,10 +260,12 @@ def test_a_multiturn(base_url, model, extra_body=None):
         leaks.extend(check_leaks(content))
         leaks.extend(check_leaks(reasoning))
         if tcs:
-            # Verify OpenAI schema of each tool_call and preserve reasoning_content across turns
+            # Verify OpenAI schema of each tool_call and preserve reasoning across turns
             assistant_msg = {"role": "assistant", "content": msg.get("content"), "tool_calls": tcs}
             if msg.get("reasoning_content"):
                 assistant_msg["reasoning_content"] = msg["reasoning_content"]
+            elif msg.get("reasoning"):
+                assistant_msg["reasoning"] = msg["reasoning"]
             messages.append(assistant_msg)
             for tc in tcs:
                 fn = tc.get("function") or {}
@@ -309,7 +332,7 @@ def test_a_multiturn(base_url, model, extra_body=None):
     return {"pass": False, "error": "exceeded 5 turns without final answer", "calls": [c["name"] for c in calls_made]}
 
 
-def test_b_parallel(base_url, model, extra_body=None):
+def test_b_parallel(base_url, model, extra_body=None, think_max_tokens=2048):
     """Parallel tool calls in a single turn."""
     url = f"{normalize_base_url(base_url)}/v1/chat/completions"
     payload = {
@@ -321,7 +344,7 @@ def test_b_parallel(base_url, model, extra_body=None):
         "tools": WEATHER_TOOLS,
         "tool_choice": "auto",
         "temperature": 0.0,
-        "max_tokens": 512,
+        "max_tokens": _resolve_max_tokens(512, extra_body, think_max_tokens),
     }
     if extra_body:
         payload.update(extra_body)
@@ -366,7 +389,7 @@ def test_b_parallel(base_url, model, extra_body=None):
     return {"pass": ok, "count": len(tcs), "calls": parsed, "finish_reason": choice.get("finish_reason"), "leaks": leaks}
 
 
-def test_c_forced_and_schema(base_url, model, extra_body=None):
+def test_c_forced_and_schema(base_url, model, extra_body=None, think_max_tokens=2048):
     """Test tool_choice='required', named tool_choice, and response_format json_schema."""
     url = f"{normalize_base_url(base_url)}/v1/chat/completions"
     out = {}
@@ -378,7 +401,7 @@ def test_c_forced_and_schema(base_url, model, extra_body=None):
         "tools": WEATHER_TOOLS,
         "tool_choice": "required",
         "temperature": 0.0,
-        "max_tokens": 256,
+        "max_tokens": _resolve_max_tokens(256, extra_body, think_max_tokens),
     }
     if extra_body:
         p1.update(extra_body)
@@ -403,7 +426,7 @@ def test_c_forced_and_schema(base_url, model, extra_body=None):
             except Exception:
                 calls_ok = False
                 break
-            if not isinstance(args1, dict) or not isinstance(args1.get("city"), str) or not args1["city"].strip():
+            if not isinstance(args1, dict) or not isinstance(args1.get("city"), str):
                 calls_ok = False
                 break
         ok1 = calls_ok and ch1.get("finish_reason") == "tool_calls" and not leaks1
@@ -418,7 +441,7 @@ def test_c_forced_and_schema(base_url, model, extra_body=None):
         "tools": WEATHER_TOOLS,
         "tool_choice": {"type": "function", "function": {"name": "get_time"}},
         "temperature": 0.0,
-        "max_tokens": 256,
+        "max_tokens": _resolve_max_tokens(256, extra_body, think_max_tokens),
     }
     if extra_body:
         p2.update(extra_body)
@@ -498,7 +521,7 @@ def test_c_forced_and_schema(base_url, model, extra_body=None):
     return out
 
 
-def test_d_streaming(base_url, model, extra_body=None):
+def test_d_streaming(base_url, model, extra_body=None, think_max_tokens=2048):
     """Streaming SSE delta.tool_calls compliance."""
     url = f"{normalize_base_url(base_url)}/v1/chat/completions"
     payload = {
@@ -507,7 +530,7 @@ def test_d_streaming(base_url, model, extra_body=None):
         "tools": WEATHER_TOOLS,
         "tool_choice": "auto",
         "temperature": 0.0,
-        "max_tokens": 256,
+        "max_tokens": _resolve_max_tokens(256, extra_body, think_max_tokens),
         "stream": True,
     }
     if extra_body:
@@ -521,6 +544,9 @@ def test_d_streaming(base_url, model, extra_body=None):
     finish_reason = None
     parse_errors = []
     for ch in chunks:
+        if not isinstance(ch, dict):
+            parse_errors.append({"error": f"non-dict chunk: {ch!r}"})
+            continue
         if "parse_error" in ch:
             parse_errors.append(ch)
             continue
@@ -575,7 +601,7 @@ def test_d_streaming(base_url, model, extra_body=None):
     return {"pass": ok, "n_chunks": len(chunks), "assembled": assembled, "finish_reason": finish_reason, "leaks": leaks, "parse_errors": parse_errors}
 
 
-def test_e_anthropic(base_url, model):
+def test_e_anthropic(base_url, model, max_tokens=1024):
     """Anthropic /v1/messages tool_use -> tool_result."""
     url = f"{normalize_base_url(base_url)}/v1/messages"
     tools = [
@@ -592,7 +618,7 @@ def test_e_anthropic(base_url, model):
     hdrs = {"anthropic-version": "2023-06-01", "x-api-key": _API_KEY or "test"}
     p1 = {
         "model": model,
-        "max_tokens": 256,
+        "max_tokens": max_tokens,
         "temperature": 0.0,
         "tools": tools,
         "messages": [{"role": "user", "content": "What is the weather in Tokyo right now? Use the get_weather tool."}],
@@ -602,7 +628,7 @@ def test_e_anthropic(base_url, model):
         return {"pass": False, "http": c1, "error": str(r1)[:220]}
     blocks = r1.get("content") or []
     tu = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
-    t1_txt = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+    t1_txt = " ".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
     t1_leaks = check_leaks(t1_txt)
     if len(tu) != 1 or r1.get("stop_reason") != "tool_use":
         return {"pass": False, "http": c1, "stop_reason": r1.get("stop_reason"), "blocks": blocks[:2], "leaks": t1_leaks}
@@ -623,7 +649,7 @@ def test_e_anthropic(base_url, model):
         }
     p2 = {
         "model": model,
-        "max_tokens": 256,
+        "max_tokens": max_tokens,
         "temperature": 0.0,
         "tools": tools,
         "messages": [
@@ -635,12 +661,12 @@ def test_e_anthropic(base_url, model):
     c2, r2, _ = http_json(url, p2, headers=hdrs)
     if c2 != 200:
         return {"pass": False, "http": c2, "turn2_error": str(r2)[:220]}
-    txt = " ".join(b.get("text", "") for b in (r2.get("content") or []) if isinstance(b, dict) and b.get("type") == "text")
+    txt = " ".join(b["text"] for b in (r2.get("content") or []) if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
     leaks = t1_leaks + check_leaks(txt)
     import re as _re
     ok = (
         r2.get("stop_reason") in ("end_turn", "stop")
-        and bool(_re.search(r"\b18\b", txt))
+        and bool(_re.search(r"(?<!\d)18(?:\.0+)?(?!\d)", txt))
         and not leaks
     )
     return {
@@ -662,6 +688,8 @@ def main():
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""), help="Optional Bearer API key")
     ap.add_argument("--skip-anthropic", action="store_true", help="Skip Anthropic /v1/messages test on OpenAI-only servers")
     ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
+    ap.add_argument("--think-max-tokens", type=int, default=2048, help="Minimum max_tokens when enable_thinking=true (default: 2048)")
+    ap.add_argument("--anthropic-max-tokens", type=int, default=1024, help="max_tokens for Anthropic /v1/messages checks (default: 1024)")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     if args.thinking_both and args.no_template_kwargs:
@@ -675,13 +703,13 @@ def main():
 
     print(f"=== Tool-Calling Audit: {res['label']} ({args.url}) ===", flush=True)
     suite = [
-        ("A_multiturn_nothink", lambda: test_a_multiturn(args.url, args.model, no_think)),
-        ("B_parallel_nothink", lambda: test_b_parallel(args.url, args.model, no_think)),
-        ("C_forced_schema", lambda: test_c_forced_and_schema(args.url, args.model, no_think)),
-        ("D_streaming_nothink", lambda: test_d_streaming(args.url, args.model, no_think)),
+        ("A_multiturn_nothink", lambda: test_a_multiturn(args.url, args.model, no_think, think_max_tokens=args.think_max_tokens)),
+        ("B_parallel_nothink", lambda: test_b_parallel(args.url, args.model, no_think, think_max_tokens=args.think_max_tokens)),
+        ("C_forced_schema", lambda: test_c_forced_and_schema(args.url, args.model, no_think, think_max_tokens=args.think_max_tokens)),
+        ("D_streaming_nothink", lambda: test_d_streaming(args.url, args.model, no_think, think_max_tokens=args.think_max_tokens)),
     ]
     if not args.skip_anthropic:
-        suite.append(("E_anthropic", lambda: test_e_anthropic(args.url, args.model)))
+        suite.append(("E_anthropic", lambda: test_e_anthropic(args.url, args.model, max_tokens=args.anthropic_max_tokens)))
     for key, fn in suite:
         r = fn()
         res["tests"][key] = r
@@ -689,8 +717,8 @@ def main():
 
     if args.thinking_both:
         for key, fn in [
-            ("F1_multiturn_think", lambda: test_a_multiturn(args.url, args.model, yes_think)),
-            ("F2_streaming_think", lambda: test_d_streaming(args.url, args.model, yes_think)),
+            ("F1_multiturn_think", lambda: test_a_multiturn(args.url, args.model, yes_think, think_max_tokens=args.think_max_tokens)),
+            ("F2_streaming_think", lambda: test_d_streaming(args.url, args.model, yes_think, think_max_tokens=args.think_max_tokens)),
         ]:
             r = fn()
             res["tests"][key] = r

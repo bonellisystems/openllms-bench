@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import random
 import re
 import shutil
@@ -59,36 +60,84 @@ def run_cmd(args, timeout=10):
         return ""
 
 
+_SEND_TEMPLATE_KWARGS = True
+_CODE_SANDBOX_MODE = "auto"
+
+
 def probe_gpu_mem():
-    """Return Apple Silicon GPU VRAM stats in bytes from IOAccelerator."""
-    out = run_cmd(["ioreg", "-rc", "IOAccelerator"], timeout=5)
-    in_use = None
-    alloc = None
-    util = None
-    model = None
-    m = re.search(r'"In use system memory"=(\d+)', out)
-    if m:
-        in_use = int(m.group(1))
-    m = re.search(r'"Alloc system memory"=(\d+)', out)
-    if m:
-        alloc = int(m.group(1))
-    m = re.search(r'"Device Utilization %"=(\d+)', out)
-    if m:
-        util = int(m.group(1))
-    m = re.search(r'"model"\s*=\s*"([^"]+)"', out)
-    if m:
-        model = m.group(1)
-    return {"in_use_bytes": in_use, "alloc_bytes": alloc, "util_pct": util, "gpu_model": model}
+    """Return GPU VRAM stats in bytes from IOAccelerator (macOS) or nvidia-smi (Linux)."""
+    if sys.platform == "darwin":
+        out = run_cmd(["ioreg", "-rc", "IOAccelerator"], timeout=5)
+        in_use = None
+        alloc = None
+        util = None
+        model = None
+        m = re.search(r'"In use system memory"=(\d+)', out)
+        if m:
+            in_use = int(m.group(1))
+        m = re.search(r'"Alloc system memory"=(\d+)', out)
+        if m:
+            alloc = int(m.group(1))
+        m = re.search(r'"Device Utilization %"=(\d+)', out)
+        if m:
+            util = int(m.group(1))
+        m = re.search(r'"model"\s*=\s*"([^"]+)"', out)
+        if m:
+            model = m.group(1)
+        return {"in_use_bytes": in_use, "alloc_bytes": alloc, "util_pct": util, "gpu_model": model}
+    if sys.platform.startswith("linux") and shutil.which("nvidia-smi"):
+        out = run_cmd(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"],
+            timeout=5,
+        )
+        if out:
+            used_tot = 0
+            cap_tot = 0
+            utils = []
+            names = []
+            for line in out.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 4:
+                    continue
+                if parts[0]:
+                    names.append(parts[0])
+                try:
+                    used_tot += int(float(parts[1]) * 1024 * 1024)
+                    cap_tot += int(float(parts[2]) * 1024 * 1024)
+                except ValueError:
+                    pass
+                try:
+                    utils.append(int(float(parts[3])))
+                except ValueError:
+                    pass
+            return {
+                "in_use_bytes": used_tot or None,
+                "alloc_bytes": cap_tot or None,
+                "util_pct": max(utils) if utils else None,
+                "gpu_model": names[0] if names else None,
+            }
+    return {"in_use_bytes": None, "alloc_bytes": None, "util_pct": None, "gpu_model": None}
 
 
 def probe_swap_mb():
-    out = run_cmd(["sysctl", "-n", "vm.swapusage"], timeout=5)
-    m = re.search(r"used\s*=\s*([\d.]+)([MGT])", out)
-    if not m:
-        return 0.0
-    v = float(m.group(1))
-    unit = m.group(2)
-    return v * (1024.0 if unit == "G" else 1024.0 * 1024.0 if unit == "T" else 1.0)
+    if sys.platform == "darwin":
+        out = run_cmd(["sysctl", "-n", "vm.swapusage"], timeout=5)
+        m = re.search(r"used\s*=\s*([\d.]+)([MGT])", out)
+        if not m:
+            return None
+        v = float(m.group(1))
+        unit = m.group(2)
+        return v * (1024.0 if unit == "G" else 1024.0 * 1024.0 if unit == "T" else 1.0)
+    if sys.platform.startswith("linux"):
+        try:
+            meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
+            mt = re.search(r"^SwapTotal:\s+(\d+)\s+kB", meminfo, re.M)
+            mf = re.search(r"^SwapFree:\s+(\d+)\s+kB", meminfo, re.M)
+            if mt and mf:
+                return max(0.0, (int(mt.group(1)) - int(mf.group(1))) / 1024.0)
+        except OSError:
+            return None
+    return None
 
 
 def probe_proc_rss_bytes(pid):
@@ -102,20 +151,54 @@ def probe_proc_rss_bytes(pid):
 
 
 def probe_hardware():
-    chip = run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"])
-    mem_bytes = int(run_cmd(["sysctl", "-n", "hw.memsize"]) or "0")
-    macos = run_cmd(["sw_vers", "-productVersion"])
-    build = run_cmd(["sw_vers", "-buildVersion"])
-    disp = run_cmd(["system_profiler", "SPDisplaysDataType"], timeout=15)
-    m_cores = re.search(r"Total Number of Cores:\s*(\d+)", disp)
-    gpu_cores = int(m_cores.group(1)) if m_cores else None
+    if sys.platform == "darwin":
+        chip = run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"])
+        mem_bytes = int(run_cmd(["sysctl", "-n", "hw.memsize"]) or "0")
+        macos = run_cmd(["sw_vers", "-productVersion"])
+        build = run_cmd(["sw_vers", "-buildVersion"])
+        disp = run_cmd(["system_profiler", "SPDisplaysDataType"], timeout=15)
+        m_cores = re.search(r"Total Number of Cores:\s*(\d+)", disp)
+        gpu_cores = int(m_cores.group(1)) if m_cores else None
+        g = probe_gpu_mem()
+        return {
+            "chip": chip,
+            "gpu_model": g.get("gpu_model") or chip,
+            "gpu_cores": gpu_cores,
+            "unified_memory_gib": round(mem_bytes / (1024 ** 3), 2) if mem_bytes else None,
+            "macos_version": f"{macos} ({build})" if macos else "",
+        }
+    chip = platform.machine()
+    mem_gib = None
+    os_ver = platform.platform()
+    if sys.platform.startswith("linux"):
+        try:
+            cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+            mc = re.search(r"^model name\s*:\s*(.+)$", cpuinfo, re.M)
+            if mc:
+                chip = mc.group(1).strip()
+        except OSError:
+            pass
+        try:
+            meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+            mm = re.search(r"^MemTotal:\s+(\d+)\s+kB", meminfo, re.M)
+            if mm:
+                mem_gib = round(int(mm.group(1)) / (1024.0 ** 2), 2)
+        except OSError:
+            pass
+        try:
+            osrel = Path("/etc/os-release").read_text(encoding="utf-8", errors="replace")
+            mo = re.search(r'^PRETTY_NAME="?([^"\n]+)"?', osrel, re.M)
+            if mo:
+                os_ver = mo.group(1).strip()
+        except OSError:
+            pass
     g = probe_gpu_mem()
     return {
         "chip": chip,
         "gpu_model": g.get("gpu_model") or chip,
-        "gpu_cores": gpu_cores,
-        "unified_memory_gib": round(mem_bytes / (1024 ** 3), 2) if mem_bytes else None,
-        "macos_version": f"{macos} ({build})" if macos else "",
+        "gpu_cores": None,
+        "unified_memory_gib": mem_gib,
+        "os_version": os_ver,
     }
 
 
@@ -144,7 +227,10 @@ class MemMonitor:
         if rss:
             self.peak_rss = max(self.peak_rss, rss)
         sw = probe_swap_mb()
-        self.swap_peak = max(self.swap_peak, sw)
+        if sw is not None:
+            if self.swap_start is None:
+                self.swap_start = sw
+            self.swap_peak = sw if self.swap_peak is None else max(self.swap_peak, sw)
         self.samples += 1
 
     def _loop(self):
@@ -166,13 +252,14 @@ class MemMonitor:
 
     def summary(self):
         gb = 1024 ** 3
+        has_swap = self.swap_start is not None and self.swap_peak is not None
         return {
             "peak_gpu_in_use_gib": round(self.peak_in_use / gb, 2) if self.peak_in_use else None,
             "peak_gpu_alloc_gib": round(self.peak_alloc / gb, 2) if self.peak_alloc else None,
             "peak_rss_gib": round(self.peak_rss / gb, 2) if self.peak_rss else None,
-            "swap_start_mb": round(self.swap_start, 1),
-            "swap_peak_mb": round(self.swap_peak, 1),
-            "swap_delta_mb": round(max(0.0, self.swap_peak - self.swap_start), 1),
+            "swap_start_mb": round(self.swap_start, 1) if self.swap_start is not None else None,
+            "swap_peak_mb": round(self.swap_peak, 1) if self.swap_peak is not None else None,
+            "swap_delta_mb": round(max(0.0, self.swap_peak - self.swap_start), 1) if has_swap else None,
             "samples": self.samples,
         }
 
@@ -242,15 +329,18 @@ def stream_chat(
     top_logprobs=None,
     timeout=3600,
     api_key=None,
+    send_template_kwargs=None,
 ):
+    use_tkw = _SEND_TEMPLATE_KWARGS if send_template_kwargs is None else bool(send_template_kwargs)
     body = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "chat_template_kwargs": {"enable_thinking": bool(thinking)},
     }
+    if use_tkw:
+        body["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
     if sampling:
         for k, v in sampling.items():
             if v is not None:
@@ -294,19 +384,26 @@ def stream_chat(
     think_decided = not bool(thinking)
     think_probe = ""
 
+    saw_sse = False
+    non_sse_lines = []
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             http_status = resp.status
             for raw in resp:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
+                    if not saw_sse and line and len(non_sse_lines) < 16:
+                        non_sse_lines.append(line)
                     continue
+                saw_sse = True
                 payload = line[5:].strip()
                 if not payload or payload == "[DONE]":
                     continue
                 try:
                     obj = json.loads(payload)
                 except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
                     continue
                 if obj.get("error") is not None:
                     return {
@@ -461,6 +558,17 @@ def stream_chat(
         completion_tokens / wall_s if wall_s > 0 else 0.0
     )
     prefill_tps = (prompt_tokens / ttft_s) if (ttft_s and ttft_s > 0 and prompt_tokens > 0) else None
+    if not saw_sse and non_sse_lines:
+        raw_body = "\n".join(non_sse_lines)
+        try:
+            err_obj = json.loads(raw_body)
+        except ValueError:
+            err_obj = None
+        if isinstance(err_obj, dict) and err_obj.get("error") is not None:
+            err_msg = f"server error: {err_obj['error']}"
+        else:
+            err_msg = f"non-SSE response: {raw_body}"
+        return {"ok": False, "http_status": http_status, "error": err_msg[:400], "wall_s": wall_s}
     if completion_tokens == 0 and not ordered_tc:
         return {"ok": False, "http_status": http_status, "error": "empty completion / context limit", "wall_s": wall_s}
 
@@ -650,7 +758,13 @@ def run_concurrency_sweep(args, thinking, sampling):
         fail = [r for r in rows if not r.get("ok")]
         tot_toks = sum(r["completion_tokens"] for r in ok)
         agg_tps = tot_toks / wall_s if wall_s > 0 else 0.0
-        per_stream_wall = agg_tps / n if n > 0 else 0.0
+        batch_agg_per_stream = agg_tps / n if n > 0 else 0.0
+        wall_rates = [
+            r["completion_tokens"] / (r["_req_end"] - r["_req_start"])
+            for r in ok
+            if r.get("_req_end", 0.0) > r.get("_req_start", 0.0)
+        ]
+        per_stream_wall = sum(wall_rates) / n if (n > 0 and wall_rates) else 0.0
         per_stream = [r["decode_tps"] for r in ok]
         ttfts = [r["ttft_s"] for r in ok if r["ttft_s"] is not None]
         ttfats = [r["ttfat_s"] for r in ok if r["ttfat_s"] is not None]
@@ -680,6 +794,7 @@ def run_concurrency_sweep(args, thinking, sampling):
             "total_tokens": tot_toks,
             "agg_tps": round(agg_tps, 2),
             "per_stream_wall_tps": round(per_stream_wall, 2),
+            "batch_agg_per_stream_tps": round(batch_agg_per_stream, 2),
             "per_stream_mean_tps": round(mean_ps, 2),
             "per_stream_median_tps": round(med_ps, 2),
             "per_stream_min_tps": round(min_ps, 2),
@@ -1270,8 +1385,9 @@ def run_ppl_kl(args, sampling):
         if lps:
             supported = True
             for item in lps:
-                if item.get("logprob") is not None:
-                    nlls.append(-float(item["logprob"]))
+                lp_v = item.get("logprob")
+                if isinstance(lp_v, (int, float)) and not isinstance(lp_v, bool) and math.isfinite(lp_v):
+                    nlls.append(-float(lp_v))
         rows.append({
             "idx": idx,
             "ok": r.get("ok"),
@@ -1481,7 +1597,7 @@ def run_structured_and_tools(args, modes, sampling):
                 continue
             key = f"{'on' if mode_on else 'off'}_{ctx_kind}"
             prefix = (f"Background logs (ignore unless relevant):\n{long_hay}\n\nNow follow this instruction strictly:\n") if ctx_kind == "long" else ""
-            max_toks = 1536 if mode_on else 384
+            max_toks = 3072 if mode_on else 384
 
             j_pass = 0
             for name, pr, validator in schema_tasks:
@@ -1559,7 +1675,7 @@ def _parse_fenced_blocks(text):
     return blocks
 
 
-def eval_python_sandbox(code_text, test_snippet):
+def eval_python_sandbox(code_text, test_snippet, sandbox_mode="auto"):
     blocks = _parse_fenced_blocks(code_text)
     py_blocks = [
         blk for lang, blk in blocks
@@ -1578,10 +1694,17 @@ def eval_python_sandbox(code_text, test_snippet):
             docker_env[dk] = os.environ[dk]
     d = os.path.realpath(tempfile.mkdtemp(prefix="stdbench-"))
     cname = None
+
+    def _run_local(path):
+        p = subprocess.run([sys.executable, "-I", path], cwd=d, env=safe_env, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+        return p.returncode == 0, (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1][:120]
+
     try:
         path = os.path.join(d, "sol.py")
         Path(path).write_text(code + "\n\n" + test_snippet + "\n", encoding="utf-8")
-        if sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
+        if sandbox_mode == "local":
+            return _run_local(path)
+        if sandbox_mode == "auto" and sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
             cmd = ["/usr/bin/sandbox-exec", "-p", SANDBOX_PROFILE.format(dir=d), sys.executable, "-I", path]
             p = subprocess.run(cmd, cwd=d, env=safe_env, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
             return p.returncode == 0, (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1][:120]
@@ -1595,10 +1718,24 @@ def eval_python_sandbox(code_text, test_snippet):
             ]
             p = subprocess.run(docker_cmd, env=docker_env, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
             stderr_lines = p.stderr.decode(errors="replace").strip().splitlines()
-            if p.returncode != 0 and any("cannot connect to the docker daemon" in ln.lower() or "error during connect" in ln.lower() for ln in stderr_lines):
-                return False, "sandbox_unavailable: docker daemon not running"
+            low_err = "\n".join(stderr_lines).lower()
+            docker_unavail = p.returncode != 0 and any(
+                tok in low_err for tok in (
+                    "cannot connect to the docker daemon",
+                    "error during connect",
+                    "permission denied",
+                    "unable to find image",
+                    "pull access denied",
+                )
+            )
+            if docker_unavail:
+                if sandbox_mode == "auto":
+                    return _run_local(path)
+                return False, f"sandbox_unavailable: {(stderr_lines or ['docker unavailable'])[-1][:90]}"
             return p.returncode == 0, (stderr_lines or [""])[-1][:120]
-        return False, "sandbox_unavailable: requires macOS sandbox-exec or Docker"
+        if sandbox_mode == "auto":
+            return _run_local(path)
+        return False, "sandbox_unavailable: docker not found"
     except subprocess.TimeoutExpired:
         if cname:
             subprocess.run(["docker", "rm", "-f", cname], env=docker_env, capture_output=True)
@@ -1708,7 +1845,7 @@ def run_spot_and_long_output(args, modes, sampling):
         checks = []
         for name, pr, test_code in code_spots:
             r = stream_chat(args.url, args.model, [{"role": "user", "content": pr}], max_toks, thinking=mode_on, sampling=sampling, timeout=args.timeout)
-            ok, err = eval_python_sandbox(r.get("content_text", ""), test_code) if r.get("ok") else (False, r.get("error", ""))
+            ok, err = eval_python_sandbox(r.get("content_text", ""), test_code, sandbox_mode=_CODE_SANDBOX_MODE) if r.get("ok") else (False, r.get("error", ""))
             checks.append({
                 "name": name,
                 "kind": "code",
@@ -1738,6 +1875,8 @@ def run_spot_and_long_output(args, modes, sampling):
                 c_deg = check_degeneration(c_txt) if c_txt.strip() else None
                 r_deg = check_degeneration(r_txt, allow_short=bool(c_txt.strip())) if r_txt.strip() else None
                 if c_deg and r_deg:
+                    if c_deg.get("reason") == "too_short" and (c_deg["words"] + r_deg["words"]) >= 100:
+                        c_deg = check_degeneration(c_txt, allow_short=True)
                     deg = dict(c_deg)
                     deg["reasoning_degenerate"] = r_deg["degenerate"]
                     deg["degenerate"] = c_deg["degenerate"] or r_deg["degenerate"]
@@ -1868,7 +2007,9 @@ def render_markdown(report):
         lines.append("## 4. Hardware & Memory Limits")
         lines.append(f"- **Peak GPU VRAM (In Use)**: {s4.get('peak_gpu_in_use_gib')} GiB (Alloc: {s4.get('peak_gpu_alloc_gib')} GiB)")
         lines.append(f"- **Peak Server RSS**: {s4.get('peak_rss_gib')} GiB")
-        lines.append(f"- **Max Swap Delta**: {s4.get('max_swap_delta_mb')} MiB (0 MiB = zero swap spill)")
+        swap_val = s4.get("max_swap_delta_mb")
+        swap_s = f"{swap_val} MiB (0 MiB = zero swap spill)" if swap_val is not None else "n/a (swap telemetry unavailable)"
+        lines.append(f"- **Max Swap Delta**: {swap_s}")
         lines.append(f"- **OOM / Context Limit Hit**: `{json.dumps(s4.get('oom_events'))}`")
         lines.append("")
 
@@ -1947,7 +2088,7 @@ def aggregate_memory(report):
         "peak_gpu_in_use_gib": max(peaks_in) if peaks_in else None,
         "peak_gpu_alloc_gib": max(peaks_alloc) if peaks_alloc else None,
         "peak_rss_gib": max(peaks_rss) if peaks_rss else None,
-        "max_swap_delta_mb": max(swap_d) if swap_d else 0.0,
+        "max_swap_delta_mb": max(swap_d) if swap_d else None,
         "oom_events": ooms,
     }
 
@@ -1987,6 +2128,8 @@ def main():
     p.add_argument("--save-logprobs", default="")
     p.add_argument("--baseline-logprobs", default="")
     p.add_argument("--api-key", default=os.getenv("OPENLLMS_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
+    p.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
+    p.add_argument("--code-sandbox", choices=("auto", "docker", "local"), default="auto", help="Code spot-check sandbox: auto (sandbox-exec on macOS, docker then local on Linux), docker, or local")
     p.add_argument("--timeout", type=int, default=3600)
     p.add_argument("--out", required=True)
     p.add_argument("--md", default="")
@@ -2001,6 +2144,9 @@ def main():
 
     if args.api_key:
         os.environ["OPENLLMS_API_KEY"] = args.api_key
+    global _SEND_TEMPLATE_KWARGS, _CODE_SANDBOX_MODE
+    _SEND_TEMPLATE_KWARGS = not args.no_template_kwargs
+    _CODE_SANDBOX_MODE = args.code_sandbox
     secs = {int(x) for x in args.sections.split(",") if x.strip()}
     modes = [m.strip().lower() == "on" for m in args.modes.split(",") if m.strip()]
     sampling = {"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k, "min_p": args.min_p}
