@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""OpenLLMs Frontier IQ v3 Unified Scorecard Aggregator & Runner.
+
+Schema: `openllms-frontier-scorecard/3.0`
+
+Promotes the high-headroom, anti-saturation evaluations already in `openllms-bench`:
+  - `IFBench (300)`            from `mac_bench.py` (`ifbench-all.json`, loose + strict)
+  - `AA-Omniscience (300)`     from judged `mac_bench.py` (`omniscience-all.json`)
+  - `Paired Holdout (256)`     from `mac_bench.py` or `quant_compare.py` (`holdout.json`)
+
+Alongside the 10-pillar Continuity IQ v2 suite (`iq_standard.py --tier 2`):
+  - `continuity_v2_composite`             : exact IQ v2 composite (gated strictly on complete Tier 2)
+  - `headroom_v3_deterministic_composite` : 5-pillar zero-judge mean
+                                            (BBEH, LiveBench, MuSR, IFBench-300, Holdout-256)
+  - `headroom_v3_composite`               : 6-pillar full mean
+                                            (5 deterministic + judged AA-Omniscience-300 index)
+  - `paired_holdout_diff`                 : exact paired McNemar + Bonett-Price 95% CI vs reference
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+try:
+    from . import quant_compare as qc
+    from .provider_router import redact_secrets
+except ImportError:
+    _BENCH_DIR = Path(__file__).resolve().parent
+    if str(_BENCH_DIR) not in sys.path:
+        sys.path.insert(0, str(_BENCH_DIR))
+    import quant_compare as qc  # type: ignore
+    from provider_router import redact_secrets  # type: ignore
+
+SCHEMA_VERSION = "openllms-frontier-scorecard/3.0"
+
+DETERMINISTIC_HEADROOM_PILLARS: tuple[str, ...] = (
+    "bbeh_extra_hard",
+    "livebench",
+    "musr_deductive",
+    "ifbench_all",
+    "quant_holdout",
+)
+FULL_HEADROOM_PILLARS: tuple[str, ...] = (
+    *DETERMINISTIC_HEADROOM_PILLARS,
+    "omniscience_all",
+)
+
+PRESET_STAGES: dict[str, tuple[str, ...]] = {
+    "full_v3": ("iq_v2", "holdout", "ifbench_all", "omniscience_all"),
+    "headroom_only": ("iq_headroom", "holdout", "ifbench_all", "omniscience_all"),
+    "fast_quant": ("iq_fast", "screen", "ifbench_all"),
+}
+
+
+def _read_json(path: str | Path | None) -> dict[str, Any] | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Receipt not found: {p}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {p}")
+    return data
+
+
+def _finite_num(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return round(f, 2) if math.isfinite(f) else None
+
+
+def compute_aa_omniscience_index(accuracy_pct: float, non_hallucination_pct: float) -> float:
+    """AA Intelligence Index v5.1 formula scaled 0-100: (10*acc + 5*(1-halluc)) / 15 * 100."""
+    val = (2.0 / 3.0) * float(accuracy_pct) + (1.0 / 3.0) * float(non_hallucination_pct)
+    return round(max(0.0, min(100.0, val)), 2)
+
+
+def _extract_holdout_area_breakdown(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    rows = doc.get("rows") or []
+    items = doc.get("items") or []
+    area_by_id: dict[str, str] = {}
+    if isinstance(doc.get("ids"), list) and isinstance(doc.get("areas"), list) and len(doc["ids"]) == len(doc["areas"]):
+        area_by_id = dict(zip(doc["ids"], doc["areas"]))
+    elif items:
+        for it in items:
+            if isinstance(it, dict) and "id" in it and "area" in it:
+                area_by_id[str(it["id"])] = str(it["area"])
+    buckets: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        area = area_by_id.get(str(r.get("id") or ""), "unknown")
+        buckets[area][0] += 1
+        if r.get("status") == "pass":
+            buckets[area][1] += 1
+    return {
+        k: {"n": v[0], "pass": v[1], "pct": round(100.0 * v[1] / v[0], 2)}
+        for k, v in sorted(buckets.items())
+        if v[0] > 0
+    }
+
+
+def _extract_holdout_metrics(doc: dict[str, Any]) -> dict[str, Any]:
+    """Normalize either mac_bench holdout.json (openllms-mac/5) or quant_compare holdout.json (openllms-paired/5)."""
+    schema = str(doc.get("schema") or "")
+    rows = doc.get("rows") or []
+    total = len(rows)
+    if schema.startswith("openllms-mac/"):
+        summ = doc.get("summary") or {}
+        state = str(summ.get("state") or "unknown")
+        solved = summ.get("solved")
+        pass_pct = _finite_num(summ.get("pass_pct"))
+        if pass_pct is None and isinstance(solved, int) and total > 0:
+            pass_pct = round(100.0 * solved / total, 2)
+        return {
+            "source_schema": schema,
+            "state": state,
+            "n": total,
+            "n_scored": total if state == "scored" else 0,
+            "solved": solved,
+            "score_pct": pass_pct if state == "scored" else None,
+            "wall_clock_s": _finite_num(doc.get("wall_s")),
+            "areas": _extract_holdout_area_breakdown(doc),
+        }
+    if schema.startswith("openllms-paired/"):
+        summ = qc.summary(doc) if rows else {}
+        counts = summ.get("outcomes") or {}
+        has_err = any(k in counts for k in ("error", "pending")) or counts.get("timeout") == total
+        solved = summ.get("solved")
+        pass_pct = round(100.0 * solved / total, 2) if (not has_err and isinstance(solved, int) and total > 0) else None
+        return {
+            "source_schema": schema,
+            "state": "invalid" if has_err else "scored",
+            "n": total,
+            "n_scored": total if not has_err else 0,
+            "solved": solved,
+            "score_pct": pass_pct,
+            "wall_clock_s": _finite_num(doc.get("wall_s")),
+            "areas": _extract_holdout_area_breakdown(doc),
+        }
+    raise ValueError(f"Unrecognized holdout receipt schema: {schema!r}")
+
+
+def _paired_holdout_diff(ref_doc: dict[str, Any], cand_doc: dict[str, Any]) -> dict[str, Any]:
+    """Compute exact paired McNemar + Bonett-Price 95% CI across two holdout receipts."""
+    ref_rows = ref_doc.get("rows") or []
+    cand_rows = cand_doc.get("rows") or []
+    ref_by_id = {str(r["id"]): r for r in ref_rows if isinstance(r, dict) and "id" in r}
+    cand_by_id = {str(r["id"]): r for r in cand_rows if isinstance(r, dict) and "id" in r}
+    ref_ids = [str(r["id"]) for r in ref_rows if isinstance(r, dict) and "id" in r]
+    if not ref_ids or set(ref_ids) != set(cand_by_id.keys()):
+        raise ValueError("Reference and candidate holdout receipts do not share identical item IDs")
+
+    area_map: dict[str, str] = {}
+    if isinstance(ref_doc.get("ids"), list) and isinstance(ref_doc.get("areas"), list):
+        area_map = dict(zip(map(str, ref_doc["ids"]), map(str, ref_doc["areas"])))
+    elif isinstance(ref_doc.get("items"), list):
+        area_map = {str(it["id"]): str(it["area"]) for it in ref_doc["items"] if isinstance(it, dict) and "id" in it}
+
+    pairs = [(ref_by_id[i], cand_by_id[i]) for i in ref_ids]
+    groups = [area_map.get(i, "unknown") for i in ref_ids]
+    diff = qc.compare_graded_rows(pairs, ref_ids, groups)
+    diff["reference_pack"] = ref_doc.get("pack") or ref_doc.get("model")
+    diff["candidate_pack"] = cand_doc.get("pack") or cand_doc.get("model")
+    diff["cross_model"] = ref_doc.get("model") != cand_doc.get("model")
+    return diff
+
+
+def aggregate_artifacts(
+    *,
+    model: str = "",
+    pack: str = "",
+    machine: str = "",
+    wave: str = "",
+    provider: str = "",
+    auth_mode: str = "",
+    transport: str = "",
+    is_frontier_baseline: bool = False,
+    iq_doc: dict[str, Any] | None = None,
+    ifbench_doc: dict[str, Any] | None = None,
+    omniscience_doc: dict[str, Any] | None = None,
+    holdout_doc: dict[str, Any] | None = None,
+    reference_holdout_doc: dict[str, Any] | None = None,
+    c1_doc: dict[str, Any] | None = None,
+    concurrency_doc: dict[str, Any] | None = None,
+    tool_audit_doc: dict[str, Any] | None = None,
+    receipt_paths: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a strictly gated Frontier IQ v3 unified scorecard dictionary."""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    incomplete_det: list[str] = []
+    incomplete_full: list[str] = []
+    incomplete_v2: list[str] = []
+
+    pillars: dict[str, dict[str, Any]] = {}
+    continuity_v2_composite: float | None = None
+    iq_summary: dict[str, Any] = {}
+    started_at: str | None = None
+    finished_at: str | None = now_iso
+
+    # Infer provenance from primary receipts when omitted
+    for src in (iq_doc, ifbench_doc, holdout_doc, omniscience_doc):
+        if not src:
+            continue
+        if not model and src.get("model"):
+            model = str(src["model"])
+        if not pack and src.get("pack"):
+            pack = str(src["pack"])
+        if not machine:
+            machine = str(src.get("machine_id") or (src.get("config") or {}).get("machine") or "")
+        sc = src.get("serving_config") or src.get("config") or {}
+        if not provider and sc.get("provider"):
+            provider = str(sc["provider"])
+        if not auth_mode and sc.get("auth_mode"):
+            auth_mode = str(sc["auth_mode"])
+        if not transport and sc.get("transport"):
+            transport = str(sc["transport"])
+        if not started_at and (src.get("started_at") or src.get("started")):
+            started_at = str(src.get("started_at") or src.get("started"))
+        if src.get("finished_at"):
+            finished_at = str(src["finished_at"])
+
+    # 1. Continuity IQ v2 (and BBEH, LiveBench, MuSR, GPQA, MMLU-Pro, BFCL, IFEval, AIME, HE, APPS)
+    if iq_doc is None:
+        incomplete_v2.append("iq_v2 receipt missing")
+        for pid in ("bbeh_extra_hard", "livebench", "musr_deductive"):
+            incomplete_det.append(f"{pid}: iq receipt missing")
+            incomplete_full.append(f"{pid}: iq receipt missing")
+    else:
+        iq_summary = dict(iq_doc.get("summary") or {})
+        tier = iq_doc.get("tier")
+        st = str(iq_summary.get("suite_status") or "")
+        if str(tier) == "2" and st == "complete":
+            continuity_v2_composite = _finite_num(iq_summary.get("composite_index"))
+            if continuity_v2_composite is None:
+                incomplete_v2.append("iq_v2 composite_index missing")
+        else:
+            incomplete_v2.append(f"iq_v2 not complete Tier 2 (tier={tier}, status={st})")
+
+        iq_pillars = iq_doc.get("pillars") or {}
+        iq_benches = {str(b.get("id")): b for b in (iq_doc.get("benchmarks") or []) if isinstance(b, dict)}
+        for pid in ("bbeh_extra_hard", "livebench", "musr_deductive"):
+            pdata = iq_pillars.get(pid)
+            score = _finite_num(pdata.get("score_pct")) if isinstance(pdata, dict) else None
+            n_items = int(pdata.get("n") or 0) if isinstance(pdata, dict) else 0
+            if score is not None and n_items > 0:
+                pillars[pid] = {
+                    "pillar": pdata.get("pillar", pid),
+                    "score_pct": score,
+                    "n": n_items,
+                    "source": "iq_standard",
+                    "state": "scored",
+                }
+            else:
+                reason = f"{pid}: missing or unscored in iq receipt"
+                incomplete_det.append(reason)
+                incomplete_full.append(reason)
+
+        # Retain continuity/diagnostic pillars for the unified leaderboard matrix
+        for pid, pdata in iq_pillars.items():
+            if pid in pillars or not isinstance(pdata, dict):
+                continue
+            sc_val = _finite_num(pdata.get("score_pct"))
+            if sc_val is not None:
+                row_meta: dict[str, Any] = {
+                    "pillar": pdata.get("pillar", pid),
+                    "score_pct": sc_val,
+                    "n": int(pdata.get("n") or 0),
+                    "source": "iq_standard",
+                    "state": "scored",
+                }
+                if pid == "bfcl_v3" and "bfcl_v3" in iq_benches:
+                    row_meta["dsml_leaks"] = int(iq_benches["bfcl_v3"].get("dsml_leaks") or 0)
+                elif pid == "bfcl_smoke" and "bfcl_smoke" in iq_benches:
+                    row_meta["dsml_leaks"] = int(iq_benches["bfcl_smoke"].get("dsml_leaks") or 0)
+                pillars[pid] = row_meta
+
+    # 2. IFBench (300)
+    if ifbench_doc is None:
+        reason = "ifbench_all: receipt missing"
+        incomplete_det.append(reason)
+        incomplete_full.append(reason)
+    else:
+        summ = ifbench_doc.get("summary") or {}
+        state = str(summ.get("state") or "unknown")
+        loose_pct = _finite_num(summ.get("pass_pct"))
+        strict_pct = _finite_num(summ.get("strict_pct"))
+        n_att = int(summ.get("attempts") or len(ifbench_doc.get("rows") or []))
+        if state == "scored" and loose_pct is not None and n_att > 0:
+            pillars["ifbench_all"] = {
+                "pillar": "IFBench (300)",
+                "score_pct": loose_pct,
+                "strict_pct": strict_pct,
+                "loose_pct": loose_pct,
+                "n": n_att,
+                "source": "mac_bench",
+                "state": "scored",
+            }
+        else:
+            reason = f"ifbench_all: state={state}"
+            incomplete_det.append(reason)
+            incomplete_full.append(reason)
+
+    # 3. AA-Omniscience-Public (300)
+    if omniscience_doc is None:
+        incomplete_full.append("omniscience_all: receipt missing")
+    else:
+        summ = omniscience_doc.get("summary") or {}
+        state = str(summ.get("state") or "unknown")
+        acc_pct = _finite_num(summ.get("pass_pct"))
+        halluc_pct = _finite_num(summ.get("hallucination_pct"))
+        non_halluc = _finite_num(summ.get("non_hallucination_pct"))
+        if non_halluc is None and halluc_pct is not None:
+            non_halluc = round(100.0 - halluc_pct, 2)
+        net_pct = _finite_num(summ.get("net_pct"))
+        n_att = int(summ.get("attempts") or len(omniscience_doc.get("rows") or []))
+        if state == "scored" and acc_pct is not None and non_halluc is not None and n_att > 0:
+            aa_idx = compute_aa_omniscience_index(acc_pct, non_halluc)
+            pillars["omniscience_all"] = {
+                "pillar": "AA-Omniscience (300)",
+                "score_pct": aa_idx,
+                "accuracy_pct": acc_pct,
+                "hallucination_pct": halluc_pct,
+                "non_hallucination_pct": non_halluc,
+                "net_pct": net_pct,
+                "judge_model": (omniscience_doc.get("judge") or {}).get("model"),
+                "n": n_att,
+                "source": "mac_bench",
+                "state": "scored",
+            }
+        else:
+            incomplete_full.append(f"omniscience_all: state={state} (requires separate fixed judge)")
+
+    # 4. Quant Paired Holdout (256)
+    paired_diff: dict[str, Any] | None = None
+    if holdout_doc is None:
+        reason = "quant_holdout: receipt missing"
+        incomplete_det.append(reason)
+        incomplete_full.append(reason)
+    else:
+        hm = _extract_holdout_metrics(holdout_doc)
+        if hm["state"] == "scored" and hm["score_pct"] is not None and hm["n"] > 0:
+            pillars["quant_holdout"] = {
+                "pillar": "Paired Holdout (256)",
+                "score_pct": hm["score_pct"],
+                "n": hm["n"],
+                "solved": hm["solved"],
+                "areas": hm["areas"],
+                "source": hm["source_schema"],
+                "state": "scored",
+            }
+            if reference_holdout_doc is not None:
+                paired_diff = _paired_holdout_diff(reference_holdout_doc, holdout_doc)
+        else:
+            reason = f"quant_holdout: state={hm['state']}"
+            incomplete_det.append(reason)
+            incomplete_full.append(reason)
+
+    det_composite: float | None = None
+    if not incomplete_det and all(pid in pillars for pid in DETERMINISTIC_HEADROOM_PILLARS):
+        det_composite = round(
+            sum(float(pillars[pid]["score_pct"]) for pid in DETERMINISTIC_HEADROOM_PILLARS)
+            / len(DETERMINISTIC_HEADROOM_PILLARS),
+            2,
+        )
+
+    full_composite: float | None = None
+    if not incomplete_full and all(pid in pillars for pid in FULL_HEADROOM_PILLARS):
+        full_composite = round(
+            sum(float(pillars[pid]["score_pct"]) for pid in FULL_HEADROOM_PILLARS)
+            / len(FULL_HEADROOM_PILLARS),
+            2,
+        )
+
+    speed_summary: dict[str, Any] = {}
+    if c1_doc:
+        wl = c1_doc.get("workloads") or {}
+        off_tps = {k: (v.get("modes") or {}).get("off", {}).get("median_tps") for k, v in wl.items() if isinstance(v, dict)}
+        low_tps = {k: (v.get("modes") or {}).get("low", {}).get("median_tps") for k, v in wl.items() if isinstance(v, dict)}
+        valid_off = [float(x) for x in off_tps.values() if isinstance(x, (int, float))]
+        speed_summary["c1_off_tps"] = off_tps
+        speed_summary["c1_low_tps"] = low_tps
+        speed_summary["c1_off_median_tps"] = round(sorted(valid_off)[len(valid_off) // 2], 1) if valid_off else None
+    if concurrency_doc:
+        cs = concurrency_doc.get("summary") or {}
+        speed_summary["max_slo_concurrency"] = cs.get("max_slo_concurrency")
+        speed_summary["max_slo_agg_tok_s"] = cs.get("max_slo_agg_tok_s")
+        speed_summary["peak_agg_tok_s"] = cs.get("peak_agg_tok_s")
+        speed_summary["cliff_concurrency"] = cs.get("cliff_concurrency")
+    if tool_audit_doc:
+        speed_summary["tool_audit"] = tool_audit_doc.get("summary")
+
+    return {
+        "schema": SCHEMA_VERSION,
+        "model": model,
+        "pack": pack or model,
+        "machine": machine,
+        "wave": wave,
+        "provider": provider or "local",
+        "auth_mode": auth_mode or ("none" if (provider or "local") == "local" else "api_key"),
+        "transport": transport or "http-v1",
+        "is_frontier_baseline": bool(is_frontier_baseline),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "summary": {
+            "continuity_v2_composite": continuity_v2_composite,
+            "headroom_v3_deterministic_composite": det_composite,
+            "headroom_v3_composite": full_composite,
+            "headroom_deterministic_pillars_scored": sum(1 for p in DETERMINISTIC_HEADROOM_PILLARS if p in pillars),
+            "headroom_full_pillars_scored": sum(1 for p in FULL_HEADROOM_PILLARS if p in pillars),
+            "dsml_leaks": iq_summary.get("dsml_leaks"),
+            "sample_errors": iq_summary.get("sample_errors"),
+            "humaneval_rush_tps": iq_summary.get("humaneval_rush_tps"),
+            "overall_comp_tps": iq_summary.get("overall_comp_tps"),
+            "incomplete_v2_reasons": incomplete_v2,
+            "incomplete_det_reasons": incomplete_det,
+            "incomplete_full_reasons": incomplete_full,
+        },
+        "pillars": pillars,
+        "paired_holdout_diff": paired_diff,
+        "speed": speed_summary,
+        "receipt_paths": {k: str(v) for k, v in (receipt_paths or {}).items() if v},
+    }
+
+
+def _run_cmd(cmd: list[str], cwd: Path) -> None:
+    print(f">>> Running: {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, cwd=str(cwd), check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Command exited {proc.returncode}: {redact_secrets(' '.join(cmd[:6]))}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="OpenLLMs Frontier IQ v3 Unified Scorecard Aggregator & Runner")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    agg = sub.add_parser("aggregate", help="Aggregate existing receipt JSONs into a Frontier IQ v3 scorecard")
+    agg.add_argument("--model", default="")
+    agg.add_argument("--pack", default="")
+    agg.add_argument("--machine", default="")
+    agg.add_argument("--wave", default="")
+    agg.add_argument("--provider", default="")
+    agg.add_argument("--auth-mode", default="")
+    agg.add_argument("--transport", default="")
+    agg.add_argument("--frontier-baseline", action="store_true")
+    agg.add_argument("--iq-json", default="")
+    agg.add_argument("--ifbench-json", default="")
+    agg.add_argument("--omniscience-json", default="")
+    agg.add_argument("--holdout-json", default="")
+    agg.add_argument("--reference-holdout-json", default="")
+    agg.add_argument("--c1-json", default="")
+    agg.add_argument("--concurrency-json", default="")
+    agg.add_argument("--tool-audit-json", default="")
+    agg.add_argument("--out", required=True)
+
+    run_p = sub.add_parser("run", help="Run selected Frontier IQ v3 stages and emit unified scorecard")
+    run_p.add_argument("--url", default="")
+    run_p.add_argument("--model", required=True)
+    run_p.add_argument("--pack", required=True)
+    run_p.add_argument("--machine", required=True)
+    run_p.add_argument("--wave", default="")
+    run_p.add_argument("--engine", default="local-openai")
+    run_p.add_argument("--base-revision", default="local")
+    run_p.add_argument("--settings", default="default")
+    run_p.add_argument("--provider", default="local")
+    run_p.add_argument("--auth-mode", default="api_key")
+    run_p.add_argument("--api-key-env", default="")
+    run_p.add_argument("--token-cmd", default="")
+    run_p.add_argument("--effort", default="off")
+    run_p.add_argument("--temperature", type=float, default=0.0)
+    run_p.add_argument("--concurrency", type=int, default=16)
+    run_p.add_argument("--preset", choices=tuple(PRESET_STAGES.keys()), default="full_v3")
+    run_p.add_argument("--include", default="", help="Comma-separated stages overriding --preset")
+    run_p.add_argument("--judge-url", default="")
+    run_p.add_argument("--judge-model", default="")
+    run_p.add_argument("--judge-revision", default="v1")
+    run_p.add_argument("--judge-provider", default="local")
+    run_p.add_argument("--judge-api-key-env", default="")
+    run_p.add_argument("--reference-holdout-json", default="")
+    run_p.add_argument("--frontier-baseline", action="store_true")
+    run_p.add_argument("--progress-file", default="")
+    run_p.add_argument("--out-dir", required=True)
+
+    args = ap.parse_args()
+    if args.command == "aggregate":
+        receipts = {
+            "iq_json": args.iq_json,
+            "ifbench_json": args.ifbench_json,
+            "omniscience_json": args.omniscience_json,
+            "holdout_json": args.holdout_json,
+            "reference_holdout_json": args.reference_holdout_json,
+            "c1_json": args.c1_json,
+            "concurrency_json": args.concurrency_json,
+            "tool_audit_json": args.tool_audit_json,
+        }
+        sc = aggregate_artifacts(
+            model=args.model,
+            pack=args.pack,
+            machine=args.machine,
+            wave=args.wave,
+            provider=args.provider,
+            auth_mode=args.auth_mode,
+            transport=args.transport,
+            is_frontier_baseline=args.frontier_baseline,
+            iq_doc=_read_json(args.iq_json),
+            ifbench_doc=_read_json(args.ifbench_json),
+            omniscience_doc=_read_json(args.omniscience_json),
+            holdout_doc=_read_json(args.holdout_json),
+            reference_holdout_doc=_read_json(args.reference_holdout_json),
+            c1_doc=_read_json(args.c1_json),
+            concurrency_doc=_read_json(args.concurrency_json),
+            tool_audit_doc=_read_json(args.tool_audit_json),
+            receipt_paths=receipts,
+        )
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(sc, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(sc["summary"], indent=2))
+        print(f"Wrote: {out_path}")
+        return 0
+
+    # run mode
+    repo_root = Path(__file__).resolve().parent.parent
+    bench_dir = repo_root / "benchmarks"
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stages = [s.strip() for s in args.include.split(",") if s.strip()] if args.include else list(PRESET_STAGES[args.preset])
+
+    py = sys.executable
+    common_prov = ["--provider", args.provider, "--auth-mode", args.auth_mode]
+    if args.api_key_env:
+        common_prov.extend(["--api-key-env", args.api_key_env])
+    if args.token_cmd:
+        common_prov.extend(["--token-cmd", args.token_cmd])
+    if args.url:
+        common_prov.extend(["--url", args.url])
+    if args.progress_file:
+        common_prov.extend(["--progress-file", args.progress_file])
+
+    iq_json = ""
+    ifbench_json = ""
+    omniscience_json = ""
+    holdout_json = ""
+
+    for st in stages:
+        if st in ("iq_v2", "iq_fast", "iq_headroom"):
+            tier = "fast" if st == "iq_fast" else "2"
+            iq_out = out_dir / f"{st}.json"
+            cmd = [
+                py, str(bench_dir / "iq_standard.py"),
+                "--model", args.model, "--machine", args.machine,
+                "--label", f"{args.wave or args.pack}-{st}",
+                "--pack", args.pack, "--engine", args.engine,
+                "--effort", args.effort, "--send-effort",
+                "--concurrency", str(args.concurrency),
+                "--temperature", str(args.temperature),
+                "--tier", tier,
+                "--log-dir", str(out_dir / f"{st}-logs"),
+                "--out", str(iq_out),
+                *common_prov,
+            ]
+            if st == "iq_headroom":
+                cmd.extend(["--only", "bbeh_extra_hard,livebench,musr_murder_mysteries,musr_object_placements,musr_team_allocation"])
+            _run_cmd(cmd, repo_root)
+            iq_json = str(iq_out)
+        elif st in ("holdout", "screen", "ifbench_all", "omniscience_all"):
+            suite_name = "ifbench-all" if st == "ifbench_all" else ("omniscience-all" if st == "omniscience_all" else st)
+            mb_out = out_dir / f"mac_{st}"
+            cmd = [
+                py, str(bench_dir / "mac_bench.py"), "run",
+                "--suite", suite_name,
+                "--model", args.model, "--pack", args.pack,
+                "--machine", args.machine, "--engine", args.engine,
+                "--base-revision", args.base_revision, "--settings", args.settings,
+                "--effort", args.effort, "--temperature", str(args.temperature),
+                "--concurrency", str(args.concurrency),
+                "--out", str(mb_out),
+                *common_prov,
+            ]
+            _run_cmd(cmd, repo_root)
+            if st == "ifbench_all":
+                ifbench_json = str(mb_out / "ifbench-all.json")
+            elif st == "omniscience_all":
+                raw_omni = mb_out / "omniscience-all.json"
+                if args.judge_model and (args.judge_url or args.judge_provider != "local"):
+                    judged_dir = out_dir / "mac_omniscience_judged"
+                    jcmd = [
+                        py, str(bench_dir / "mac_bench.py"), "judge", str(raw_omni),
+                        "--judge-model", args.judge_model,
+                        "--judge-revision", args.judge_revision,
+                        "--provider", args.judge_provider,
+                        "--out", str(judged_dir),
+                    ]
+                    if args.judge_url:
+                        jcmd.extend(["--url", args.judge_url])
+                    if args.judge_api_key_env:
+                        jcmd.extend(["--api-key-env", args.judge_api_key_env])
+                    _run_cmd(jcmd, repo_root)
+                    omniscience_json = str(judged_dir / "omniscience-all.json")
+                else:
+                    omniscience_json = str(raw_omni)
+            elif st == "holdout":
+                holdout_json = str(mb_out / "holdout.json")
+        else:
+            raise ValueError(f"Unknown stage {st!r}")
+
+    sc = aggregate_artifacts(
+        model=args.model,
+        pack=args.pack,
+        machine=args.machine,
+        wave=args.wave,
+        provider=args.provider,
+        auth_mode=args.auth_mode,
+        is_frontier_baseline=args.frontier_baseline,
+        iq_doc=_read_json(iq_json),
+        ifbench_doc=_read_json(ifbench_json),
+        omniscience_doc=_read_json(omniscience_json),
+        holdout_doc=_read_json(holdout_json),
+        reference_holdout_doc=_read_json(args.reference_holdout_json),
+        receipt_paths={
+            "iq_json": iq_json,
+            "ifbench_json": ifbench_json,
+            "omniscience_json": omniscience_json,
+            "holdout_json": holdout_json,
+            "reference_holdout_json": args.reference_holdout_json,
+        },
+    )
+    out_sc = out_dir / "frontier_scorecard.json"
+    out_sc.write_text(json.dumps(sc, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(sc["summary"], indent=2))
+    print(f"Wrote: {out_sc}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

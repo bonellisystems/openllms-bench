@@ -25,7 +25,8 @@ from typing import Any
 
 SCHEMA_VERSION = "openllms-card/v2"
 SCHEMA_VERSION_V3 = "openllms-card/v3"
-SUPPORTED_SCHEMAS = (SCHEMA_VERSION, SCHEMA_VERSION_V3)
+SCHEMA_VERSION_V3_1 = "openllms-card/v3.1"
+SUPPORTED_SCHEMAS = (SCHEMA_VERSION, SCHEMA_VERSION_V3, SCHEMA_VERSION_V3_1)
 
 # Exact mandatory order of the 9 Intelligence Pillar bars (openllms-card/v2: IQ v1 + VulcanBench)
 CANONICAL_INTELLIGENCE_PILLARS: tuple[str, ...] = (
@@ -53,6 +54,19 @@ CANONICAL_INTELLIGENCE_PILLARS_V3: tuple[str, ...] = (
     "BFCL v3 Tools",
 )
 
+# Exact mandatory order of the 9 promoted Frontier IQ v3 bars (openllms-card/v3.1: IFBench + Omniscience + Holdout)
+CANONICAL_INTELLIGENCE_PILLARS_V3_1: tuple[str, ...] = (
+    "IFBench (300)",
+    "AA-Omniscience",
+    "Quant Holdout",
+    "BBEH Extra Hard",
+    "LiveBench",
+    "MuSR Deductive",
+    "GPQA Diamond",
+    "MMLU-Pro",
+    "BFCL v3 Tools",
+)
+
 # Exact mandatory 5 workloads for Solo c=1 Decode strip
 CANONICAL_SOLO_WORKLOADS: tuple[str, ...] = (
     "JSON",
@@ -63,6 +77,9 @@ CANONICAL_SOLO_WORKLOADS: tuple[str, ...] = (
 )
 
 PILLAR_GRADIENTS: dict[str, str] = {
+    "IFBench (300)": "linear-gradient(90deg,#06b6d4,#22d3ee,#818cf8)",
+    "AA-Omniscience": "linear-gradient(90deg,#f59e0b,#fb7185,#ec4899)",
+    "Quant Holdout": "linear-gradient(90deg,#10b981,#22d3ee,#3b82f6)",
     "VulcanBench v4": "linear-gradient(90deg,#10b981,#34d399,#22d3ee)",
     "BBEH Extra Hard": "linear-gradient(90deg,#f43f5e,#fb7185,#f59e0b)",
     "LiveBench": "linear-gradient(90deg,#10b981,#34d399,#22d3ee)",
@@ -80,7 +97,11 @@ PILLAR_GRADIENTS: dict[str, str] = {
 
 
 def _canonical_pillars_for(schema: str) -> tuple[str, ...]:
-    return CANONICAL_INTELLIGENCE_PILLARS_V3 if schema == SCHEMA_VERSION_V3 else CANONICAL_INTELLIGENCE_PILLARS
+    if schema == SCHEMA_VERSION_V3_1:
+        return CANONICAL_INTELLIGENCE_PILLARS_V3_1
+    if schema == SCHEMA_VERSION_V3:
+        return CANONICAL_INTELLIGENCE_PILLARS_V3
+    return CANONICAL_INTELLIGENCE_PILLARS
 
 
 def _check_dict_list(items: Any, name: str, errs: list[str], *, min_len: int | None = None, exact_len: int | None = None) -> None:
@@ -239,12 +260,17 @@ def render_html(data: dict[str, Any]) -> str:
         )
 
     is_v3 = data.get("schema") == SCHEMA_VERSION_V3
+    is_v3_1 = data.get("schema") == SCHEMA_VERSION_V3_1
     # Top 4 KPIs (exact fixed order)
     kpi_defs = [
         ("max_slo", "MAX GOODPUT SLO", "green"),
         ("cold_prefill", "COLD PREFILL (4K → 1M)", "cyan"),
         ("solo_decode", "SOLO DECODE (C=1 · 5-WORKLOAD)", "purple"),
-        ("iq_and_vulcan", "OPENLLMS FRONTIER IQ v2" if is_v3 else "OPENLLMS IQ v1 & VULCAN V4", "amber"),
+        (
+            "iq_and_vulcan",
+            "OPENLLMS FRONTIER IQ v3" if is_v3_1 else ("OPENLLMS FRONTIER IQ v2" if is_v3 else "OPENLLMS IQ v1 & VULCAN V4"),
+            "amber",
+        ),
     ]
     kpi_html = []
     for key, default_title, default_tone in kpi_defs:
