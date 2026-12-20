@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Unified zero-Docker Full Gambit runner covering 28 additional upstream & clean-room AA-mapped suites.
+
+Usage:
+  python benchmarks/full_gambit.py --list
+  python benchmarks/full_gambit.py --check
+  python benchmarks/full_gambit.py --suite math_500 --url http://HOST:PORT/v1 --model MODEL --out out.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+_BENCH_DIR = Path(__file__).resolve().parent
+_ROOT = _BENCH_DIR.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+if str(_BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCH_DIR))
+
+from benchmarks.cli_provider_bridge import BridgeHandle
+from benchmarks.progress_bus import ProgressEmitter
+from benchmarks.provider_router import resolve_openai_compat_target
+from benchmarks.suites import GAMBIT_CATALOG, get_self_checks, get_stage_runner, list_stages
+from benchmarks.suites.runtime import OpenAICompatClient
+
+
+def run_self_checks() -> int:
+    checks = get_self_checks()
+    failed = 0
+    print(f"=== Full Gambit Oracle & Negative-Control Self-Check ({len(checks)} suites) ===")
+    for sid, fn in sorted(checks.items()):
+        pos, neg = fn()
+        ok = bool(pos and neg)
+        status = "PASS" if ok else "FAIL"
+        print(f"  {sid:24s} | oracle={pos} | neg_ctrl={neg} | {status}")
+        if not ok:
+            failed += 1
+    return 0 if failed == 0 else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="OpenLLMs Full Gambit Zero-Docker Benchmark Runner")
+    ap.add_argument("--list", action="store_true", help="List all Full Gambit benchmark stages and provenance")
+    ap.add_argument("--check", action="store_true", help="Run positive oracle + negative control self-checks")
+    ap.add_argument("--suite", default="", help="Single stage ID or comma-separated stage IDs")
+    ap.add_argument("--url", default="")
+    ap.add_argument("--model", default="")
+    ap.add_argument("--provider", default="local")
+    ap.add_argument("--auth-mode", default="none")
+    ap.add_argument("--api-key-env", default="")
+    ap.add_argument("--token-cmd", default="")
+    ap.add_argument("--effort", default="off")
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--timeout", type=int, default=180)
+    ap.add_argument("--fast", action="store_true", help="Run capped fast subset per suite")
+    ap.add_argument("--no-template-kwargs", action="store_true")
+    ap.add_argument("--cache-dir", default="results/quant-cache")
+    ap.add_argument("--judge-url", default="")
+    ap.add_argument("--judge-model", default="")
+    ap.add_argument("--judge-api-key-env", default="")
+    ap.add_argument("--progress-file", default="")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--out-dir", default="")
+    args = ap.parse_args()
+
+    if args.list:
+        for st in list_stages():
+            print(f"{st['id']:22s} | {st['provenance']:20s} | {st['family']:20s} | n={st['default_n']:3d} (fast={st['fast_n']:2d}) | {st['name']}")
+        return 0
+
+    if args.check:
+        return run_self_checks()
+
+    if not args.suite or not args.model:
+        ap.error("--suite and --model are required unless --list or --check is specified")
+    stage_ids = [s.strip() for s in args.suite.split(",") if s.strip()]
+    unknown = [s for s in stage_ids if s not in GAMBIT_CATALOG]
+    if unknown:
+        ap.error(f"Unknown suite(s): {unknown}")
+    if len(stage_ids) == 1 and not args.out and not args.out_dir:
+        ap.error("--out (or --out-dir) is required")
+
+    tgt = resolve_openai_compat_target(
+        args.provider,
+        args.model,
+        url=args.url,
+        auth_mode=args.auth_mode,
+        api_key_env=args.api_key_env,
+        token_cmd=args.token_cmd,
+    )
+    emitter = ProgressEmitter(args.progress_file)
+    cache_dir = Path(args.cache_dir)
+
+    bridge_ctx = None
+    try:
+        if tgt["needs_bridge"]:
+            bridge_ctx = BridgeHandle(
+                tgt["bridge_mode"],
+                default_model=args.model,
+                max_concurrency=2 if tgt["bridge_mode"].startswith("cli-") else 4,
+                timeout_s=args.timeout,
+                api_key_env=args.api_key_env,
+                auth_mode=args.auth_mode,
+                token_cmd=args.token_cmd,
+            )
+            base_url, api_key = bridge_ctx.start()
+        else:
+            base_url, api_key = tgt["base_url"], tgt["api_key"]
+
+        judge_client = None
+        if args.judge_url and args.judge_model:
+            jkey = os.environ.get(args.judge_api_key_env, "local") if args.judge_api_key_env else "local"
+            judge_client = OpenAICompatClient(args.judge_url, args.judge_model, api_key=jkey, timeout_s=60.0, max_tokens=32)
+
+        with OpenAICompatClient(
+            base_url,
+            args.model,
+            api_key=api_key,
+            provider=args.provider,
+            timeout_s=float(args.timeout),
+            effort=args.effort,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+            no_template_kwargs=args.no_template_kwargs or (not tgt["send_template_kwargs"]),
+        ) as client:
+            for sid in stage_ids:
+                runner = get_stage_runner(sid)
+                meta = GAMBIT_CATALOG[sid]
+                total_hint = meta["fast_n"] if args.fast else meta["default_n"]
+                emitter.emit(sid, status="running", pillar=sid, completed=0, total=total_hint, message=f"Starting {meta['name']}")
+
+                def _cb(ev: dict[str, Any], _s=sid) -> None:
+                    emitter.emit(
+                        _s,
+                        status=str(ev.get("status") or "running"),
+                        pillar=str(ev.get("pillar") or _s),
+                        completed=int(ev.get("completed") or 0),
+                        total=int(ev.get("total") or total_hint),
+                        score_pct=ev.get("score_pct"),
+                        tps=ev.get("tps"),
+                        leaks=int(ev.get("leaks") or 0),
+                        errors=int(ev.get("errors") or 0),
+                    )
+
+                result = runner(client, fast=args.fast, cache_dir=cache_dir, judge_client=judge_client, on_progress=_cb)
+                result["model"] = args.model
+                result["provider"] = args.provider
+                result["transport"] = tgt["transport"]
+                dest = Path(args.out) if (len(stage_ids) == 1 and args.out) else (Path(args.out_dir or ".") / f"{sid}.json")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+                s = result["summary"]
+                emitter.emit(
+                    sid,
+                    status="done" if s["state"] == "scored" else "failed",
+                    pillar=sid,
+                    completed=s["n"],
+                    total=s["n"],
+                    score_pct=s["score_pct"],
+                    tps=s["tps"],
+                    leaks=s["leaks"],
+                    errors=s["errors"],
+                    message=f"{s['passed']}/{s['n']} ({s['score_pct']}%)",
+                )
+                print(f"[{sid}] state={s['state']} score={s['score_pct']}% ({s['passed']}/{s['n']}) -> {dest}", flush=True)
+        if judge_client is not None:
+            judge_client.close()
+    finally:
+        if bridge_ctx is not None:
+            bridge_ctx.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
