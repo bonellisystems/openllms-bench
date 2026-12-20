@@ -44,7 +44,7 @@ def drawings(runs, labels):
             return ""
         items = []
         for row in runs[0]["rows"]:
-            data = base64.b64encode(row["answer"].encode()).decode() if row["status"] == "review" else None
+            data = base64.b64encode(row["answer"].strip().encode()).decode() if row["status"] == "review" else None
             items.append(preview(data, escape(row["id"]), escape(row["status"])))
         return '<div class="parts">' + "".join(items) + "</div>"
     parts = ['<details open><summary>Geometry · target and generated parts</summary>']

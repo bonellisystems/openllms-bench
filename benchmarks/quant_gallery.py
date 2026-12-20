@@ -9,7 +9,7 @@ from pathlib import Path
 
 def figure(result, row, side, role):
     if row["status"] == "review":
-        data = base64.b64encode(row["answer"].encode()).decode("ascii")
+        data = base64.b64encode(row["answer"].strip().encode()).decode("ascii")
         picture = f'<img src="data:image/svg+xml;base64,{data}" alt="Invalid SVG">'
     else:
         picture = f'<strong>{html.escape(row["status"])}</strong>'

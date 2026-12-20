@@ -264,6 +264,8 @@ def verify_controls(run):
         if not isinstance(meta.get(field), str) or not meta[field].strip():
             raise ValueError(f"Invalid judge {field}")
     controls = run.get("judge_controls", {})
+    if not isinstance(controls, dict):
+        raise ValueError("Missing judge controls")
     if set(controls) != JUDGE_CONTROLS.keys() or meta.get("controls") != digest(JUDGE_CONTROLS):
         raise ValueError("Missing judge controls")
     for label, match in controls.items():
@@ -283,7 +285,10 @@ def verify_controls(run):
 
 def verify_grade(panel, row, judged):
     status = row["status"]
-    if (panel not in AGENTS and (row["finish"] != "stop" or not row.get("answer", "").strip())
+    raw_ans = row.get("answer", "")
+    if panel not in AGENTS and not isinstance(raw_ans, str):
+        raise ValueError(f"Invalid answer type for {row['id']}")
+    if (panel not in AGENTS and (row["finish"] != "stop" or not raw_ans.strip())
             and any(row.get(field) for field in ("ratio", "improvement", "strict", "loose", "match"))):
         raise ValueError("Incomplete generation carries a score")
     if panel in AGENTS:
@@ -340,7 +345,7 @@ def verify_grade(panel, row, judged):
             raise ValueError("Missing passing test count")
         return
     elif panel in {"svg", "svg-load"}:
-        expected = svg_status(row.get("answer", ""))
+        expected = svg_status(raw_ans)
     elif panel in {"screen", "holdout"}:
         if status not in {"pass", "wrong", "format"}:
             raise ValueError(f"Invalid deterministic panel status for {row['id']}")

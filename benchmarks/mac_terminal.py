@@ -150,17 +150,12 @@ def transfer(work, verifier, path):
 
 
 SHELL_WRAPPER = (
-    'f=$(mktemp /tmp/openllms_cmd.XXXXXX) || exit 1; '
-    'exec 3>"$f" 4<"$f"; '
-    'rm -f "$f"; '
-    'timeout -k 2 "$1" bash -c \'ulimit -f 32768 2>/dev/null || true; exec bash -c -- "$1"\' _ "$2" >&3 2>&1; '
-    'rc=$?; '
-    'exec 3>&-; '
-    'head -c 16000 <&4; '
-    'rem=$(wc -c <&4 2>/dev/null | tr -d " \\t\\r\\n"); '
-    'exec 4<&-; '
+    'timeout -k 2 "$1" bash -c -- "$2" 2>&1 | { '
+    'head -c 16000; '
+    'rem=$(wc -c 2>/dev/null | tr -d " \\t\\r\\n"); '
     'if [ "${rem:-0}" -gt 0 ]; then printf "\\n[output truncated: %s bytes total]\\n" "$((16000 + rem))"; fi; '
-    'exit "$rc"'
+    '}; '
+    'exit "${PIPESTATUS[0]}"'
 )
 
 
@@ -216,21 +211,41 @@ def trial(item, args, client, payload, mode, images):
         verify_start = time.perf_counter()
         verifier_error = None
         reward = 0.0
+        staged = False
         try:
             docker("exec", verifier, "mkdir", "-p", "/logs/verifier")
             row["artifacts"] = {path: transfer(work, verifier, path) for path in config["artifacts"]}
-            test = subprocess.run(["docker", "exec", verifier, "bash", "/tests/test.sh"],
-                                  timeout=config["verifier"]["timeout_sec"],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            reward = float(docker("exec", verifier, "cat", "/logs/verifier/reward.txt"))
-            if reward not in (0, 1):
-                raise ValueError("Expected binary verifier")
-            # This upstream test.sh explicitly exits 1 after writing a negative reward.
-            if not (task.name == "rolling-shutter-oma" and test.returncode == 1 and reward == 0):
-                test.check_returncode()
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ValueError, OSError) as exc:
+            staged = True
+        except (subprocess.SubprocessError, OSError) as exc:
+            if mode != "model":
+                raise
+            row["status"] = "error"
             reward = 0.0
             verifier_error = type(exc).__name__
+        if staged:
+            try:
+                test = subprocess.run(["docker", "exec", verifier, "bash", "/tests/test.sh"],
+                                      timeout=config["verifier"]["timeout_sec"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            except subprocess.TimeoutExpired:
+                if mode != "model":
+                    raise
+                reward = 0.0
+                verifier_error = "TimeoutExpired"
+            else:
+                try:
+                    reward = float(docker("exec", verifier, "cat", "/logs/verifier/reward.txt"))
+                    if reward not in (0, 1):
+                        raise ValueError("Expected binary verifier")
+                    # This upstream test.sh explicitly exits 1 after writing a negative reward.
+                    if not (task.name == "rolling-shutter-oma" and test.returncode == 1 and reward == 0):
+                        test.check_returncode()
+                except (subprocess.CalledProcessError, ValueError, OSError) as exc:
+                    if mode != "model":
+                        raise
+                    row["status"] = "error"
+                    reward = 0.0
+                    verifier_error = type(exc).__name__
         verifier_s = time.perf_counter() - verify_start
         if row["status"] == "finished":
             row["status"] = "pass" if reward else "wrong"
@@ -253,7 +268,8 @@ def run(items, args, payload, mode):
             for kind in modes:
                 print(kind, item["id"], flush=True)
                 row = trial(item, args, client, payload, kind, images)
-                if kind != "model" and row["reward"] != int(kind == "oracle"):
+                if kind != "model" and (row.get("verifier_error") or row["status"] == "error"
+                                        or row["reward"] != int(kind == "oracle")):
                     raise ValueError(f"{item['id']} failed {kind} control")
                 rows.append(row)
                 elapsed += row["seconds"]

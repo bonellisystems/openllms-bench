@@ -114,7 +114,7 @@ def metrics(run):
     incomplete = sum(r["status"] != "review" or not _valid_output(r) for r in rows)
     events = [(r["offset_s"], 1) for r in rows] + [(r["offset_s"] + r["seconds"], -1) for r in rows]
     active = peak = 0
-    for _, change in sorted(events, key=lambda x: (x[0], -x[1])):
+    for _, change in sorted(events, key=lambda x: (x[0], x[1])):
         active += change
         peak = max(active, peak)
     return {"streams": n, "peak_client_requests": peak, "incomplete": incomplete, "batch_output_tokens": tokens,

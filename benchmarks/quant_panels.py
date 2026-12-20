@@ -235,8 +235,9 @@ def visible_candidate(root, ns):
 
 def _normalize_css(css):
     """Strip CSS comments, unwrap line continuations, and decode CSS hex/char escapes."""
-    text = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
-    text = re.sub(r"\\\r?\n", "", text)
+    text = css.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
+    text = re.sub(r"/\*.*?(?:\*/|$)", "", text, flags=re.S)
+    text = re.sub(r"\\\n", "", text)
 
     def _decode_hex(match):
         code = int(match.group(1), 16)
@@ -244,7 +245,7 @@ def _normalize_css(css):
             return "\ufffd"
         return chr(code)
 
-    text = re.sub(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?", _decode_hex, text)
+    text = re.sub(r"\\([0-9a-fA-F]{1,6})[ \t\n]?", _decode_hex, text)
     return re.sub(r"\\(.)", r"\1", text)
 
 
@@ -253,6 +254,9 @@ _BAD_CSS_RE = re.compile(r"@import|@keyframes|\banimation(?:-name)?\s*:|url\s*\(
 
 def svg_status(answer):
     """Structural screen only. A human still has to check visibility and quality."""
+    if not isinstance(answer, str):
+        return "invalid_svg"
+    answer = answer.strip()
     if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b|<\?xml-stylesheet", answer, re.I):
         return "invalid_svg"
     try:

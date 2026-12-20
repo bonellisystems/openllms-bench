@@ -263,7 +263,7 @@ def main() -> int:
         per_stream_dec = sum(rates) / len(rates) if rates and len(rates) == c else None
         events = [(r["start"], 1) for r in ok_res] + [(r["start"] + r["dt"], -1) for r in ok_res]
         active = peak = 0
-        for _, change in sorted(events, key=lambda x: (x[0], -x[1])):
+        for _, change in sorted(events, key=lambda x: (x[0], x[1])):
             active += change
             peak = max(peak, active)
         ttfts = [r["ttft"] for r in ok_res]

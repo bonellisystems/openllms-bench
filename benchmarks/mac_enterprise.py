@@ -295,15 +295,22 @@ def agent(item, client, args, payload, tools, invoke):
             status = "error"
             error_detail = type(exc).__name__
             break
-        if not isinstance(body, dict) or "choices" not in body:
+        choices = body.get("choices") if isinstance(body, dict) else None
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            if isinstance(body, dict) and isinstance(choices, list) and len(choices) > 1:
+                raise ValueError("Expected exactly one agent choice")
             status = "error"
             error_detail = "MalformedBody"
             break
         served_model = check_model([{"served_model": served_model}, {"served_model": body.get("model")}])
-        if body.get("error") is not None or len(body["choices"]) != 1 or body["choices"][0].get("index", 0) != 0:
+        if body.get("error") is not None or choices[0].get("index", 0) != 0:
             raise ValueError("Expected exactly one agent choice")
-        choice = body["choices"][0]
-        msg = choice["message"]
+        choice = choices[0]
+        msg = choice.get("message")
+        if not isinstance(msg, dict) or "finish_reason" not in choice:
+            status = "error"
+            error_detail = "MalformedBody"
+            break
         for key, value in usage_counts(body.get("usage"), payload.get("max_tokens")).items():
             counts[key] = counts[key] + value if counts[key] is not None and value is not None else None
         messages.append(msg)

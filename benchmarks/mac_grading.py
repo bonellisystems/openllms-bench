@@ -74,11 +74,18 @@ emit(results)
 
 
 def _extract_code(answer):
-    py_blocks = re.findall(r"```(?:python[\d.]*|py)[ \t]*\r?\n(.*?)\r?\n?```", answer, re.S | re.I)
+    blocks = [
+        (m.group(1).strip(), m.group(2))
+        for m in re.finditer(r"```([^\r\n`]*)\r?\n(.*?)\r?\n?```", answer, re.S)
+    ]
+    py_blocks = [
+        code for lang, code in blocks
+        if lang and re.fullmatch(r"(?:python[\d.]*|py)", lang.split()[0], re.I)
+    ]
     if py_blocks:
         return py_blocks[-1]
-    any_blocks = re.findall(r"```[ \t]*\r?\n(.*?)\r?\n?```", answer, re.S)
-    return any_blocks[-1] if any_blocks else answer
+    untagged = [code for lang, code in blocks if not lang]
+    return untagged[-1] if untagged else answer
 
 
 def code_grade(item, answer):
