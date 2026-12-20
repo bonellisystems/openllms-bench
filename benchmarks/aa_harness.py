@@ -56,7 +56,7 @@ AA_V51_MATRIX: list[dict[str, Any]] = [
         "availability": "private",
         "tasks": 100,
         "repeats": 3,
-        "max_steps": None,
+        "max_steps": 50,
         "harness": "zapier/AutomationBench",
         "dataset": "private held-out set (public examples in zapier/AutomationBench)",
         "scoring": "Objective completion with guardrail-violation zeroing",
@@ -69,16 +69,16 @@ AA_V51_MATRIX: list[dict[str, Any]] = [
         "category": "Knowledge Work",
         "category_weight_pct": 25,
         "weight_pct": 5,
-        "availability": "gated_public",
+        "availability": "public_with_private_judge",
         "tasks": 100,
         "repeats": 5,
         "max_steps": 100,
         "harness": "ArtificialAnalysis/Stirrup",
-        "dataset": "Surge AI GDP.pdf v1.1 (https://surgehq.ai/benchmarks/gdp-pdf)",
+        "dataset": "surgeai/GDP.pdf (https://github.com/surge-ai/gdp-pdf)",
         "scoring": "Agentic rubric judge (5x GPT-6 Luna medium majority), all-pass",
         "local_target": None,
         "comparable_to_aa_v51": False,
-        "note": "Requires external Surge dataset access and proprietary agentic judge panel for AA parity.",
+        "note": "Public dataset on Hugging Face/GitHub; AA parity requires proprietary 5x GPT-6 Luna agentic judge panel.",
     },
     {
         "id": "frontiercode-aa-2.0",
@@ -88,13 +88,13 @@ AA_V51_MATRIX: list[dict[str, Any]] = [
         "availability": "private",
         "tasks": 132,
         "repeats": 3,
-        "max_steps": None,
-        "harness": "private",
+        "max_steps": 500,
+        "harness": "ArtificialAnalysis/Stirrup",
         "dataset": "private",
         "scoring": "Repository test suites + rubric judge with blocking checks",
         "local_target": None,
         "comparable_to_aa_v51": False,
-        "note": "Private dataset and rubric checks.",
+        "note": "Private dataset and rubric checks (AA runs Stirrup with 500-step cap).",
     },
     {
         "id": "terminal-bench-4.1",
@@ -136,13 +136,13 @@ AA_V51_MATRIX: list[dict[str, Any]] = [
         "availability": "private",
         "tasks": 54,
         "repeats": 3,
-        "max_steps": None,
-        "harness": "private",
+        "max_steps": 750,
+        "harness": "ArtificialAnalysis/Stirrup",
         "dataset": "private",
         "scoring": "Mean rubric quality from 3x GPT-6 Luna (xhigh) reviewers, verifier-gated",
         "local_target": None,
         "comparable_to_aa_v51": False,
-        "note": "Private dataset and proprietary judge panel.",
+        "note": "Private dataset and proprietary judge panel (AA runs Stirrup with 750-step cap).",
     },
     {
         "id": "aa-omniscience-v1.1",
@@ -230,12 +230,12 @@ STANDALONE_TARGETS: dict[str, dict[str, Any]] = {
         "agent": "stirrup",
         "repo": "https://github.com/ArtificialAnalysis/Stirrup",
         "dataset": "https://huggingface.co/datasets/ArtificialAnalysis/AA-Briefcase-Lite",
-        "tasks": 16,
+        "tasks": 4,
         "default_repeats": 1,
         "max_steps": 500,
         "requires": ["stirrup", "docker"],
         "install": "pip install stirrup huggingface_hub",
-        "comparability_note": "Demonstrative public scenario only; does not contribute to official AA-Briefcase v1.1 Elo (91 private tasks).",
+        "comparability_note": "Demonstrative public scenario (4 tasks) only; does not contribute to official AA-Briefcase v1.1 Elo (91 private tasks).",
     },
     "aa-omniscience-public": {
         "name": "AA-Omniscience Public v1.1 (300 questions via mac_bench.py)",
@@ -252,7 +252,7 @@ STANDALONE_TARGETS: dict[str, dict[str, Any]] = {
         "comparability_note": "Public 300/3,000 sample (10% of AA-Omniscience v1.1); reports Accuracy, Hallucination Rate, Non-Hallucination Rate, and Net Score.",
     },
     "ifbench": {
-        "name": "IFBench (300 public single-turn constraints via mac_bench.py)",
+        "name": "IFBench (300 local / 294 AA public single-turn constraints via mac_bench.py)",
         "in_aa_v51": False,
         "aa_weight_pct": 0,
         "harness": "mac_bench.py",
@@ -260,23 +260,25 @@ STANDALONE_TARGETS: dict[str, dict[str, Any]] = {
         "repo": "https://github.com/allenai/IFBench",
         "dataset": "https://huggingface.co/datasets/allenai/IFBench_test",
         "tasks": 300,
+        "aa_tasks": 294,
+        "local_tasks": 300,
         "default_repeats": 5,
         "max_steps": 1,
         "requires": ["python"],
         "install": "pip install -r scripts/mac-requirements.txt",
-        "comparability_note": "Standalone AA eval (removed from II in v4.1). AA runs 294/300 prompts x 5 repeats in official allenai/IFBench loose mode.",
+        "comparability_note": "Standalone AA eval (removed from II in v4.1). AA runs 294 questions x 5 repeats in official allenai/IFBench loose mode; local mac_bench ifbench-all runs 300.",
     },
     "aa-agentperf-local": {
         "name": "Artificial Analysis AgentPerf Local (multi-turn serving speed)",
         "in_aa_v51": False,
         "aa_weight_pct": 0,
-        "harness": "aa-agentperf-local",
+        "harness": "agentperf-local",
         "agent": "replay",
         "repo": "https://github.com/ArtificialAnalysis/aa-agentperf-local",
         "tasks": None,
         "default_repeats": 1,
         "max_steps": None,
-        "requires": ["aa-agentperf-local"],
+        "requires": ["agentperf-local"],
         "install": "git clone https://github.com/ArtificialAnalysis/aa-agentperf-local && pip install -e aa-agentperf-local",
         "comparability_note": "Serving throughput, TTFT, and KV-cache replay benchmark for local OpenAI-compatible servers.",
     },
@@ -307,16 +309,19 @@ def probe_environment() -> dict[str, Any]:
             "available": bool(shutil.which("mini") or shutil.which("mini-swe-agent") or _has_mod("minisweagent")),
             "path": shutil.which("mini") or shutil.which("mini-swe-agent"),
             "python_module": _has_mod("minisweagent"),
+            "note": "Container-managed by Harbor during `harbor run` (host install optional).",
         },
         "stirrup": {
-            "available": bool(shutil.which("stirrup") or _has_mod("stirrup")),
-            "path": shutil.which("stirrup"),
+            "available": _has_mod("stirrup"),
+            "path": None,
             "python_module": _has_mod("stirrup"),
+            "execution_mode": "python_sdk",
+            "note": "ArtificialAnalysis/Stirrup is a Python SDK (no CLI entry point).",
         },
-        "aa-agentperf-local": {
-            "available": bool(shutil.which("aa-agentperf-local") or shutil.which("aa-agentperf") or _has_mod("aa_agentperf")),
-            "path": shutil.which("aa-agentperf-local") or shutil.which("aa-agentperf"),
-            "python_module": _has_mod("aa_agentperf"),
+        "agentperf-local": {
+            "available": bool(shutil.which("agentperf-local") or _has_mod("agentperf_local")),
+            "path": shutil.which("agentperf-local"),
+            "python_module": _has_mod("agentperf_local"),
         },
         "mac_bench": {
             "available": (REPO_ROOT / "benchmarks" / "mac_bench.py").exists(),
@@ -345,73 +350,82 @@ def build_target_plan(
     judge_url: str = "",
     judge_model: str = "",
     cache_dir: str = "results/quant-cache",
+    pack: str = "",
+    engine: str = "local-openai",
+    base_revision: str = "unknown",
+    settings: str = "default",
 ) -> dict[str, Any]:
     """Generate an exact, reproducible command plan for a single AA-aligned target."""
     if target_id not in STANDALONE_TARGETS:
         raise ValueError(f"Unknown target {target_id!r}; expected one of {sorted(STANDALONE_TARGETS)}")
     spec = STANDALONE_TARGETS[target_id]
     reps = repeats if repeats is not None else spec["default_repeats"]
+    if reps is None or reps < 1:
+        raise ValueError(f"repeats must be >= 1, got {reps!r}")
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be >= 1, got {concurrency!r}")
     v1_url = normalize_v1_url(url)
     target_out = str(Path(out_dir) / target_id)
     py_exe = sys.executable
+    eff_pack = pack or model
 
     env: dict[str, str] = {
         "OPENAI_API_BASE": v1_url,
         "OPENAI_BASE_URL": v1_url,
-        "OPENAI_API_KEY": "${OPENLLMS_API_KEY:-local}",
+        "OPENAI_API_KEY_SOURCE": "env:OPENLLMS_API_KEY",
     }
     commands: list[list[str]] = []
+    execution_mode = "cli"
+    sdk_note: str | None = None
 
     if target_id == "terminal-bench-4.1":
         commands.append([
             "harbor", "run",
-            "--dataset", "terminal-bench@4.1",
+            "--dataset", "terminal-bench/terminal-bench@4.1.0",
             "--agent", "mini-swe-agent",
             "--model", f"openai/{model}",
-            "--n-attempts", str(reps),
+            "--base-url", v1_url,
+            "-k", str(reps),
             "--n-concurrent", str(concurrency),
-            "--agent-kwarg", "step_limit=500",
+            "--agent-kwarg", 'config={"agent":{"step_limit":500}}',
             "--jobs-dir", target_out,
         ])
     elif target_id == "terminal-bench-science-0.1":
         commands.append([
             "harbor", "run",
-            "--dataset", "terminal-bench-science@0.1",
+            "--dataset", "terminal-bench-science/terminal-bench-science@v0.1",
             "--agent", "mini-swe-agent",
             "--model", f"openai/{model}",
-            "--n-attempts", str(reps),
+            "--base-url", v1_url,
+            "-k", str(reps),
             "--n-concurrent", str(concurrency),
-            "--agent-kwarg", "step_limit=1000",
+            "--agent-kwarg", 'config={"agent":{"step_limit":1000}}',
             "--jobs-dir", target_out,
         ])
     elif target_id == "enterpriseops-gym":
-        commands.append([
-            py_exe, "-m", "stirrup",
-            "--benchmark", "enterpriseops-gym",
-            "--mode", "oracle",
-            "--base-url", v1_url,
-            "--model", model,
-            "--max-turns", "100",
-            "--repeats", str(reps),
-            "--concurrency", str(concurrency),
-            "--out", target_out,
-        ])
+        execution_mode = "python_sdk"
+        sdk_note = (
+            "ArtificialAnalysis/Stirrup is a Python SDK without a CLI entry point (`python -m stirrup` does not exist). "
+            "Invoke Stirrup programmatically against EnterpriseOps-Gym oracle MCP services with max_turns=100, repeats="
+            f"{reps}, base_url={v1_url}, model={model}."
+        )
     elif target_id == "aa-briefcase-lite":
-        commands.append([
-            py_exe, "-m", "stirrup",
-            "--dataset", "ArtificialAnalysis/AA-Briefcase-Lite",
-            "--base-url", v1_url,
-            "--model", model,
-            "--max-turns", "500",
-            "--out", target_out,
-        ])
+        execution_mode = "python_sdk"
+        sdk_note = (
+            "ArtificialAnalysis/Stirrup is a Python SDK without a CLI entry point (`python -m stirrup` does not exist). "
+            "Load ArtificialAnalysis/AA-Briefcase-Lite (4 public tasks) via Stirrup SDK with max_turns=500, "
+            f"base_url={v1_url}, model={model}."
+        )
     elif target_id == "aa-omniscience-public":
         run_cmd = [
             py_exe, str(REPO_ROOT / "benchmarks" / "mac_bench.py"), "run",
             "--suite", "omniscience-all",
             "--url", v1_url,
             "--model", model,
-            "--pack", model,
+            "--pack", eff_pack,
+            "--engine", engine,
+            "--base-revision", base_revision,
+            "--settings", settings,
             "--cache", cache_dir,
             "--concurrency", str(concurrency),
             "--out", target_out,
@@ -420,41 +434,43 @@ def build_target_plan(
         if judge_url and judge_model:
             commands.append([
                 py_exe, str(REPO_ROOT / "benchmarks" / "mac_bench.py"), "judge",
+                str(Path(target_out) / "omniscience-all.json"),
                 "--url", normalize_v1_url(judge_url),
                 "--judge-model", judge_model,
                 "--judge-revision", judge_model,
                 "--cache", cache_dir,
-                "--run", str(Path(target_out) / "omniscience-all.json"),
                 "--out", str(Path(target_out) / "judged"),
             ])
     elif target_id == "ifbench":
-        for rep in range(1, reps + 1):
-            rep_out = str(Path(target_out) / f"rep{rep}")
-            commands.append([
-                py_exe, str(REPO_ROOT / "benchmarks" / "mac_bench.py"), "run",
-                "--suite", "ifbench-all",
-                "--url", v1_url,
-                "--model", model,
-                "--pack", model,
-                "--cache", cache_dir,
-                "--concurrency", str(concurrency),
-                "--out", rep_out,
-            ])
+        commands.append([
+            py_exe, str(REPO_ROOT / "benchmarks" / "mac_bench.py"), "run",
+            "--suite", "ifbench-all",
+            "--url", v1_url,
+            "--model", model,
+            "--pack", eff_pack,
+            "--engine", engine,
+            "--base-revision", base_revision,
+            "--settings", settings,
+            "--repeat", str(reps),
+            "--cache", cache_dir,
+            "--concurrency", str(concurrency),
+            "--out", target_out,
+        ])
     elif target_id == "aa-agentperf-local":
         commands.append([
-            "aa-agentperf-local",
+            "agentperf-local", "run",
             "--base-url", v1_url,
             "--model", model,
-            "--concurrency", str(concurrency),
             "--output-dir", target_out,
         ])
 
-    return {
+    result: dict[str, Any] = {
         "target": target_id,
         "name": spec["name"],
         "in_aa_v51": spec["in_aa_v51"],
         "aa_weight_pct": spec["aa_weight_pct"],
         "harness": spec["harness"],
+        "execution_mode": execution_mode,
         "repo": spec["repo"],
         "tasks": spec["tasks"],
         "repeats": reps,
@@ -466,6 +482,9 @@ def build_target_plan(
         "install_if_missing": spec["install"],
         "comparability_note": spec["comparability_note"],
     }
+    if sdk_note:
+        result["sdk_note"] = sdk_note
+    return result
 
 
 def build_plan(
@@ -479,7 +498,17 @@ def build_plan(
     judge_url: str = "",
     judge_model: str = "",
     cache_dir: str = "results/quant-cache",
+    pack: str = "",
+    engine: str = "local-openai",
+    base_revision: str = "unknown",
+    settings: str = "default",
 ) -> dict[str, Any]:
+    if not targets:
+        raise ValueError("Provide at least one target ID or 'all-open'")
+    if repeats is not None and repeats < 1:
+        raise ValueError(f"repeats must be >= 1, got {repeats!r}")
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be >= 1, got {concurrency!r}")
     if "all-open" in targets:
         expanded = [
             "terminal-bench-4.1",
@@ -490,7 +519,7 @@ def build_plan(
             "aa-agentperf-local",
         ]
     else:
-        expanded = targets
+        expanded = list(dict.fromkeys(targets))
 
     env_probe = probe_environment()
     plans = [
@@ -504,6 +533,10 @@ def build_plan(
             judge_url=judge_url,
             judge_model=judge_model,
             cache_dir=cache_dir,
+            pack=pack,
+            engine=engine,
+            base_revision=base_revision,
+            settings=settings,
         )
         for tid in expanded
     ]
@@ -526,32 +559,120 @@ def build_plan(
     }
 
 
+def _trial_passed(tr: dict[str, Any]) -> bool:
+    reward = tr.get("reward")
+    if reward is None and isinstance(tr.get("verifier_result"), dict):
+        rewards = tr["verifier_result"].get("rewards") or {}
+        if isinstance(rewards, dict):
+            reward = rewards.get("reward")
+            if reward is None and rewards:
+                first_v = next(iter(rewards.values()))
+                if isinstance(first_v, (int, float)) and not isinstance(first_v, bool):
+                    reward = first_v
+    if reward is not None and not isinstance(reward, bool):
+        return float(reward) >= 1.0
+    return tr.get("passed") is True or tr.get("status") == "pass"
+
+
 def _normalize_harbor_result(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8"))
-    trials = data.get("trials") or data.get("results") or []
-    passed = 0
-    total = 0
-    for tr in trials:
-        if not isinstance(tr, dict):
-            continue
-        total += 1
-        reward = tr.get("reward")
-        if reward is None and isinstance(tr.get("verifier_result"), dict):
-            rewards = tr["verifier_result"].get("rewards") or {}
-            reward = rewards.get("reward")
-        if reward is not None and float(reward) >= 1.0:
-            passed += 1
-        elif tr.get("passed") is True or tr.get("status") == "pass":
-            passed += 1
-    score = round(100.0 * passed / total, 2) if total > 0 else None
-    return {
-        "source_format": "harbor",
-        "path": str(path),
-        "benchmark": data.get("dataset") or path.parent.name,
-        "n_trials": total,
-        "passed": passed,
-        "pass_at_1_pct": score,
-    }
+    if not isinstance(data, dict):
+        raise ValueError(f"Unrecognized Harbor result JSON in {path}: root must be object")
+
+    # 1. Real Harbor JobResult (`stats.evals.<key>`)
+    stats = data.get("stats")
+    if isinstance(stats, dict) and isinstance(stats.get("evals"), dict):
+        evals = stats["evals"]
+        total = 0
+        errors = 0
+        passed = 0
+        pass_rate: float | None = None
+        eval_names = list(evals.keys())
+        trial_results = data.get("trial_results")
+        if isinstance(trial_results, list) and trial_results:
+            for tr in trial_results:
+                if isinstance(tr, dict):
+                    total += 1
+                    if tr.get("exception_info"):
+                        errors += 1
+                    if _trial_passed(tr):
+                        passed += 1
+            pass_rate = round(100.0 * passed / total, 2) if total > 0 else None
+        else:
+            weighted_pass = 0.0
+            for ds_stats in evals.values():
+                if not isinstance(ds_stats, dict):
+                    continue
+                nt = int(ds_stats.get("n_trials") or 0)
+                ne = int(ds_stats.get("n_errors") or 0)
+                total += nt
+                errors += ne
+                rate_val: float | None = None
+                pak = ds_stats.get("pass_at_k")
+                if isinstance(pak, dict) and ("1" in pak or 1 in pak):
+                    raw_p = pak.get("1", pak.get(1))
+                    if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool):
+                        rate_val = float(raw_p)
+                if rate_val is None and isinstance(ds_stats.get("metrics"), list):
+                    for m in ds_stats["metrics"]:
+                        if isinstance(m, dict):
+                            for mk in ("mean", "accuracy", "reward", "pass_at_1"):
+                                if isinstance(m.get(mk), (int, float)) and not isinstance(m.get(mk), bool):
+                                    rate_val = float(m[mk])
+                                    break
+                            if rate_val is not None:
+                                break
+                if rate_val is not None and nt > 0:
+                    weighted_pass += rate_val * nt
+            if total > 0:
+                passed = int(round(weighted_pass))
+                pass_rate = round(100.0 * weighted_pass / total, 2)
+        return {
+            "source_format": "harbor_job",
+            "path": str(path),
+            "benchmark": data.get("dataset") or (eval_names[0] if len(eval_names) == 1 else path.parent.name),
+            "n_trials": total,
+            "n_errors": errors,
+            "passed": passed,
+            "pass_at_1_pct": pass_rate,
+        }
+
+    # 2. Single Harbor TrialResult (`verifier_result` or `exception_info`)
+    if isinstance(data.get("verifier_result"), dict) or "exception_info" in data:
+        ok = _trial_passed(data)
+        return {
+            "source_format": "harbor_trial",
+            "path": str(path),
+            "benchmark": data.get("source") or data.get("dataset") or path.parent.name,
+            "n_trials": 1,
+            "n_errors": 1 if data.get("exception_info") else 0,
+            "passed": 1 if ok else 0,
+            "pass_at_1_pct": 100.0 if ok else 0.0,
+        }
+
+    # 3. Legacy flat list format (`trials` or `results`)
+    trials = data.get("trials") or data.get("results")
+    if isinstance(trials, list):
+        passed = 0
+        total = 0
+        for tr in trials:
+            if not isinstance(tr, dict):
+                continue
+            total += 1
+            if _trial_passed(tr):
+                passed += 1
+        score = round(100.0 * passed / total, 2) if total > 0 else None
+        return {
+            "source_format": "harbor",
+            "path": str(path),
+            "benchmark": data.get("dataset") or path.parent.name,
+            "n_trials": total,
+            "n_errors": 0,
+            "passed": passed,
+            "pass_at_1_pct": score,
+        }
+
+    raise ValueError(f"Unrecognized Harbor result JSON schema in {path}")
 
 
 def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
@@ -559,24 +680,36 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
     panel = data.get("panel") or path.stem
     rows = data.get("rows") or []
     n = len(rows)
+    errors = sum(1 for r in rows if r.get("status") == "error")
+    invalid = sum(1 for r in rows if r.get("status") == "invalid")
     if panel.startswith("omniscience"):
+        has_judge = "judge" in data
         correct = sum(1 for r in rows if r.get("status") in ("pass", "correct"))
         wrong = sum(1 for r in rows if r.get("status") == "wrong")
         partial = sum(1 for r in rows if r.get("status") == "partial")
         abstain = sum(1 for r in rows if r.get("status") == "abstain")
-        unjudged = n - (correct + wrong + partial + abstain)
-        non_correct = wrong + partial + abstain
-        halluc = round(100.0 * wrong / non_correct, 2) if (unjudged == 0 and non_correct > 0) else (0.0 if unjudged == 0 and n > 0 else None)
+        unjudged = sum(1 for r in rows if r.get("status") == "review")
+        budget_misses = sum(1 for r in rows if r.get("status") in ("cut", "timeout", "turn_limit", "case_timeout"))
+        empty = sum(1 for r in rows if r.get("status") == "empty")
+        can_score = has_judge and unjudged == 0 and errors == 0 and n > 0
+        non_correct = n - correct
+        halluc = round(100.0 * wrong / non_correct, 2) if (can_score and non_correct > 0) else (0.0 if can_score else None)
         return {
             "source_format": "mac_bench",
             "path": str(path),
-            "benchmark": "aa-omniscience-public",
+            "benchmark": panel,
+            "judged": has_judge,
             "n_tasks": n,
+            "passed": correct,
             "unjudged": unjudged,
-            "accuracy_pct": round(100.0 * correct / n, 2) if (unjudged == 0 and n > 0) else None,
+            "errors": errors,
+            "invalid": invalid,
+            "budget_misses": budget_misses,
+            "empty": empty,
+            "accuracy_pct": round(100.0 * correct / n, 2) if can_score else None,
             "hallucination_pct": halluc,
             "non_hallucination_pct": round(100.0 - halluc, 2) if halluc is not None else None,
-            "net_score_pct": round(100.0 * (correct - wrong) / n, 2) if (unjudged == 0 and n > 0) else None,
+            "net_score_pct": round(100.0 * (correct - wrong) / n, 2) if can_score else None,
             "comparable_to_aa_v51": False,
             "note": "Public 300-question sample (10% of AA-Omniscience v1.1).",
         }
@@ -587,7 +720,9 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
         "benchmark": panel,
         "n_tasks": n,
         "passed": passed,
-        "pass_at_1_pct": round(100.0 * passed / n, 2) if n > 0 else None,
+        "errors": errors,
+        "invalid": invalid,
+        "pass_at_1_pct": round(100.0 * passed / n, 2) if (n > 0 and errors == 0) else None,
     }
 
 
@@ -596,16 +731,40 @@ def normalize_results(paths: list[Path]) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     for p in paths:
         data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected JSON object in {p}")
         schema_str = str(data.get("schema") or data.get("version") or "")
         if schema_str.startswith("openllms-mac/"):
             entries.append(_normalize_mac_bench_result(p))
         else:
             entries.append(_normalize_harbor_result(p))
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for e in entries:
+        grouped.setdefault(str(e["benchmark"]), []).append(e)
+    pooled: dict[str, dict[str, Any]] = {}
+    for bname, items in grouped.items():
+        tot_n = sum(int(x.get("n_tasks", x.get("n_trials", 0)) or 0) for x in items)
+        tot_pass = sum(int(x.get("passed", 0) or 0) for x in items)
+        tot_err = sum(int(x.get("errors", x.get("n_errors", 0)) or 0) for x in items)
+        rates = [
+            float(x["pass_at_1_pct"]) if x.get("pass_at_1_pct") is not None else float(x["accuracy_pct"])
+            for x in items
+            if x.get("pass_at_1_pct") is not None or x.get("accuracy_pct") is not None
+        ]
+        pooled[bname] = {
+            "n_runs": len(items),
+            "total_items": tot_n,
+            "total_passed": tot_pass,
+            "total_errors": tot_err,
+            "pooled_pct": round(100.0 * tot_pass / tot_n, 2) if (tot_n > 0 and tot_err == 0 and len(rates) == len(items)) else None,
+            "mean_run_pct": round(sum(rates) / len(rates), 2) if (rates and len(rates) == len(items)) else None,
+        }
     return {
         "schema": SCHEMA_SUMMARY,
         "official_aa_v51_index": None,
         "official_aa_v51_index_note": "Not computed: AA Intelligence Index v5.1 includes 45% private/held-out benchmark weight.",
         "results": entries,
+        "pooled_by_benchmark": pooled,
     }
 
 
@@ -628,6 +787,10 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--concurrency", type=int, default=4)
     p_plan.add_argument("--judge-url", default="")
     p_plan.add_argument("--judge-model", default="")
+    p_plan.add_argument("--pack", default="")
+    p_plan.add_argument("--engine", default="local-openai")
+    p_plan.add_argument("--base-revision", default="unknown")
+    p_plan.add_argument("--settings", default="default")
     p_plan.add_argument("--cache", default="results/quant-cache")
     p_plan.add_argument("--out", default="", help="Optional JSON output path")
 
@@ -651,11 +814,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         pub_w = sum(r["weight_pct"] for r in AA_V51_MATRIX if r["availability"] == "public")
         part_w = sum(r["weight_pct"] for r in AA_V51_MATRIX if r["availability"] == "partial_public")
-        gated_w = sum(r["weight_pct"] for r in AA_V51_MATRIX if r["availability"] == "gated_public")
+        gated_w = sum(r["weight_pct"] for r in AA_V51_MATRIX if r["availability"] in ("gated_public", "public_with_private_judge"))
         priv_w = sum(r["weight_pct"] for r in AA_V51_MATRIX if r["availability"] == "private")
         print(
             f"\nSummary: {pub_w}% full public, {part_w}% partial public (300/3000 sample), "
-            f"{gated_w}% gated public, {priv_w}% private -> official AA Intelligence Index v5.1 cannot be reproduced locally."
+            f"{gated_w}% gated/private-judge, {priv_w}% private -> official AA Intelligence Index v5.1 cannot be reproduced locally."
         )
         return 0
 
@@ -688,6 +851,10 @@ def main(argv: list[str] | None = None) -> int:
             judge_url=args.judge_url,
             judge_model=args.judge_model,
             cache_dir=args.cache,
+            pack=args.pack,
+            engine=args.engine,
+            base_revision=args.base_revision,
+            settings=args.settings,
         )
         rendered = json.dumps(plan, indent=2) + "\n"
         if args.out:
