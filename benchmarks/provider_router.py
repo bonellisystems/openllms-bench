@@ -22,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +58,7 @@ DEFAULT_API_KEY_ENVS: dict[str, tuple[str, ...]] = {
     "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "xai": ("XAI_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
-    "openai-compat": ("OPENLLMS_API_KEY", "OPENAI_API_KEY"),
+    "openai-compat": ("OPENLLMS_API_KEY",),
     "local": ("OPENLLMS_API_KEY",),
 }
 
@@ -121,16 +122,20 @@ def transport_for(provider: str, auth_mode: str = "") -> str:
 
 
 def normalize_v1_url(url: str) -> str:
-    u = (url or "").strip().rstrip("/")
-    for suffix in ("/chat/completions", "/messages"):
-        if u.endswith(suffix):
-            u = u[: -len(suffix)]
-            break
-    if not u:
+    raw = (url or "").strip()
+    if not raw:
         return ""
-    if u.endswith("/v1") or u.endswith("/v1beta/openai") or u.endswith("/endpoints/openapi"):
-        return u
-    return u + "/v1"
+    parts = urllib.parse.urlsplit(raw)
+    path = parts.path.rstrip("/")
+    for suffix in ("/chat/completions", "/messages"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)]
+            break
+    if not path:
+        path = "/v1"
+    elif not (path.endswith("/v1") or path.endswith("/v1beta/openai") or path.endswith("/endpoints/openapi")):
+        path += "/v1"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
 def _fetch_token_via_cmd(token_cmd: str, timeout_s: int = 20) -> str:
@@ -148,8 +153,9 @@ def _fetch_token_via_cmd(token_cmd: str, timeout_s: int = 20) -> str:
         check=False,
     )
     if proc.returncode != 0:
-        err = redact_secrets((proc.stderr or proc.stdout or "").strip()[:240])
-        raise RuntimeError(f"Token command failed (rc={proc.returncode}): {err}")
+        # Never echo token-helper stdout into errors (could contain an opaque credential).
+        err = redact_secrets((proc.stderr or "").strip())[:240]
+        raise RuntimeError(f"Token command failed (rc={proc.returncode}): {err or 'no stderr'}")
     tok = (proc.stdout or "").strip().splitlines()
     if not tok or not tok[0].strip():
         raise RuntimeError("Token command returned empty stdout")
@@ -160,8 +166,9 @@ def find_cli_binary(name: str, override_path: str = "") -> str | None:
     """Locate an official CLI binary across process PATH, live Windows Registry PATH, and standard dirs."""
     if override_path:
         expanded = os.path.expandvars(os.path.expanduser(override_path.strip()))
-        if Path(expanded).is_file():
-            return str(Path(expanded))
+        p_exp = Path(expanded)
+        if p_exp.is_file():
+            return str(p_exp.resolve())
         found_ov = shutil.which(expanded)
         if found_ov:
             return found_ov
@@ -275,22 +282,31 @@ def resolve_api_key(
                 return env_val
         if api_key and api_key != "local":
             return api_key
-        return os.environ.get("OPENLLMS_API_KEY", "").strip() or "local"
+        # Explicitly unauthenticated mode never reads ambient OPENLLMS_API_KEY.
+        return "local"
     if api_key and api_key not in ("", "local"):
         return api_key
     if am == "oauth_adc":
-        if p == "google":
-            return _fetch_google_adc_token()
         if token_cmd:
             return _fetch_token_via_cmd(token_cmd)
-        raise ValueError(f"auth_mode='oauth_adc' is only built-in for provider='google' (or supply --token-cmd)")
+        if api_key_env:
+            env_val = os.environ.get(api_key_env, "").strip()
+            if not env_val:
+                raise ValueError(f"Environment variable {api_key_env!r} is not set for auth_mode='oauth_adc'")
+            return env_val
+        if p == "google":
+            return _fetch_google_adc_token()
+        raise ValueError("auth_mode='oauth_adc' is only built-in for provider='google' (or supply --token-cmd)")
     if am == "bearer_oauth":
-        if api_key_env and os.environ.get(api_key_env):
-            return os.environ[api_key_env].strip()
+        if api_key_env:
+            env_val = os.environ.get(api_key_env, "").strip()
+            if not env_val:
+                raise ValueError(f"Environment variable {api_key_env!r} is not set for auth_mode='bearer_oauth'")
+            return env_val
         if token_cmd:
             return _fetch_token_via_cmd(token_cmd)
         for env_name in DEFAULT_API_KEY_ENVS.get(p, ()):
-            if os.environ.get(env_name):
+            if os.environ.get(env_name, "").strip():
                 return os.environ[env_name].strip()
         raise ValueError(
             f"Missing OAuth bearer token for provider={p!r}: set --api-key-env or supply --token-cmd"
@@ -438,7 +454,8 @@ def resolve_inspect_target(
     if p == "local":
         if not url:
             raise ValueError("--url is required for provider='local'")
-        key = resolve_api_key(p, api_key=api_key, api_key_env=api_key_env, auth_mode="none" if not api_key_env and (not api_key or api_key == "local") else am, token_cmd=token_cmd)
+        eff_am = am if (token_cmd or api_key_env or am in ("bearer_oauth", "oauth_adc") or (api_key and api_key != "local")) else "none"
+        key = resolve_api_key(p, api_key=api_key, api_key_env=api_key_env, auth_mode=eff_am, token_cmd=token_cmd)
         return {
             "model_spec": f"openai-api/local/{model}",
             "base_url": normalize_v1_url(url),

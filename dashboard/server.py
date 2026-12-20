@@ -174,7 +174,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             return
 
         def _send_json(self, code: int, obj: Any) -> None:
-            raw = json.dumps(obj).encode("utf-8")
+            raw = json.dumps(obj, allow_nan=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
@@ -228,12 +228,12 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                     pass
 
             orch.subscribe(_cb)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
             try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
                 hello = json.dumps({"kind": "hello", "locks": orch.locks.snapshot()})
                 self.wfile.write(f"data: {hello}\n\n".encode("utf-8"))
                 self.wfile.flush()
@@ -291,7 +291,12 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 except ValueError:
                     self._send_json(400, {"detail": "Invalid limit"})
                     return
-                self._send_json(200, {"runs": store.list_runs(status=status, limit=limit), "locks": orch.locks.snapshot()})
+                runs = store.list_runs(status=status, limit=limit)
+                if not status:
+                    seen_ids = {r["id"] for r in runs}
+                    active = [r for r in store.list_active_runs() if r["id"] not in seen_ids]
+                    runs = active + runs
+                self._send_json(200, {"runs": runs, "locks": orch.locks.snapshot()})
                 return
 
             if path == "/api/leaderboard":
@@ -602,6 +607,8 @@ class DashboardServerHandle:
 
     def start(self) -> str:
         self._server = _DashboardHTTPServer((self.host, self.port), _make_handler(self._state))
+        # Reconcile/dispatch ONLY after socket bind succeeds so a duplicate instance cannot clobber live runs!
+        self.orchestrator.start()
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self.base_url
@@ -615,6 +622,8 @@ class DashboardServerHandle:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+        # Drain/terminate active orchestrator workers BEFORE closing SQLite!
+        self.orchestrator.shutdown()
         self.store.close()
 
     def __enter__(self) -> str:

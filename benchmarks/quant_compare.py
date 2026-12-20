@@ -113,7 +113,17 @@ async def run(items, args, *, classify=outcome, on_progress=None):
               "settings": args.settings, "concurrency": args.concurrency, "timeout_s": args.timeout,
               "request": payload}
     limit = asyncio.Semaphore(args.concurrency)
-    api_key = getattr(args, "api_key", None) or os.environ.get(getattr(args, "api_key_env", "") or "OPENLLMS_API_KEY", "local")
+    am = getattr(args, "auth_mode", "") or ("none" if getattr(args, "provider", "local") == "local" else "api_key")
+    explicit_key = getattr(args, "api_key", None)
+    key_env = getattr(args, "api_key_env", "")
+    if explicit_key and explicit_key != "local":
+        api_key = explicit_key
+    elif key_env:
+        api_key = os.environ.get(key_env, "") or "local"
+    elif am != "none":
+        api_key = os.environ.get("OPENLLMS_API_KEY", "") or "local"
+    else:
+        api_key = "local"
     headers = {"Authorization": "Bearer " + api_key}
     limits = httpx.Limits(max_connections=args.concurrency, max_keepalive_connections=args.concurrency)
     done_count = 0
@@ -398,21 +408,25 @@ def main():
         write(args.out, result)
         validate_run(result)
         s = summary(result)
+        has_err = any(r["status"] == "error" for r in result["rows"])
+        all_to = bool(result["rows"]) and all(r["status"] == "timeout" for r in result["rows"])
+        fatal = has_err or all_to
+        err_cnt = s["outcomes"].get("error", 0) + s["outcomes"].get("timeout", 0)
         if emitter is not None:
             emitter.emit(
                 args.panel,
-                status="done",
+                status="failed" if fatal else "done",
                 pillar=args.panel,
                 completed=s["attempts"],
                 total=s["attempts"],
-                score_pct=(100.0 * s["solved"] / s["attempts"]) if "solved" in s and s["attempts"] else None,
+                score_pct=(100.0 * s["solved"] / s["attempts"]) if (not fatal and "solved" in s and s["attempts"]) else None,
                 tps=s.get("wall_output_tps"),
-                errors=s["outcomes"].get("error", 0),
+                errors=err_cnt,
             )
         print(json.dumps(s, indent=2))
-        if any(r["status"] == "error" for r in result["rows"]):
+        if has_err:
             parser.error(f"Infrastructure or response errors saved in {args.out}")
-        if all(r["status"] == "timeout" for r in result["rows"]):
+        if all_to:
             parser.error(f"All requests timed out. Inspect {args.out}")
     else:
         ref, cand = read(args.reference), read(args.candidate)

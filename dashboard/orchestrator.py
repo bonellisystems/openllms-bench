@@ -120,7 +120,8 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
     "tier1_fast_quant": {
         "label": "Tier 1 · Fast Quant Gate",
-        "description": "IQ Fast (HE, BFCL, BBEH, LiveBench) + Paired Screen (64) + IFBench (300) + Tool Audit",
+        "description": "IQ Fast (HE, BFCL-64, BBEH-115, LiveBench-100) + Paired Screen (64) + IFBench (300) + Tool Audit",
+        "iq_tier": "fast",
         "stages": ["iq_humaneval", "iq_bfcl", "iq_bbeh", "iq_livebench", "quant_screen", "ifbench_all", "tool_audit"],
     },
     "tier2_iq_v2": {
@@ -224,10 +225,19 @@ class RigLockManager:
 
     def acquire(self, rig: dict[str, Any], run_id: str) -> bool:
         with self._lock:
-            if not self._can_acquire_unlocked(rig):
+            if run_id in self._target_runs.get(rig["id"], set()) or run_id in self._node_owners.values():
                 return False
-            for n in self._required_nodes(rig):
-                self._node_owners[n] = run_id
+            nodes = self._required_nodes(rig)
+            if nodes:
+                if not all(n not in self._node_owners for n in nodes):
+                    return False
+                for n in nodes:
+                    self._node_owners[n] = run_id
+            else:
+                active = len(self._target_runs.get(rig["id"], set()))
+                cap = int(rig.get("max_concurrent_runs") or (1 if rig.get("kind") == "cli_headless" else 2))
+                if active >= cap:
+                    return False
             self._target_runs.setdefault(rig["id"], set()).add(run_id)
             return True
 
@@ -294,10 +304,11 @@ def _build_iq_command(
     token_cmd = str(opts.get("token_cmd") or rig.get("token_cmd") or "")
     cli_path = str(opts.get("cli_path") or rig.get("cli_path") or "")
 
-    is_full_t2 = set(_ALL_IQ_KEYS).issubset(set(iq_stages)) and not opts.get("_iq_fast_tier")
-    tier = "fast" if opts.get("_iq_fast_tier") else "2"
+    is_fast_opt = bool(opts.get("_iq_fast_tier") or opts.get("iq_tier") == "fast")
+    is_full_t2 = set(_ALL_IQ_KEYS).issubset(set(iq_stages)) and not is_fast_opt
+    tier = "fast" if is_fast_opt else "2"
     only_tokens: list[str] = []
-    if not is_full_t2 and not (opts.get("_iq_fast_tier") and set(iq_stages) == {"iq_humaneval", "iq_bfcl", "iq_bbeh", "iq_livebench"}):
+    if not is_full_t2 and not (is_fast_opt and set(iq_stages) == {"iq_humaneval", "iq_bfcl", "iq_bbeh", "iq_livebench"}):
         for st in iq_stages:
             for tok in _IQ_INDIVIDUAL[st][2].split(","):
                 if tok and tok not in only_tokens:
@@ -608,26 +619,67 @@ def _terminate_proc(proc: subprocess.Popen[str]) -> None:
         if os.name == "nt":
             try:
                 subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5, check=False)
-            except Exception:
-                proc.terminate()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             try:
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                pass
         else:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
-                return
+                pass
             try:
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                pass
+            # Always force-kill remaining POSIX group members even if the leader exited first.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
     except Exception:
         pass
+
+
+_IQ_PILLAR_TO_STAGE: dict[str, str] = {
+    "humaneval_rush": "iq_humaneval",
+    "apps_competition": "iq_apps",
+    "aime2025": "iq_aime",
+    "aime2026": "iq_aime",
+    "gpqa_diamond": "iq_gpqa",
+    "mmlu_pro": "iq_mmlu_pro",
+    "bfcl_v3": "iq_bfcl",
+    "bfcl_smoke": "iq_bfcl",
+    "ifeval": "iq_ifeval",
+    "bbeh_extra_hard": "iq_bbeh",
+    "livebench": "iq_livebench",
+    "musr_murder_mysteries": "iq_musr",
+    "musr_object_placements": "iq_musr",
+    "musr_team_allocation": "iq_musr",
+}
+
+
+def _sanitize_progress_event(ev: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in ev.items():
+        if k == "message" and v is not None:
+            out[k] = redact_secrets(str(v))
+        elif isinstance(v, str):
+            out[k] = redact_secrets(v)
+        else:
+            out[k] = v
+    return out
 
 
 StageExecutor = Callable[[str, dict[str, Any], dict[str, Any], Path, Path, threading.Event, Callable[[dict[str, Any]], None]], tuple[int, str, str]]
@@ -646,17 +698,44 @@ class Orchestrator:
     ) -> None:
         self.registry = registry
         self.store = store
-        self.runs_root = Path(runs_root or DEFAULT_RUNS_ROOT)
+        self.runs_root = Path(runs_root or DEFAULT_RUNS_ROOT).resolve()
         self.runs_root.mkdir(parents=True, exist_ok=True)
         self.locks = RigLockManager(registry)
         self._stage_executor = stage_executor
         self._state_lock = threading.Lock()
+        self._dispatch_lock = threading.Lock()
+        self._shutting_down = False
+        self._started = False
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_procs: dict[str, subprocess.Popen[str]] = {}
         self._workers: dict[str, threading.Thread] = {}
         self._subscribers: list[Callable[[dict[str, Any]], None]] = []
+
+    def start(self) -> None:
+        """Reconcile orphaned jobs & start dispatching queued runs (call only AFTER binding listener!)."""
+        with self._state_lock:
+            if self._started:
+                return
+            self._started = True
+            self._shutting_down = False
         self.store.reconcile_orphaned_runs()
         self.dispatch_pending()
+
+    def shutdown(self, timeout_s: float = 10.0) -> None:
+        """Disable dispatch, cancel active workers, terminate subprocesses, and join threads before DB close."""
+        with self._state_lock:
+            self._shutting_down = True
+            evs = list(self._cancel_events.values())
+            procs = list(self._active_procs.values())
+            workers = list(self._workers.values())
+        for ev in evs:
+            ev.set()
+        for proc in procs:
+            _terminate_proc(proc)
+        deadline = time.monotonic() + timeout_s
+        for w in workers:
+            rem = max(0.1, deadline - time.monotonic())
+            w.join(timeout=rem)
 
     def subscribe(self, cb: Callable[[dict[str, Any]], None]) -> None:
         with self._state_lock:
@@ -703,10 +782,34 @@ class Orchestrator:
             raise ValueError(f"Unknown stage(s): {unknown}")
 
         provider = str(spec.get("provider") or rig.get("provider") or "local")
-        if is_cli_provider(provider) or (rig.get("kind") == "cloud_api" and not (opts.get("url") or rig.get("base_url"))):
+        eff_url = str(opts.get("url") or rig.get("base_url") or "").strip()
+        if is_cli_provider(provider) or (rig.get("kind") == "cloud_api" and not eff_url) or (rig.get("kind") == "local_rig" and not eff_url):
             bad_local = [s for s in stages if STAGES[s].get("local_only")]
             if bad_local:
-                raise ValueError(f"Stage(s) {bad_local} require a local HTTP /v1 server and cannot run on {rig_id!r} ({provider})")
+                raise ValueError(f"Stage(s) {bad_local} require a usable HTTP /v1 URL and cannot run on {rig_id!r} ({provider})")
+
+        # Validate numeric launch options up front before persisting or acquiring locks.
+        if opts.get("concurrency") not in (None, ""):
+            try:
+                c_val = int(opts["concurrency"])
+            except (ValueError, TypeError) as exc:
+                raise ValueError("options.concurrency must be an integer >= 1") from exc
+            if c_val < 1:
+                raise ValueError("options.concurrency must be >= 1")
+            opts["concurrency"] = c_val
+        if opts.get("temperature") not in (None, ""):
+            import math as _math
+            try:
+                t_val = float(opts["temperature"])
+            except (ValueError, TypeError) as exc:
+                raise ValueError("options.temperature must be a finite number") from exc
+            if not _math.isfinite(t_val):
+                raise ValueError("options.temperature must be finite")
+            opts["temperature"] = t_val
+        if preset in PRESETS and PRESETS[preset].get("iq_tier") and "iq_tier" not in opts:
+            preset_stages = list(PRESETS[preset].get("stages") or [])
+            if not spec.get("stages") or set(stages) == set(preset_stages):
+                opts["iq_tier"] = PRESETS[preset]["iq_tier"]
 
         auth_mode = str(spec.get("auth_mode") or rig.get("auth_mode") or default_auth_mode_for(provider))
         if rig.get("base_url") and not opts.get("url"):
@@ -783,25 +886,40 @@ class Orchestrator:
 
     def dispatch_pending(self) -> list[str]:
         dispatched: list[str] = []
-        queued = self.store.list_runs(status="queued", limit=100)
-        for rec in reversed(queued):
-            rid = rec["rig_id"]
-            rig = self.registry.get_rig(rid)
-            if not rig:
-                self.store.update_run(rec["id"], status="failed", error=f"Rig {rid!r} removed", finished_at=utc_now())
-                continue
-            if not self.locks.acquire(rig, rec["id"]):
-                continue
-            cancel_ev = threading.Event()
-            with self._state_lock:
-                self._cancel_events[rec["id"]] = cancel_ev
-            self.store.update_run(rec["id"], status="running", started_at=utc_now())
-            t = threading.Thread(target=self._run_worker, args=(rec["id"], rig, cancel_ev), daemon=True)
-            with self._state_lock:
-                self._workers[rec["id"]] = t
-            t.start()
-            dispatched.append(rec["id"])
-            self._broadcast("locks_updated", self.locks.snapshot(), run_id=rec["id"])
+        with self._dispatch_lock:
+            if self._shutting_down:
+                return []
+            queued = self.store.list_queued_runs_fifo(limit=500)
+            for rec in queued:
+                if self._shutting_down:
+                    break
+                rid = rec["rig_id"]
+                rig = self.registry.get_rig(rid)
+                if not rig:
+                    self.store.update_run(rec["id"], status="failed", error=f"Rig {rid!r} removed", finished_at=utc_now())
+                    continue
+                if not self.locks.acquire(rig, rec["id"]):
+                    continue
+                if not self.store.claim_queued_run(rec["id"], utc_now()):
+                    self.locks.release(rig["id"], rec["id"])
+                    continue
+                cancel_ev = threading.Event()
+                with self._state_lock:
+                    self._cancel_events[rec["id"]] = cancel_ev
+                t = threading.Thread(target=self._run_worker, args=(rec["id"], rig, cancel_ev), daemon=True)
+                with self._state_lock:
+                    self._workers[rec["id"]] = t
+                try:
+                    t.start()
+                except Exception as exc:
+                    with self._state_lock:
+                        self._workers.pop(rec["id"], None)
+                        self._cancel_events.pop(rec["id"], None)
+                    self.locks.release(rig["id"], rec["id"])
+                    self.store.update_run(rec["id"], status="failed", error=redact_secrets(str(exc)), finished_at=utc_now())
+                    continue
+                dispatched.append(rec["id"])
+                self._broadcast("locks_updated", self.locks.snapshot(), run_id=rec["id"])
         return dispatched
 
     def cancel_run(self, run_id: str) -> dict[str, Any] | None:
@@ -809,9 +927,12 @@ class Orchestrator:
         if not rec:
             return None
         if rec["status"] == "queued":
-            updated = self.store.update_run(run_id, status="cancelled", finished_at=utc_now(), error="Cancelled while queued")
-            self._broadcast("run_cancelled", {"status": "cancelled"}, run_id=run_id)
-            return updated
+            if self.store.cancel_queued_run(run_id, utc_now()):
+                self._broadcast("run_cancelled", {"status": "cancelled"}, run_id=run_id)
+                return self.store.get_run(run_id)
+            rec = self.store.get_run(run_id)
+            if not rec:
+                return None
         if rec["status"] in ("running", "scoring"):
             with self._state_lock:
                 ev = self._cancel_events.get(run_id)
@@ -823,16 +944,23 @@ class Orchestrator:
             return self.store.get_run(run_id)
         return rec
 
-    def _build_child_env(self, rec: dict[str, Any], rig: dict[str, Any], *, override_env_name: str = "") -> dict[str, str]:
+    def _build_child_env(
+        self,
+        rec: dict[str, Any],
+        rig: dict[str, Any],
+        *,
+        override_provider: str = "",
+        override_env_name: str = "",
+    ) -> dict[str, str]:
         child_env = os.environ.copy()
-        provider = rec["provider"]
+        provider = override_provider or rec["provider"]
         if provider in ("local", "openai-compat"):
-            # Scrub unrelated cloud provider keys so local LAN rigs never inherit real API secrets!
-            for secret_var in _CLOUD_SECRET_ENV_VARS:
-                if secret_var != override_env_name:
-                    child_env.pop(secret_var, None)
+            # Resolve explicit credential BEFORE scrubbing cloud-named env vars.
             env_name = override_env_name or str((rec.get("options") or {}).get("api_key_env") or rig.get("api_key_env") or "")
-            tok = os.environ.get(env_name, "") if env_name else ""
+            tok = os.environ.get(env_name, "") if env_name else (os.environ.get("OPENLLMS_API_KEY", "") if rec["auth_mode"] != "none" else "")
+            for secret_var in _CLOUD_SECRET_ENV_VARS:
+                if secret_var != override_env_name and secret_var != env_name:
+                    child_env.pop(secret_var, None)
             if tok:
                 child_env["OPENLLMS_API_KEY"] = tok
             else:
@@ -851,8 +979,11 @@ class Orchestrator:
         on_event: Callable[[dict[str, Any]], None],
         *,
         stage_label: str,
+        override_provider: str = "",
         override_env_name: str = "",
     ) -> tuple[int, str, str]:
+        proc: subprocess.Popen[str] | None = None
+        offset = progress_file.stat().st_size if progress_file.is_file() else 0
         with log_path.open("a", encoding="utf-8") as log_fh:
             log_fh.write(f"$ {redact_secrets(' '.join(cmd))}\n")
             log_fh.flush()
@@ -861,26 +992,27 @@ class Orchestrator:
                 "stdout": log_fh,
                 "stderr": subprocess.STDOUT,
                 "text": True,
-                "env": self._build_child_env(rec, rig, override_env_name=override_env_name),
+                "env": self._build_child_env(rec, rig, override_provider=override_provider, override_env_name=override_env_name),
             }
             if os.name != "nt":
                 popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(cmd, **popen_kwargs)
-            self.store.update_run(rec["id"], pid=proc.pid)
-            with self._state_lock:
-                self._active_procs[rec["id"]] = proc
-            offset = progress_file.stat().st_size if progress_file.is_file() else 0
             try:
+                with self._state_lock:
+                    self._active_procs[rec["id"]] = proc
+                self.store.update_run(rec["id"], pid=proc.pid)
                 while proc.poll() is None:
                     if cancel_ev.is_set():
                         _terminate_proc(proc)
                         return -1, artifact_path, "Cancelled by user"
                     offset = self._drain_progress_file(progress_file, offset, on_event)
                     time.sleep(0.4)
-                offset = self._drain_progress_file(progress_file, offset, on_event)
-                rc = proc.returncode or 0
+                offset = self._drain_progress_file(progress_file, offset, on_event, allow_eof=True)
+                rc = proc.returncode if proc.returncode is not None else 0
                 return rc, artifact_path, ("" if rc == 0 else f"Stage {stage_label} exited with code {rc}")
             finally:
+                if proc.poll() is None:
+                    _terminate_proc(proc)
                 with self._state_lock:
                     self._active_procs.pop(rec["id"], None)
 
@@ -894,61 +1026,77 @@ class Orchestrator:
         cancel_ev: threading.Event,
         on_event: Callable[[dict[str, Any]], None],
     ) -> tuple[int, str, str]:
-        cmd, artifact_path = build_stage_command(stage, rec, rig, run_dir, progress_file)
+        stage_pf = run_dir / f"progress_{stage}.jsonl"
+        cmd, artifact_path = build_stage_command(stage, rec, rig, run_dir, stage_pf)
         rc, art_path, err_msg = self._run_subprocess_cmd(
-            cmd, artifact_path, rec, rig, run_dir / f"{stage}.log", progress_file, cancel_ev, on_event, stage_label=stage
+            cmd, artifact_path, rec, rig, run_dir / f"{stage}.log", stage_pf, cancel_ev, on_event, stage_label=stage
         )
         if rc == 0 and stage == "omniscience_all":
             opts = rec.get("options") or {}
-            if opts.get("judge_model") and (opts.get("judge_url") or opts.get("judge_provider", "local") != "local"):
+            j_model = str(opts.get("judge_model") or "").strip()
+            j_url = str(opts.get("judge_url") or "").strip()
+            j_prov = str(opts.get("judge_provider") or "").strip() or ("openai-compat" if j_url else "local")
+            if j_model and (j_url or j_prov != "local"):
                 judged_dir = run_dir / "mac_omniscience_judged"
-                j_env = str(opts.get("judge_api_key_env") or "")
+                j_env = str(opts.get("judge_api_key_env") or "").strip()
                 jcmd = [
                     resolve_python_for(stage),
                     str(BENCH_DIR / "mac_bench.py"),
                     "judge",
                     art_path,
-                    "--judge-model", str(opts["judge_model"]),
+                    "--judge-model", j_model,
                     "--judge-revision", str(opts.get("judge_revision") or "v1"),
-                    "--provider", str(opts.get("judge_provider") or "local"),
+                    "--provider", j_prov,
                     "--out", str(judged_dir),
                 ]
-                if opts.get("judge_url"):
-                    jcmd.extend(["--url", str(opts["judge_url"])])
+                if j_url:
+                    jcmd.extend(["--url", j_url])
                 if j_env:
                     jcmd.extend(["--api-key-env", j_env])
+                j_pf = run_dir / "progress_omniscience_judge.jsonl"
                 jrc, _, jerr = self._run_subprocess_cmd(
                     jcmd,
                     str(judged_dir / "omniscience-all.json"),
                     rec,
                     rig,
                     run_dir / "omniscience_judge.log",
-                    progress_file,
+                    j_pf,
                     cancel_ev,
                     on_event,
                     stage_label="omniscience_judge",
+                    override_provider=j_prov,
                     override_env_name=j_env,
                 )
                 if jrc != 0:
                     return jrc, art_path, jerr or f"Judge exited {jrc}"
-                if (judged_dir / "omniscience-all.json").is_file():
-                    art_path = str(judged_dir / "omniscience-all.json")
+                judged_file = judged_dir / "omniscience-all.json"
+                if not judged_file.is_file():
+                    return 1, art_path, "Judge exited 0 without producing judged omniscience-all.json"
+                art_path = str(judged_file)
         return rc, art_path, err_msg
 
     @staticmethod
-    def _drain_progress_file(path: Path, offset: int, on_event: Callable[[dict[str, Any]], None]) -> int:
+    def _drain_progress_file(path: Path, offset: int, on_event: Callable[[dict[str, Any]], None], *, allow_eof: bool = False) -> int:
         if not path.is_file():
             return offset
         try:
+            cur_sz = path.stat().st_size
+            if cur_sz < offset:
+                offset = 0
             with path.open("rb") as fh:
                 fh.seek(offset)
                 data = fh.read()
             if not data:
                 return offset
-            last_nl = data.rfind(b"\n")
-            if last_nl == -1:
-                return offset
-            complete = data[: last_nl + 1].decode("utf-8", errors="replace")
+            if allow_eof:
+                complete = data.decode("utf-8", errors="replace")
+                new_off = offset + len(data)
+            else:
+                last_nl = data.rfind(b"\n")
+                if last_nl == -1:
+                    return offset
+                complete = data[: last_nl + 1].decode("utf-8", errors="replace")
+                new_off = offset + last_nl + 1
             for line in complete.splitlines():
                 s = line.strip()
                 if not s:
@@ -959,7 +1107,7 @@ class Orchestrator:
                         on_event(ev)
                 except ValueError:
                     pass
-            return offset + last_nl + 1
+            return new_off
         except OSError:
             return offset
 
@@ -999,28 +1147,48 @@ class Orchestrator:
                         continue
                     iq_coalesced_done = True
                     group_key = "iq_v2" if set(_ALL_IQ_KEYS).issubset(set(iq_stages_in_run)) else "iq_subset"
-                    total_group = sum(self._stage_expected_total(s, opts) for s in iq_stages_in_run)
                     for st in iq_stages_in_run:
                         self.store.upsert_stage(run_id, st, status="running", total=self._stage_expected_total(st, opts), message=f"Running in coalesced {group_key}")
-                    cmd, art_path = _build_iq_command(group_key, iq_stages_in_run, rec, rig, run_dir, progress_file)
+                    group_pf = run_dir / f"progress_{group_key}.jsonl"
+                    cmd, art_path = _build_iq_command(group_key, iq_stages_in_run, rec, rig, run_dir, group_pf)
 
-                    def _on_iq_ev(ev: dict[str, Any], _gk: str = group_key) -> None:
-                        self._broadcast("stage_progress", {**ev, "stage": _gk}, run_id=run_id, stage=_gk)
+                    def _on_iq_ev(ev: dict[str, Any], _gk: str = group_key, _iqs: list[str] = list(iq_stages_in_run)) -> None:
+                        clean_ev = _sanitize_progress_event(ev)
+                        pillar = str(clean_ev.get("pillar") or "")
+                        mapped = _IQ_PILLAR_TO_STAGE.get(pillar)
+                        target_st = mapped if (mapped and mapped in _iqs) else _iqs[0]
+                        try:
+                            comp = int(clean_ev.get("completed") or 0)
+                            tot = int(clean_ev.get("total") or 0)
+                            leaks_v = int(clean_ev.get("leaks") or 0)
+                            errs_v = int(clean_ev.get("errors") or 0)
+                        except (ValueError, TypeError):
+                            comp = tot = leaks_v = errs_v = 0
+                        if mapped and mapped in _iqs:
+                            self.store.upsert_stage(
+                                run_id, target_st, status="running", pillar=pillar,
+                                completed=comp, total=tot or self._stage_expected_total(target_st, opts),
+                                score_pct=clean_ev.get("score_pct") if isinstance(clean_ev.get("score_pct"), (int, float)) else None,
+                                tps=clean_ev.get("tps") if isinstance(clean_ev.get("tps"), (int, float)) else None,
+                                leaks=leaks_v, errors=errs_v, message=str(clean_ev.get("message") or ""),
+                            )
+                        self._broadcast("stage_progress", {**clean_ev, "stage": target_st}, run_id=run_id, stage=target_st)
 
                     rc, art_path, err = self._run_subprocess_cmd(
-                        cmd, art_path, rec, rig, run_dir / f"{group_key}.log", progress_file, cancel_ev, _on_iq_ev, stage_label=group_key
+                        cmd, art_path, rec, rig, run_dir / f"{group_key}.log", group_pf, cancel_ev, _on_iq_ev, stage_label=group_key
                     )
-                    if cancel_ev.is_set() or rc == -1:
+                    if cancel_ev.is_set():
                         for st in iq_stages_in_run:
                             self.store.upsert_stage(run_id, st, status="cancelled", message="Cancelled")
                         final_status = "cancelled"
                         final_error = "Cancelled by user"
                         break
-                    if rc != 0:
+                    if rc != 0 or _read_json_safe(art_path) is None:
+                        err_text = redact_secrets(err) if rc != 0 else f"Missing or invalid artifact JSON: {art_path}"
                         for st in iq_stages_in_run:
-                            self.store.upsert_stage(run_id, st, status="failed", errors=1, message=redact_secrets(err), artifact_path=art_path)
+                            self.store.upsert_stage(run_id, st, status="failed", errors=1, message=err_text, artifact_path=art_path)
                         final_status = "failed"
-                        final_error = redact_secrets(err)
+                        final_error = err_text
                         break
                     stage_artifacts[group_key] = art_path
                     for st in iq_stages_in_run:
@@ -1034,23 +1202,29 @@ class Orchestrator:
                 self._broadcast("stage_progress", {"stage": stage, "status": "running", "completed": 0, "total": default_total}, run_id=run_id, stage=stage)
 
                 def _on_ev(ev: dict[str, Any], st: str = stage, dtot: int = default_total) -> None:
+                    clean_ev = _sanitize_progress_event(ev)
+                    try:
+                        comp = int(clean_ev.get("completed") or 0)
+                        tot_raw = clean_ev.get("total")
+                        tot_val = int(tot_raw) if tot_raw not in (None, "", 0) else dtot
+                        leaks_v = int(clean_ev.get("leaks") or 0)
+                        errs_v = int(clean_ev.get("errors") or 0)
+                    except (ValueError, TypeError):
+                        return
+                    sp_v = clean_ev.get("score_pct") if isinstance(clean_ev.get("score_pct"), (int, float)) and not isinstance(clean_ev.get("score_pct"), bool) else None
+                    tps_v = clean_ev.get("tps") if isinstance(clean_ev.get("tps"), (int, float)) and not isinstance(clean_ev.get("tps"), bool) else None
+                    clean_ev.update({"stage": st, "completed": comp, "total": tot_val, "score_pct": sp_v, "tps": tps_v, "leaks": leaks_v, "errors": errs_v})
                     self.store.upsert_stage(
-                        run_id,
-                        st,
-                        status=str(ev.get("status") or "running"),
-                        pillar=str(ev.get("pillar") or ""),
-                        completed=int(ev.get("completed") or 0),
-                        total=int(ev.get("total") or dtot),
-                        score_pct=ev.get("score_pct"),
-                        tps=ev.get("tps"),
-                        leaks=int(ev.get("leaks") or 0),
-                        errors=int(ev.get("errors") or 0),
-                        message=redact_secrets(str(ev.get("message") or "")),
+                        run_id, st,
+                        status=str(clean_ev.get("status") or "running"),
+                        pillar=str(clean_ev.get("pillar") or ""),
+                        completed=comp, total=tot_val, score_pct=sp_v, tps=tps_v,
+                        leaks=leaks_v, errors=errs_v, message=str(clean_ev.get("message") or ""),
                     )
-                    self._broadcast("stage_progress", {**ev, "stage": st}, run_id=run_id, stage=st)
+                    self._broadcast("stage_progress", clean_ev, run_id=run_id, stage=st)
 
                 rc, art_path, err = executor(stage, rec, rig, run_dir, progress_file, cancel_ev, _on_ev)
-                if cancel_ev.is_set() or rc == -1:
+                if cancel_ev.is_set():
                     self.store.upsert_stage(run_id, stage, status="cancelled", message="Cancelled")
                     final_status = "cancelled"
                     final_error = "Cancelled by user"
@@ -1060,41 +1234,55 @@ class Orchestrator:
                     final_status = "failed"
                     final_error = redact_secrets(err)
                     break
+                if self._stage_executor is None and _read_json_safe(art_path) is None:
+                    err_text = f"Stage {stage} exited 0 without producing valid JSON artifact: {art_path}"
+                    self.store.upsert_stage(run_id, stage, status="failed", errors=1, message=err_text, artifact_path=art_path)
+                    final_status = "failed"
+                    final_error = err_text
+                    break
                 stage_artifacts[stage] = art_path
                 cur_row = next((s for s in (self.store.get_run(run_id) or {}).get("stage_progress", []) if s["stage"] == stage), {})
                 tot = int(cur_row.get("total") or default_total)
                 self.store.upsert_stage(
-                    run_id,
-                    stage,
-                    status="done",
-                    completed=tot,
-                    total=tot,
-                    artifact_path=art_path,
-                    message="Completed",
+                    run_id, stage, status="done", completed=tot, total=tot, artifact_path=art_path, message="Completed",
                 )
                 self._broadcast("stage_done", {"stage": stage, "status": "done", "artifact_path": art_path, "completed": tot, "total": tot}, run_id=run_id, stage=stage)
 
+            if cancel_ev.is_set() and final_status == "done":
+                final_status = "cancelled"
+                final_error = "Cancelled by user"
             rec_now = self.store.get_run(run_id)
-            if rec_now and stage_artifacts:
+            if rec_now and stage_artifacts and final_status == "done":
+                self.store.update_run(run_id, status="scoring")
                 summary = summarize_run_artifacts(rec_now, stage_artifacts)
-                self.store.update_run(run_id, summary=summary)
+                if cancel_ev.is_set():
+                    final_status = "cancelled"
+                    final_error = "Cancelled during scoring"
+                else:
+                    self.store.update_run(run_id, summary=summary)
         except Exception as exc:
             final_status = "failed"
             final_error = redact_secrets(f"{type(exc).__name__}: {exc}")
         finally:
-            self.store.update_run(
-                run_id,
-                status=final_status,
-                pid=None,
-                error=final_error,
-                finished_at=utc_now(),
-            )
+            try:
+                self.store.update_run(
+                    run_id, status=final_status, pid=None, error=final_error, finished_at=utc_now(),
+                )
+            except Exception:
+                pass
             self.locks.release(rig["id"], run_id)
             with self._state_lock:
                 self._cancel_events.pop(run_id, None)
                 self._workers.pop(run_id, None)
-            self._broadcast("run_finished", {"status": final_status, "error": final_error, "locks": self.locks.snapshot()}, run_id=run_id)
-            self.dispatch_pending()
+            try:
+                self._broadcast("run_finished", {"status": final_status, "error": final_error, "locks": self.locks.snapshot()}, run_id=run_id)
+            except Exception:
+                pass
+            if not self._shutting_down:
+                try:
+                    self.dispatch_pending()
+                except Exception:
+                    pass
 
     def import_existing_results(self, scan_dir: str | Path, *, allowed_roots: tuple[Path, ...] | None = None) -> list[dict[str, Any]]:
         """Scan saved benchmark JSON receipts safely inside repo results/ or machines/."""
@@ -1206,12 +1394,12 @@ class Orchestrator:
 def build_leaderboard(store: DashboardStore) -> list[dict[str, Any]]:
     """Build normalized leaderboard rows for all runs with scored artifacts."""
     rows: list[dict[str, Any]] = []
-    for r in store.list_runs(limit=500):
+    for r in store.list_runs(status="done", limit=500):
         summ = r.get("summary") or {}
         sc_sum = summ.get("scorecard_summary") or {}
         pillars = summ.get("pillars") or {}
         speed = summ.get("speed") or {}
-        if not pillars and not speed and r["status"] != "done":
+        if not pillars and not speed:
             continue
         rows.append(
             {
@@ -1254,13 +1442,16 @@ def build_leaderboard(store: DashboardStore) -> list[dict[str, Any]]:
                 "finished_at": r.get("finished_at") or r.get("created_at"),
             }
         )
+    def _rank_num(val: Any) -> float:
+        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else -1.0
+
     rows.sort(
         key=lambda x: (
-            x["headroom_v3"] is not None,
-            x["headroom_v3"] if x["headroom_v3"] is not None else -1.0,
-            x["headroom_det_5p"] if x["headroom_det_5p"] is not None else -1.0,
-            x["continuity_v2"] if x["continuity_v2"] is not None else -1.0,
-            x["gambit_upstream"] if x["gambit_upstream"] is not None else -1.0,
+            isinstance(x["headroom_v3"], (int, float)) and not isinstance(x["headroom_v3"], bool),
+            _rank_num(x["headroom_v3"]),
+            _rank_num(x["headroom_det_5p"]),
+            _rank_num(x["continuity_v2"]),
+            _rank_num(x["gambit_upstream"]),
         ),
         reverse=True,
     )

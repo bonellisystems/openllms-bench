@@ -90,16 +90,17 @@ def _extract_holdout_area_breakdown(doc: dict[str, Any]) -> dict[str, dict[str, 
     items = doc.get("items") or []
     area_by_id: dict[str, str] = {}
     if isinstance(doc.get("ids"), list) and isinstance(doc.get("areas"), list) and len(doc["ids"]) == len(doc["areas"]):
-        area_by_id = dict(zip(doc["ids"], doc["areas"]))
+        area_by_id = {str(k): str(v) for k, v in zip(doc["ids"], doc["areas"])}
     elif items:
         for it in items:
-            if isinstance(it, dict) and "id" in it and "area" in it:
+            if isinstance(it, dict) and it.get("id") is not None and "area" in it:
                 area_by_id[str(it["id"])] = str(it["area"])
     buckets: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     for r in rows:
         if not isinstance(r, dict):
             continue
-        area = area_by_id.get(str(r.get("id") or ""), "unknown")
+        rid = "" if r.get("id") is None else str(r.get("id"))
+        area = area_by_id.get(rid, "unknown")
         buckets[area][0] += 1
         if r.get("status") == "pass":
             buckets[area][1] += 1
@@ -155,9 +156,14 @@ def _paired_holdout_diff(ref_doc: dict[str, Any], cand_doc: dict[str, Any]) -> d
     """Compute exact paired McNemar + Bonett-Price 95% CI across two holdout receipts."""
     ref_rows = ref_doc.get("rows") or []
     cand_rows = cand_doc.get("rows") or []
-    ref_by_id = {str(r["id"]): r for r in ref_rows if isinstance(r, dict) and "id" in r}
-    cand_by_id = {str(r["id"]): r for r in cand_rows if isinstance(r, dict) and "id" in r}
-    ref_ids = [str(r["id"]) for r in ref_rows if isinstance(r, dict) and "id" in r]
+    ref_ids = [str(r["id"]) for r in ref_rows if isinstance(r, dict) and r.get("id") is not None]
+    cand_ids = [str(r["id"]) for r in cand_rows if isinstance(r, dict) and r.get("id") is not None]
+    if len(ref_ids) != len(set(ref_ids)):
+        raise ValueError("Reference holdout receipt contains duplicate item IDs")
+    if len(cand_ids) != len(set(cand_ids)):
+        raise ValueError("Candidate holdout receipt contains duplicate item IDs")
+    ref_by_id = {str(r["id"]): r for r in ref_rows if isinstance(r, dict) and r.get("id") is not None}
+    cand_by_id = {str(r["id"]): r for r in cand_rows if isinstance(r, dict) and r.get("id") is not None}
     if not ref_ids or set(ref_ids) != set(cand_by_id.keys()):
         raise ValueError("Reference and candidate holdout receipts do not share identical item IDs")
 
@@ -225,6 +231,17 @@ def aggregate_artifacts(
     saw_leaks = False
     saw_errors = False
 
+    # Reject cross-model candidate receipt mixing before aggregating.
+    cand_models: set[str] = set()
+    for src in (*all_iq_docs, ifbench_doc, holdout_doc, omniscience_doc, screen_doc, benchcad_doc, svg_doc, *(gambit_docs or {}).values()):
+        if not isinstance(src, dict):
+            continue
+        rm = str(src.get("model") or "").strip()
+        if rm:
+            cand_models.add(rm)
+    if len(cand_models) > 1:
+        raise ValueError(f"Cannot aggregate receipts from multiple models: {sorted(cand_models)}")
+
     # Infer provenance from primary receipts and Full Gambit receipts when omitted
     for src in (*all_iq_docs, ifbench_doc, holdout_doc, omniscience_doc, screen_doc, benchcad_doc, svg_doc, *(gambit_docs or {}).values()):
         if not isinstance(src, dict):
@@ -268,13 +285,13 @@ def aggregate_artifacts(
 
             tier = doc.get("tier")
             st = str(ds.get("suite_status") or "")
-            is_full_t2 = str(tier) == "2" and st == "complete"
+            iq_pillars = doc.get("pillars") or {}
+            is_full_t2 = str(tier) == "2" and st == "complete" and bool(iq_pillars)
             if is_full_t2 and continuity_v2_composite is None:
                 cval = _finite_num(ds.get("composite_index"))
-                if cval is not None:
+                if cval is not None and 0.0 <= cval <= 100.0:
                     continuity_v2_composite = cval
 
-            iq_pillars = doc.get("pillars") or {}
             iq_benches = {str(b.get("id")): b for b in (doc.get("benchmarks") or []) if isinstance(b, dict)}
             is_fast_tier = str(tier) == "fast"
             for pid, pdata in iq_pillars.items():
@@ -282,7 +299,7 @@ def aggregate_artifacts(
                     continue
                 sc_val = _finite_num(pdata.get("score_pct"))
                 n_items = int(pdata.get("n") or 0)
-                if sc_val is None or n_items <= 0:
+                if sc_val is None or not (0.0 <= sc_val <= 100.0) or n_items <= 0:
                     continue
                 existing = pillars.get(pid)
                 # Prefer larger/full-tier sample count over fast subset
@@ -333,7 +350,8 @@ def aggregate_artifacts(
         if errs:
             total_sample_errors += errs
             saw_errors = True
-        if state == "scored" and loose_pct is not None and n_att > 0:
+        if state == "scored" and loose_pct is not None and 0.0 <= loose_pct <= 100.0 and n_att > 0:
+            eligible_ifb = n_att >= 300 and errs == 0
             pillars["ifbench_all"] = {
                 "pillar": "IFBench (300)",
                 "score_pct": loose_pct,
@@ -341,10 +359,11 @@ def aggregate_artifacts(
                 "loose_pct": loose_pct,
                 "n": n_att,
                 "source": "mac_bench",
-                "state": "scored",
+                "state": "scored" if eligible_ifb else "partial",
+                "eligible": eligible_ifb,
             }
-            if n_att < 300:
-                reason = f"ifbench_all: partial ({n_att}/300)"
+            if not eligible_ifb:
+                reason = f"ifbench_all: ineligible (n={n_att}/300, errors={errs})"
                 incomplete_det.append(reason)
                 incomplete_full.append(reason)
         else:
@@ -369,8 +388,10 @@ def aggregate_artifacts(
         if errs:
             total_sample_errors += errs
             saw_errors = True
-        if state == "scored" and acc_pct is not None and non_halluc is not None and n_att > 0:
+        judge_mdl = (omniscience_doc.get("judge") or {}).get("model") if isinstance(omniscience_doc.get("judge"), dict) else None
+        if state == "scored" and acc_pct is not None and non_halluc is not None and 0.0 <= acc_pct <= 100.0 and 0.0 <= non_halluc <= 100.0 and n_att > 0:
             aa_idx = compute_aa_omniscience_index(acc_pct, non_halluc)
+            eligible_omni = n_att >= 300 and errs == 0 and bool(judge_mdl)
             pillars["omniscience_all"] = {
                 "pillar": "AA-Omniscience (300)",
                 "score_pct": aa_idx,
@@ -378,13 +399,14 @@ def aggregate_artifacts(
                 "hallucination_pct": halluc_pct,
                 "non_hallucination_pct": non_halluc,
                 "net_pct": net_pct,
-                "judge_model": (omniscience_doc.get("judge") or {}).get("model"),
+                "judge_model": judge_mdl,
                 "n": n_att,
                 "source": "mac_bench",
-                "state": "scored",
+                "state": "scored" if eligible_omni else "partial",
+                "eligible": eligible_omni,
             }
-            if n_att < 300:
-                incomplete_full.append(f"omniscience_all: partial ({n_att}/300)")
+            if not eligible_omni:
+                incomplete_full.append(f"omniscience_all: ineligible (n={n_att}/300, errors={errs}, judge={bool(judge_mdl)})")
         else:
             incomplete_full.append(f"omniscience_all: state={state} (requires separate fixed judge)")
 
@@ -396,9 +418,10 @@ def aggregate_artifacts(
         incomplete_full.append(reason)
     else:
         hm = _extract_holdout_metrics(holdout_doc)
-        panel_name = str(holdout_doc.get("panel") or "holdout")
+        panel_name = str(holdout_doc.get("panel") or "")
         is_smoke = bool((holdout_doc.get("config") or {}).get("smoke"))
-        if hm["state"] == "scored" and hm["score_pct"] is not None and hm["n"] > 0:
+        if hm["state"] == "scored" and hm["score_pct"] is not None and 0.0 <= hm["score_pct"] <= 100.0 and hm["n"] > 0:
+            eligible_holdout = hm["n"] == 256 and panel_name == "holdout" and not is_smoke
             pillars["quant_holdout"] = {
                 "pillar": "Paired Holdout (256)",
                 "score_pct": hm["score_pct"],
@@ -406,10 +429,11 @@ def aggregate_artifacts(
                 "solved": hm["solved"],
                 "areas": hm["areas"],
                 "source": hm["source_schema"],
-                "state": "scored",
+                "state": "scored" if eligible_holdout else "partial",
+                "eligible": eligible_holdout,
             }
-            if hm["n"] != 256 or panel_name == "screen" or is_smoke:
-                reason = f"quant_holdout: requires 256 holdout items (got panel={panel_name}, n={hm['n']}, smoke={is_smoke})"
+            if not eligible_holdout:
+                reason = f"quant_holdout: requires 256 holdout items (got panel={panel_name!r}, n={hm['n']}, smoke={is_smoke})"
                 incomplete_det.append(reason)
                 incomplete_full.append(reason)
             if reference_holdout_doc is not None:
@@ -493,6 +517,7 @@ def aggregate_artifacts(
         speed_summary["prefill_depths"] = prefill_doc["section2_speed"].get("depths")
 
     # 5. Full Gambit zero-Docker receipts (upstream_public, local_sandbox_public, visual coding)
+    reserved_canonical = set(FULL_HEADROOM_PILLARS) | {"quant_screen", "benchcad", "svg_visual", "gpqa_diamond", "mmlu_pro", "bfcl_v3", "bfcl_smoke"}
     upstream_vals: list[float] = []
     recon_vals: list[float] = []
     family_upstream: dict[str, list[float]] = defaultdict(list)
@@ -500,6 +525,8 @@ def aggregate_artifacts(
     for sid, gdoc in (gambit_docs or {}).items():
         if not isinstance(gdoc, dict):
             continue
+        if sid in reserved_canonical:
+            raise ValueError(f"Gambit suite ID {sid!r} conflicts with canonical scorecard pillar")
         gs = gdoc.get("summary") or {}
         if isinstance(gs.get("leaks"), int):
             total_dsml_leaks += gs["leaks"]
@@ -508,7 +535,7 @@ def aggregate_artifacts(
             total_sample_errors += gs["errors"]
             saw_errors = True
         sc_pct = _finite_num(gs.get("score_pct"))
-        if gs.get("state") != "scored" or sc_pct is None:
+        if gs.get("state") != "scored" or sc_pct is None or not (0.0 <= sc_pct <= 100.0):
             continue
         prov = str(gdoc.get("provenance") or "open_reconstructed")
         fam = str(gdoc.get("family") or "Other")
@@ -537,6 +564,14 @@ def aggregate_artifacts(
     family_scores = {k: round(sum(v) / len(v), 2) for k, v in sorted(family_upstream.items()) if v}
     family_scores_recon = {k: round(sum(v) / len(v), 2) for k, v in sorted(family_recon.items()) if v}
 
+    def _is_eligible_headroom(pid: str) -> bool:
+        pd = pillars.get(pid)
+        if not pd:
+            return False
+        if pid in _headroom_iq_min:
+            return (not pd.get("is_fast")) and int(pd.get("n") or 0) >= _headroom_iq_min[pid]
+        return bool(pd.get("eligible", False))
+
     return {
         "schema": SCHEMA_VERSION,
         "model": model,
@@ -559,8 +594,8 @@ def aggregate_artifacts(
             "gambit_reconstructed_count": len(recon_vals),
             "family_scores": family_scores,
             "family_scores_reconstructed": family_scores_recon,
-            "headroom_deterministic_pillars_scored": sum(1 for p in DETERMINISTIC_HEADROOM_PILLARS if p in pillars),
-            "headroom_full_pillars_scored": sum(1 for p in FULL_HEADROOM_PILLARS if p in pillars),
+            "headroom_deterministic_pillars_scored": sum(1 for p in DETERMINISTIC_HEADROOM_PILLARS if _is_eligible_headroom(p)),
+            "headroom_full_pillars_scored": sum(1 for p in FULL_HEADROOM_PILLARS if _is_eligible_headroom(p)),
             "dsml_leaks": total_dsml_leaks if saw_leaks else iq_summary.get("dsml_leaks"),
             "sample_errors": total_sample_errors if saw_errors else iq_summary.get("sample_errors"),
             "humaneval_rush_tps": iq_summary.get("humaneval_rush_tps"),
@@ -576,11 +611,28 @@ def aggregate_artifacts(
     }
 
 
+def _sanitize_cmd_for_log(cmd: list[str]) -> str:
+    out: list[str] = []
+    redact_next = False
+    for tok in cmd:
+        if redact_next:
+            out.append("[REDACTED]")
+            redact_next = False
+            continue
+        if tok in ("--token-cmd", "--api-key"):
+            out.append(tok)
+            redact_next = True
+            continue
+        out.append(redact_secrets(tok))
+    return " ".join(out)
+
+
 def _run_cmd(cmd: list[str], cwd: Path) -> None:
-    print(f">>> Running: {' '.join(cmd)}", flush=True)
+    safe_cmd = _sanitize_cmd_for_log(cmd)
+    print(f">>> Running: {safe_cmd}", flush=True)
     proc = subprocess.run(cmd, cwd=str(cwd), check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"Command exited {proc.returncode}: {redact_secrets(' '.join(cmd[:6]))}")
+        raise RuntimeError(f"Command exited {proc.returncode}: {safe_cmd[:240]}")
 
 
 def main() -> int:
@@ -680,7 +732,7 @@ def main() -> int:
         )
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(sc, indent=2) + "\n", encoding="utf-8")
+        out_path.write_text(json.dumps(sc, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         print(json.dumps(sc["summary"], indent=2))
         print(f"Wrote: {out_path}")
         return 0
@@ -688,7 +740,7 @@ def main() -> int:
     # run mode
     repo_root = Path(__file__).resolve().parent.parent
     bench_dir = repo_root / "benchmarks"
-    out_dir = Path(args.out_dir)
+    out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     stages = [s.strip() for s in args.include.split(",") if s.strip()] if args.include else list(PRESET_STAGES[args.preset])
 
@@ -701,9 +753,9 @@ def main() -> int:
     if args.url:
         common_prov.extend(["--url", args.url])
     if args.progress_file:
-        common_prov.extend(["--progress-file", args.progress_file])
+        common_prov.extend(["--progress-file", str(Path(args.progress_file).resolve())])
 
-    iq_json = ""
+    iq_jsons: list[str] = []
     ifbench_json = ""
     omniscience_json = ""
     holdout_json = ""
@@ -729,7 +781,7 @@ def main() -> int:
             if st == "iq_headroom":
                 cmd.extend(["--only", "bbeh_extra_hard,livebench,musr_murder_mysteries,musr_object_placements,musr_team_allocation"])
             _run_cmd(cmd, repo_root)
-            iq_json = str(iq_out)
+            iq_jsons.append(str(iq_out))
         elif st in ("holdout", "screen", "ifbench_all", "omniscience_all"):
             suite_name = "ifbench-all" if st == "ifbench_all" else ("omniscience-all" if st == "omniscience_all" else st)
             mb_out = out_dir / f"mac_{st}"
@@ -773,6 +825,7 @@ def main() -> int:
         else:
             raise ValueError(f"Unknown stage {st!r}")
 
+    iq_docs = [d for p in iq_jsons if (d := _read_json(p)) is not None]
     sc = aggregate_artifacts(
         model=args.model,
         pack=args.pack,
@@ -781,14 +834,15 @@ def main() -> int:
         provider=args.provider,
         auth_mode=args.auth_mode,
         is_frontier_baseline=args.frontier_baseline,
-        iq_doc=_read_json(iq_json),
+        iq_docs=iq_docs or None,
         ifbench_doc=_read_json(ifbench_json),
         omniscience_doc=_read_json(omniscience_json),
         holdout_doc=_read_json(holdout_json),
         screen_doc=_read_json(screen_json),
         reference_holdout_doc=_read_json(args.reference_holdout_json),
         receipt_paths={
-            "iq_json": iq_json,
+            **({"iq_json": iq_jsons[-1]} if iq_jsons else {}),
+            **{f"iq_{i}": p for i, p in enumerate(iq_jsons)},
             "ifbench_json": ifbench_json,
             "omniscience_json": omniscience_json,
             "holdout_json": holdout_json,
@@ -797,7 +851,7 @@ def main() -> int:
         },
     )
     out_sc = out_dir / "frontier_scorecard.json"
-    out_sc.write_text(json.dumps(sc, indent=2) + "\n", encoding="utf-8")
+    out_sc.write_text(json.dumps(sc, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(json.dumps(sc["summary"], indent=2))
     print(f"Wrote: {out_sc}")
     return 0

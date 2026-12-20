@@ -352,7 +352,7 @@ def _scale_metric(key: str, val: float) -> float:
 
 def _is_stderr_metric_key(key: str) -> bool:
     lk = key.lower()
-    return lk == "stderr" or lk.endswith("_stderr") or lk.endswith(".stderr")
+    return lk == "stderr" or lk == "all2" or lk.endswith("_stderr") or lk.endswith(".stderr")
 
 
 def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | None, float | None, dict[str, Any]]:
@@ -371,14 +371,11 @@ def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | 
     acc = None
     for pk in preferred_keys:
         if pk in all_metrics and not _is_stderr_metric_key(pk):
-            acc = all_metrics[pk]
-            break
-    if acc is None and all_metrics:
-        for k, v in all_metrics.items():
-            if not _is_stderr_metric_key(k):
-                acc = v
+            cand = all_metrics[pk]
+            if 0.0 <= cand <= 100.0:
+                acc = cand
                 break
-
+    # Never fall back to arbitrary non-accuracy counters like num_samples/count/all2.
     se = None
     for sk in ("stderr", "final_stderr", "all2", "prompt_strict_stderr"):
         if sk in all_metrics:
@@ -401,12 +398,12 @@ def _summarize_suite(
         if r.get("status") != "success":
             incomplete_reasons.append(f"{bid}: status={r.get('status')}")
         sp = r.get("score_pct")
-        score_ok = isinstance(sp, (int, float)) and not isinstance(sp, bool) and math.isfinite(sp)
+        score_ok = isinstance(sp, (int, float)) and not isinstance(sp, bool) and math.isfinite(sp) and (0.0 <= float(sp) <= 100.0)
         if not score_ok:
             incomplete_reasons.append(f"{bid}: invalid/missing score_pct")
         if int(r.get("sample_errors") or 0) > 0:
             incomplete_reasons.append(f"{bid}: sample_errors={r['sample_errors']}")
-        if int(r.get("n_scored") or 0) < int(r.get("n_target") or 0):
+        if int(r.get("n_scored") or 0) != int(r.get("n_target") or 0):
             incomplete_reasons.append(f"{bid}: scored {r.get('n_scored')}/{r.get('n_target')}")
         if score_ok and int(r.get("n_scored") or 0) > 0:
             pillar_buckets[r["pillar_group"]].append(r)
@@ -738,6 +735,18 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
     return specs
 
 
+def _sanitize_privacy(obj: Any) -> Any:
+    if isinstance(obj, str):
+        s = re.sub(r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\s\"'`]+", "[LOCAL_PATH]", obj, flags=re.IGNORECASE)
+        s = re.sub(r"/(?:Users|home)/[^/\s\"'`]+", "~", s)
+        return s
+    if isinstance(obj, list):
+        return [_sanitize_privacy(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _sanitize_privacy(v) for k, v in obj.items()}
+    return obj
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="OpenLLMs Intelligence Index v1/v2 runner (UK AISI inspect_ai)")
     ap.add_argument("--url", default="", help="OpenAI-compatible base URL (e.g. http://127.0.0.1:8895/v1)")
@@ -806,6 +815,10 @@ def main() -> int:
     ap.add_argument("--from-eval-dir", default="", help="Reparse existing inspect .eval logs in this directory instead of running")
     args = ap.parse_args()
 
+    for _nf in ("apps_n", "mmlu_n", "bfcl_n", "ifeval_n", "bbeh_n", "livebench_n", "musr_n"):
+        _nv = getattr(args, _nf, None)
+        if _nv is not None and int(_nv) < 1:
+            ap.error(f"--{_nf.replace('_', '-')} must be >= 1")
     if not args.dry_run and not args.from_eval_dir and args.provider in ("local", "openai-compat") and not args.url:
         ap.error("--url is required for provider=%r unless --from-eval-dir or --dry-run is provided" % args.provider)
     effort_sent = bool(args.send_effort and args.effort not in ("", "default"))
@@ -826,7 +839,12 @@ def main() -> int:
         expected_components[s.get("pillar_group") or s["id"]].append(s["id"])
     specs = full_tier_specs
     if args.only:
+        known_ids = {s["id"] for s in full_tier_specs}
         wanted = {x.strip() for x in args.only.split(",") if x.strip()}
+        unknown_ids = sorted(wanted - known_ids)
+        if unknown_ids:
+            print(f"ERROR: --only contains unknown task ID(s) {unknown_ids} (valid: {sorted(known_ids)})", file=sys.stderr)
+            return 2
         specs = [s for s in full_tier_specs if s["id"] in wanted]
         if not specs:
             print(f"ERROR: --only matched no tasks from {[s['id'] for s in full_tier_specs]}", file=sys.stderr)
@@ -1091,30 +1109,42 @@ def main() -> int:
                 eb["chat_template_kwargs"] = {"enable_thinking": is_on, "thinking": is_on}
                 gen_kwargs["extra_body"] = eb
                 gen_kwargs["reasoning_effort"] = mapped_effort
+                effort_sent = True
             elif is_on:
                 gen_kwargs["reasoning_effort"] = mapped_effort
+                effort_sent = True
+            else:
+                effort_sent = False
 
         try:
-            gen_cfg = GenerateConfig(**gen_kwargs)
-        except Exception:
-            if "reasoning_effort" not in gen_kwargs:
-                raise
-            eff_val = gen_kwargs.pop("reasoning_effort")
-            eb = dict(gen_kwargs.get("extra_body") or {})
-            eb["reasoning_effort"] = eff_val
-            gen_kwargs["extra_body"] = eb
-            gen_cfg = GenerateConfig(**gen_kwargs)
+            if bridge_ctx is not None:
+                # Start cleanup protection immediately before constructing GenerateConfig/model/log_dir.
+                pass
+            try:
+                gen_cfg = GenerateConfig(**gen_kwargs)
+            except Exception:
+                if "reasoning_effort" not in gen_kwargs:
+                    raise
+                eff_val = gen_kwargs.pop("reasoning_effort")
+                eb = dict(gen_kwargs.get("extra_body") or {})
+                eb["reasoning_effort"] = eff_val
+                gen_kwargs["extra_body"] = eb
+                gen_cfg = GenerateConfig(**gen_kwargs)
 
-        model_kwargs: dict[str, Any] = {
-            "stream": use_stream,
-            "client_timeout": float(args.timeout),
-            "config": gen_cfg,
-        }
-        if target["base_url"]:
-            model_kwargs["base_url"] = target["base_url"]
-        if target["api_key"] and (target["model_spec"].startswith("openai-api/") or args.provider != "google" or args.auth_mode != "oauth_adc"):
-            model_kwargs["api_key"] = target["api_key"]
-        model_obj = get_model(target["model_spec"], **model_kwargs)
+            model_kwargs: dict[str, Any] = {
+                "stream": use_stream,
+                "client_timeout": float(args.timeout),
+                "config": gen_cfg,
+            }
+            if target["base_url"]:
+                model_kwargs["base_url"] = target["base_url"]
+            if target["api_key"] and (target["model_spec"].startswith("openai-api/") or args.provider != "google" or args.auth_mode != "oauth_adc"):
+                model_kwargs["api_key"] = target["api_key"]
+            model_obj = get_model(target["model_spec"], **model_kwargs)
+        except Exception:
+            if bridge_ctx is not None:
+                bridge_ctx.stop()
+            raise
 
         if args.log_dir:
             log_dir = Path(args.log_dir)
@@ -1248,7 +1278,28 @@ def main() -> int:
         total_wall = round(time.monotonic() - suite_t0, 2)
         finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Compute pillar-level scores and gate composite_index on FULL tier completeness (never --only!)
+    # Compute pillar-level scores and gate composite_index on FULL canonical tier completeness (never --only or altered sample counts!)
+    _canonical_overrides = {
+        "apps_n": 30, "mmlu_n": 200, "bfcl_n": 256, "ifeval_n": 200,
+    }
+    _tier_overrides_changed: list[str] = []
+    if args.tier == "fast":
+        if args.bbeh_n is not None and args.bbeh_n != 115:
+            _tier_overrides_changed.append(f"bbeh_n={args.bbeh_n}")
+        if args.livebench_n is not None and args.livebench_n != 100:
+            _tier_overrides_changed.append(f"livebench_n={args.livebench_n}")
+    elif args.tier == "2":
+        if args.bbeh_n is not None and args.bbeh_n != 230:
+            _tier_overrides_changed.append(f"bbeh_n={args.bbeh_n}")
+        if args.livebench_n is not None and args.livebench_n != 150:
+            _tier_overrides_changed.append(f"livebench_n={args.livebench_n}")
+        if args.musr_n is not None and args.musr_n != 150:
+            _tier_overrides_changed.append(f"musr_n={args.musr_n}")
+    if args.tier in ("1", "2"):
+        for _k, _exp in _canonical_overrides.items():
+            if getattr(args, _k, _exp) != _exp:
+                _tier_overrides_changed.append(f"{_k}={getattr(args, _k)}")
+
     if args.only:
         requested_pillars = sorted({s.get("pillar_group") or s["id"] for s in specs})
         requested_components: dict[str, list[str]] = defaultdict(list)
@@ -1264,6 +1315,18 @@ def main() -> int:
         else:
             suite_status = "incomplete"
             incomplete_reasons = [f"partial: --only filter applied ({args.only})", *sub_reasons]
+    elif _tier_overrides_changed:
+        pillars, _, sub_status, sub_reasons = _summarize_suite(
+            benchmark_rows, expected_pillars, expected_components=expected_components
+        )
+        composite = None
+        override_note = f"custom sample counts: {', '.join(_tier_overrides_changed)}"
+        if sub_status == "complete":
+            suite_status = "partial_complete"
+            incomplete_reasons = [override_note]
+        else:
+            suite_status = "incomplete"
+            incomplete_reasons = [override_note, *sub_reasons]
     else:
         pillars, composite, suite_status, incomplete_reasons = _summarize_suite(
             benchmark_rows, expected_pillars, expected_components=expected_components
@@ -1360,10 +1423,7 @@ def main() -> int:
         "notes": args.notes,
     }
 
-    text = json.dumps(payload, indent=2) + "\n"
-    # Privacy guard: never emit home paths
-    if "/Users/" in text or "/home/" in text:
-        text = re.sub(r"/(?:Users|home)/[^/\s\"']+", "~", text)
+    text = json.dumps(_sanitize_privacy(payload), indent=2, allow_nan=False) + "\n"
     out_path.write_text(text, encoding="utf-8")
 
     print("\n================ SUMMARY ================")

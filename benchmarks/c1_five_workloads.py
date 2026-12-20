@@ -258,18 +258,21 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
                         "tool_calls": [],
                         "leak": False,
                     }
-                if evt.get("usage"):
+                if isinstance(evt.get("usage"), dict):
                     usage = evt["usage"]
                 choices = evt.get("choices") or []
-                if not choices:
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                     continue
                 ch = choices[0]
                 if ch.get("finish_reason"):
                     finish_reason = ch["finish_reason"]
                 delta = ch.get("delta") or {}
-                c_piece = delta.get("content")
-                r_piece = delta.get("reasoning_content") or delta.get("reasoning")
-                tcs = delta.get("tool_calls")
+                if not isinstance(delta, dict):
+                    continue
+                c_piece = delta.get("content") if isinstance(delta.get("content"), str) else None
+                r_raw = delta.get("reasoning_content") or delta.get("reasoning")
+                r_piece = r_raw if isinstance(r_raw, str) else None
+                tcs = delta.get("tool_calls") if isinstance(delta.get("tool_calls"), list) else None
                 if c_piece or r_piece or tcs:
                     now = time.perf_counter()
                     if t_first is None:
@@ -281,16 +284,24 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
                     reasoning_parts.append(r_piece)
                 if tcs:
                     for tc in tcs:
+                        if not isinstance(tc, dict):
+                            continue
                         raw_idx = tc.get("index")
-                        idx = int(raw_idx) if type(raw_idx) is int and raw_idx >= 0 else 0
+                        if raw_idx is None:
+                            idx = 0
+                        elif type(raw_idx) is int and raw_idx >= 0:
+                            idx = raw_idx
+                        else:
+                            continue
                         slot = tool_calls_by_idx.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                        if tc.get("id"):
+                        if isinstance(tc.get("id"), str) and tc["id"]:
                             slot["id"] = tc["id"]
                         fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["function"]["arguments"] += fn["arguments"]
+                        if isinstance(fn, dict):
+                            if isinstance(fn.get("name"), str) and fn["name"]:
+                                slot["function"]["name"] += fn["name"]
+                            if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                                slot["function"]["arguments"] += fn["arguments"]
     except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         return {
             "ok": False,
@@ -352,10 +363,11 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
     reasoning = "".join(reasoning_parts)
     tool_calls = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx.keys())]
     leak = bool(DSML_LEAK_RE.search(content) or TOOL_LEAK_RE.search(reasoning))
-    if (not content and not reasoning and not tool_calls) or (comp_toks == 0 and finish_reason is None):
+    valid_finish = finish_reason in ("stop", "tool_calls", "length", "max_tokens")
+    if (not content and not reasoning and not tool_calls) or not valid_finish:
         return {
             "ok": False,
-            "error": "empty stream",
+            "error": "empty stream" if (not content and not reasoning and not tool_calls) else f"invalid/missing finish_reason={finish_reason!r}",
             "ttft_ms": None,
             "decode_tps": None,
             "wall_s": round(t_end - t_start, 3),
@@ -386,37 +398,32 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
 
 
 def validate_tool_calls(tool_calls: list[dict[str, Any]]) -> bool:
-    if not tool_calls:
+    if not isinstance(tool_calls, list) or len(tool_calls) != 1:
         return False
-    matched_target = False
-    for tc in tool_calls:
-        if not isinstance(tc, dict):
-            return False
-        tc_id = tc.get("id")
-        if not isinstance(tc_id, str) or not tc_id.strip():
-            return False
-        fn = tc.get("function") or {}
-        name = fn.get("name")
-        raw_args = fn.get("arguments")
-        if not isinstance(raw_args, str) or not raw_args.strip():
-            return False
-        try:
-            args = json.loads(raw_args)
-        except Exception:
-            return False
-        if not isinstance(args, dict):
-            return False
-        if name == "read_symbol":
-            file_arg = args.get("file")
-            sym_arg = args.get("symbol")
-            if (isinstance(file_arg, str) and "loop.zig" in file_arg
-                    and isinstance(sym_arg, str) and sym_arg.strip() == "LoopAdapter"):
-                matched_target = True
-            else:
-                return False
-        else:
-            return False
-    return matched_target
+    tc = tool_calls[0]
+    if not isinstance(tc, dict):
+        return False
+    tc_id = tc.get("id")
+    if not isinstance(tc_id, str) or not tc_id.strip():
+        return False
+    fn = tc.get("function") or {}
+    if not isinstance(fn, dict) or fn.get("name") != "read_symbol":
+        return False
+    raw_args = fn.get("arguments")
+    if not isinstance(raw_args, str) or not raw_args.strip():
+        return False
+    try:
+        args = json.loads(raw_args)
+    except Exception:
+        return False
+    if not isinstance(args, dict):
+        return False
+    file_arg = args.get("file")
+    sym_arg = args.get("symbol")
+    if not isinstance(file_arg, str) or not isinstance(sym_arg, str):
+        return False
+    norm_file = file_arg.replace("\\", "/").strip()
+    return (norm_file == "loop.zig" or norm_file.endswith("/loop.zig")) and sym_arg.strip() == "LoopAdapter"
 
 
 def main() -> int:
@@ -655,17 +662,18 @@ def main() -> int:
         fmt_tps = lambda v: f"{v:.1f}" if v is not None else "n/a"
         ttft_s = f"{ttft:.0f}" if ttft is not None else "n/a"
         print(f"| **{wname}** | {fmt_tps(off)} | {fmt_tps(low)} | {fmt_tps(mx)} | {ttft_s} | {val} |")
+    all_ok = total_ok == total_planned and total_planned > 0
     if emitter is not None:
         emitter.emit(
             "c1_5w",
-            status="done" if total_ok > 0 else "failed",
+            status="done" if all_ok else "failed",
             pillar="c1_5w",
             completed=done_runs,
             total=total_planned,
             leaks=total_leaks,
             errors=max(0, total_planned - total_ok),
         )
-    return 0 if total_ok > 0 else 1
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

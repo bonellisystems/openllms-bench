@@ -87,14 +87,21 @@ def options(args, panel):
     return opts
 
 
-def connect(url, model, api_key_env=""):
+def connect(url, model, api_key="", api_key_env="", auth_mode="none"):
     try:
         from provider_router import normalize_v1_url
     except ImportError:
         from benchmarks.provider_router import normalize_v1_url
     base = normalize_v1_url(url)
     if model == "auto":
-        tok = (os.getenv(api_key_env) if api_key_env else "") or os.getenv("OPENLLMS_API_KEY", "local")
+        if api_key and api_key != "local":
+            tok = api_key
+        elif api_key_env:
+            tok = os.getenv(api_key_env, "") or "local"
+        elif auth_mode != "none":
+            tok = os.getenv("OPENLLMS_API_KEY", "") or "local"
+        else:
+            tok = "local"
         headers = {"Authorization": "Bearer " + tok}
         with httpx.Client(trust_env=False, timeout=15) as client:
             ids = [m["id"] for m in client.get(base + "/models", headers=headers).raise_for_status().json()["data"]]
@@ -192,7 +199,8 @@ def execute(items, opts, smoke):
                     pillar=opts.panel,
                     completed=done,
                     total=total,
-                    score_pct=(100.0 * ok_n / done) if (done and opts.panel not in ("omniscience", "omniscience-all", "svg")) else None,
+                    # Generation uses deferred grading (grades.pending), so never emit fabricated 0% accuracy.
+                    score_pct=None,
                     tps=(tok_n / dt) if tok_n else None,
                     errors=err_n,
                 )
@@ -637,7 +645,7 @@ def main():
         if name in ("run", "judge", "report"):
             cmd.add_argument("--out", required=True, type=Path)
         if name in ("run", "judge"):
-            cmd.add_argument("--url", default="http://127.0.0.1:8080/v1")
+            cmd.add_argument("--url", default="", help="Server base URL (defaults to http://127.0.0.1:8080/v1 only for provider=local)")
             cmd.add_argument("--concurrency", type=int, default=8)
             cmd.add_argument("--provider", default="local", help="local, openai, anthropic, google, xai, openrouter, openai-compat, cli-claude, cli-gemini, cli-codex, cli-custom")
             cmd.add_argument("--auth-mode", default="api_key", help="api_key, oauth_adc, bearer_oauth, cli_headless, none")
@@ -695,6 +703,7 @@ def main():
                 with BridgeHandle(
                     tgt["bridge_mode"], default_model=args.judge_model,
                     max_concurrency=min(args.concurrency, 4),
+                    timeout_s=900,
                     cli_path=args.cli_path,
                     api_key_env=args.api_key_env, auth_mode=args.auth_mode, token_cmd=args.token_cmd,
                     upstream_url=args.url if tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.url else "",
@@ -702,6 +711,8 @@ def main():
                     args.url, args.api_key = b_url, b_tok
                     return judge(args)
             args.url, args.api_key = tgt["base_url"], tgt["api_key"]
+        else:
+            args.url = args.url or "http://127.0.0.1:8080/v1"
         return judge(args)
     if args.command == "replay":
         for path in args.files:
@@ -709,52 +720,56 @@ def main():
         return
     names = select(args.suite)
     bridge_ctx = None
-    if args.command == "run":
-        if "svg-load" in names and args.concurrency < 8:
-            parser.error("svg-load needs at least eight concurrent requests")
-        if not 0 <= args.temperature <= 2 or not 0 < args.top_p <= 1:
-            parser.error("Invalid sampling")
-        provider = getattr(args, "provider", "local")
-        args.transport = "http-v1"
-        if provider != "local":
-            try:
-                from provider_router import resolve_openai_compat_target
-                from cli_provider_bridge import BridgeHandle
-            except ImportError:
-                from benchmarks.provider_router import resolve_openai_compat_target
-                from benchmarks.cli_provider_bridge import BridgeHandle
-            if args.model == "auto":
-                parser.error(f"Specify --model explicitly for provider={provider!r}")
-            tgt = resolve_openai_compat_target(
-                provider, args.model, url=args.url, auth_mode=args.auth_mode,
-                api_key_env=args.api_key_env, token_cmd=args.token_cmd,
-            )
-            args.transport = tgt["transport"]
-            if not tgt["send_template_kwargs"]:
-                args.no_template_kwargs = True
-            if tgt["needs_bridge"]:
-                bridge_ctx = BridgeHandle(
-                    tgt["bridge_mode"],
-                    default_model=args.model,
-                    max_concurrency=min(args.concurrency, 2 if tgt["bridge_mode"].startswith("cli-") else args.concurrency),
-                    timeout_s=args.timeout or 600,
-                    cli_path=args.cli_path,
-                    api_key_env=args.api_key_env,
-                    auth_mode=args.auth_mode,
-                    token_cmd=args.token_cmd,
-                    upstream_url=args.url if tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.url else "",
-                )
-                b_url, b_tok = bridge_ctx.start()
-                args.url, args.api_key = b_url, b_tok
-            else:
-                args.url, args.api_key = tgt["base_url"], tgt["api_key"]
-            if tgt["bridge_mode"].startswith("cli-"):
-                args.concurrency = min(args.concurrency, 2)
-        else:
-            args.url, args.model = connect(args.url, args.model, api_key_env=args.api_key_env)
-        args.out.mkdir(parents=True, exist_ok=False)
-        print(f"Serving {args.model} | transport={args.transport} | {platform.system()} {platform.machine()} client")
     try:
+        if args.command == "run":
+            if not 0 <= args.temperature <= 2 or not 0 < args.top_p <= 1:
+                parser.error("Invalid sampling")
+            provider = getattr(args, "provider", "local")
+            args.transport = "http-v1"
+            if provider != "local":
+                try:
+                    from provider_router import resolve_openai_compat_target
+                    from cli_provider_bridge import BridgeHandle
+                except ImportError:
+                    from benchmarks.provider_router import resolve_openai_compat_target
+                    from benchmarks.cli_provider_bridge import BridgeHandle
+                if args.model == "auto":
+                    parser.error(f"Specify --model explicitly for provider={provider!r}")
+                tgt = resolve_openai_compat_target(
+                    provider, args.model, url=args.url, auth_mode=args.auth_mode,
+                    api_key_env=args.api_key_env, token_cmd=args.token_cmd,
+                )
+                args.transport = tgt["transport"]
+                if not tgt["send_template_kwargs"]:
+                    args.no_template_kwargs = True
+                if tgt["needs_bridge"] and tgt["bridge_mode"].startswith("cli-"):
+                    args.concurrency = min(args.concurrency, 2)
+                if "svg-load" in names and args.concurrency < 8:
+                    parser.error("svg-load needs at least eight concurrent requests")
+                if tgt["needs_bridge"]:
+                    max_panel_to = max([options(args, p).timeout for p in names] or [600])
+                    bridge_ctx = BridgeHandle(
+                        tgt["bridge_mode"],
+                        default_model=args.model,
+                        max_concurrency=min(args.concurrency, 2 if tgt["bridge_mode"].startswith("cli-") else args.concurrency),
+                        timeout_s=max(args.timeout or 600, max_panel_to),
+                        cli_path=args.cli_path,
+                        api_key_env=args.api_key_env,
+                        auth_mode=args.auth_mode,
+                        token_cmd=args.token_cmd,
+                        upstream_url=args.url if tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.url else "",
+                    )
+                    b_url, b_tok = bridge_ctx.start()
+                    args.url, args.api_key = b_url, b_tok
+                else:
+                    args.url, args.api_key = tgt["base_url"], tgt["api_key"]
+            else:
+                if "svg-load" in names and args.concurrency < 8:
+                    parser.error("svg-load needs at least eight concurrent requests")
+                args.url = args.url or "http://127.0.0.1:8080/v1"
+                args.url, args.model = connect(args.url, args.model, api_key_env=args.api_key_env, auth_mode=args.auth_mode)
+            args.out.mkdir(parents=True, exist_ok=False)
+            print(f"Serving {args.model} | transport={args.transport} | {platform.system()} {platform.machine()} client")
         for rep in range(getattr(args, "repeat", 1)):
             args.batch_id = uuid.uuid4().hex
             for panel in names:

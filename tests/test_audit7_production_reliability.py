@@ -259,7 +259,8 @@ class TestStandardBenchAndC1Reliability(unittest.TestCase):
         c1_src = (BENCH_DIR / "c1_five_workloads.py").read_text(encoding="utf-8")
         self.assertIn("--no-template-kwargs", c1_src)
         self.assertIn("--max-effort", c1_src)
-        self.assertIn("return 0 if total_ok > 0 else 1", c1_src)
+        self.assertIn("all_ok = total_ok == total_planned and total_planned > 0", c1_src)
+        self.assertIn("return 0 if all_ok else 1", c1_src)
 
         # run_ppl_kl ignores -inf logprobs
         fake_r = {"ok": True, "logprobs": [{"logprob": float("-inf")}, {"logprob": -0.5}], "content_text": "ab"}

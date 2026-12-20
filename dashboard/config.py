@@ -66,16 +66,23 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
 
 
 def _write_dotenv(path: Path, values: dict[str, str]) -> None:
+    import tempfile
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"{k}={v}" for k, v in sorted(values.items()) if v != ""]
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
-    tmp.replace(path)
-    if os.name != "nt":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".env_", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(("\n".join(lines) + "\n") if lines else "")
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_dotenv_into_env(path: str | Path | None = None) -> dict[str, str]:
@@ -128,11 +135,14 @@ def set_env_var(path: str | Path | None, name: str, value: str, *, extra_vars: l
         cur = _parse_dotenv(p)
         if clean_val:
             cur[clean_name] = clean_val
-            os.environ[clean_name] = clean_val
         else:
             cur.pop(clean_name, None)
-            os.environ.pop(clean_name, None)
+        # Persist atomically BEFORE mutating live process env so disk errors never diverge state.
         _write_dotenv(p, cur)
+        if clean_val:
+            os.environ[clean_name] = clean_val
+        else:
+            os.environ.pop(clean_name, None)
     return get_env_status(p, extra_vars=extra_vars)
 
 
@@ -158,6 +168,10 @@ def validate_rig(rig: dict[str, Any], known_ids: set[str] | None = None) -> dict
             raise ValueError(f"Refusing to persist secret token in field {field!r}; store env var name in api_key_env instead.")
     if "api_key" in rig and rig["api_key"]:
         raise ValueError("Refusing to store raw 'api_key' in rigs config; use 'api_key_env' instead.")
+
+    api_key_env = str(rig.get("api_key_env") or "").strip()
+    if api_key_env and not _ENV_NAME_RE.match(api_key_env):
+        raise ValueError(f"Invalid api_key_env {api_key_env!r}; use uppercase A-Z, 0-9, _")
 
     members = list(rig.get("members") or [])
     if kind == "local_cluster":
@@ -193,6 +207,35 @@ def validate_rig(rig: dict[str, Any], known_ids: set[str] | None = None) -> dict
         "max_concurrent_runs": max_conc,
         "notes": str(rig.get("notes") or "").strip(),
     }
+
+
+def _validate_cluster_graph(rigs: list[dict[str, Any]]) -> None:
+    by_id = {str(r.get("id")): r for r in rigs}
+    for r in rigs:
+        if r.get("kind") != "local_cluster":
+            continue
+        cid = str(r.get("id"))
+        for m in r.get("members") or []:
+            node = by_id.get(str(m))
+            if not node or node.get("kind") not in ("local_rig", "local_cluster"):
+                raise ValueError(f"Cluster {cid!r} member {m!r} must be a local_rig or local_cluster")
+        visiting: set[str] = set()
+        visited: set[str] = set()
+
+        def _dfs(cur: str) -> None:
+            if cur in visiting:
+                raise ValueError(f"Cluster membership cycle detected involving {cur!r}")
+            if cur in visited:
+                return
+            visiting.add(cur)
+            node = by_id.get(cur)
+            if node and node.get("kind") == "local_cluster":
+                for nxt in node.get("members") or []:
+                    _dfs(str(nxt))
+            visiting.remove(cur)
+            visited.add(cur)
+
+        _dfs(cid)
 
 
 class RigRegistry:
@@ -248,6 +291,7 @@ class RigRegistry:
                     break
             if not replaced:
                 rigs.append(clean)
+            _validate_cluster_graph(rigs)
             self._write_raw(rigs)
             return clean
 
@@ -270,6 +314,7 @@ class RigRegistry:
                     clean = validate_rig(upd, known_ids=known)
                     by_id[clean["id"]] = len(rigs)
                     rigs.append(clean)
+            _validate_cluster_graph(rigs)
             self._write_raw(rigs)
             return [dict(r) for r in rigs]
 
@@ -367,7 +412,12 @@ async def probe_single_rig(
     is_placeholder = base_url in _PLACEHOLDER_URLS
     headers: dict[str, str] = {}
     env_name = str(rig.get("api_key_env") or "")
-    tok = (os.environ.get(env_name, "") if env_name else "") or (os.environ.get("OPENLLMS_API_KEY", "") if not env_name else "")
+    if env_name:
+        tok = os.environ.get(env_name, "")
+    elif auth_mode != "none":
+        tok = os.environ.get("OPENLLMS_API_KEY", "")
+    else:
+        tok = ""
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     try:

@@ -268,7 +268,11 @@ def test_a_multiturn(base_url, model, extra_body=None, think_max_tokens=2048):
                 assistant_msg["reasoning"] = msg["reasoning"]
             messages.append(assistant_msg)
             for tc in tcs:
+                if not isinstance(tc, dict):
+                    return {"pass": False, "error": f"step {step} non-object tool_call: {tc!r}", "calls": calls_made}
                 fn = tc.get("function") or {}
+                if not isinstance(fn, dict):
+                    return {"pass": False, "error": f"step {step} invalid function object", "calls": calls_made}
                 name = fn.get("name")
                 raw_args = fn.get("arguments", "")
                 try:
@@ -292,12 +296,16 @@ def test_a_multiturn(base_url, model, extra_body=None, think_max_tokens=2048):
             refund_steps = [calls_made[i]["step"] for i in refund_idxs]
             lookup_idxs = [i for i, c in enumerate(calls_made) if c["name"] == "lookup_user"]
             order_idxs = [i for i, c in enumerate(calls_made) if c["name"] == "get_order"]
-            has_all = bool(lookup_idxs and order_idxs and len(refund_idxs) == 1)
+            has_all = bool(len(lookup_idxs) >= 1 and len(order_idxs) >= 1 and len(refund_idxs) == 1)
             no_extra_tools = set(names) == {"lookup_user", "get_order", "issue_refund"}
+            # Require strict phase order with zero post-refund tool calls.
             order_seq_ok = (
                 has_all
                 and no_extra_tools
-                and (max(lookup_steps) < min(order_steps) < refund_steps[0])
+                and (max(lookup_steps) < min(order_steps))
+                and (max(order_steps) < refund_steps[0])
+                and all(c["step"] <= refund_steps[0] for c in calls_made)
+                and names[-1] == "issue_refund"
             )
             lookup_ok = bool(lookup_idxs) and all(
                 str(calls_made[i]["args"].get("username", "")).strip().lower() == "alice"
@@ -499,11 +507,19 @@ def test_c_forced_and_schema(base_url, model, extra_body=None, think_max_tokens=
         p3.update(extra_body)
     c3, r3, _ = http_json(url, p3)
     if c3 == 200 and (r3.get("choices") or []):
-        txt = (r3["choices"][0].get("message") or {}).get("content") or ""
+        ch3 = r3["choices"][0]
+        msg3 = ch3.get("message") or {}
+        txt = msg3.get("content") or ""
+        tcs3 = msg3.get("tool_calls") or []
+        leaks3 = check_leaks(txt) + check_leaks(msg3.get("reasoning_content") or msg3.get("reasoning") or "")
         try:
             obj = json.loads(txt)
             ok3 = (
-                isinstance(obj, dict)
+                len(r3["choices"]) == 1
+                and ch3.get("finish_reason") == "stop"
+                and not tcs3
+                and not leaks3
+                and isinstance(obj, dict)
                 and set(obj.keys()) == {"city", "population_millions", "is_capital"}
                 and obj.get("city") == "Tokyo"
                 and type(obj.get("population_millions")) is int
@@ -513,7 +529,7 @@ def test_c_forced_and_schema(base_url, model, extra_body=None, think_max_tokens=
         except Exception:
             obj = None
             ok3 = False
-        out["json_schema"] = {"pass": ok3, "http": c3, "content": txt[:160]}
+        out["json_schema"] = {"pass": ok3, "http": c3, "finish_reason": ch3.get("finish_reason"), "leaks": leaks3, "content": txt[:160]}
     else:
         out["json_schema"] = {"pass": False, "http": c3, "error": str(r3)[:200]}
 
@@ -553,10 +569,19 @@ def test_d_streaming(base_url, model, extra_body=None, think_max_tokens=2048):
         if ch.get("error") is not None:
             parse_errors.append(ch)
             continue
-        for c in ch.get("choices") or []:
+        ch_list = ch.get("choices") or []
+        if len(ch_list) > 1:
+            parse_errors.append({"error": f"expected 1 choice, got {len(ch_list)}"})
+            continue
+        for c in ch_list:
             if not isinstance(c, dict):
                 continue
+            if c.get("index", 0) != 0:
+                parse_errors.append({"error": f"unexpected choice index: {c.get('index')!r}"})
+                continue
             if c.get("finish_reason"):
+                if finish_reason is not None and finish_reason != c["finish_reason"]:
+                    parse_errors.append({"error": "conflicting finish_reason"})
                 finish_reason = c["finish_reason"]
             d = c.get("delta") or {}
             if d.get("content"):
@@ -565,8 +590,11 @@ def test_d_streaming(base_url, model, extra_body=None, think_max_tokens=2048):
             if isinstance(r_piece, str) and r_piece:
                 reasoning.append(r_piece)
             for tc in d.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    parse_errors.append({"error": f"non-dict tool_call: {tc!r}"})
+                    continue
                 idx = tc.get("index")
-                if type(idx) is not int or idx < 0:
+                if type(idx) is not int or idx != 0:
                     parse_errors.append({"error": f"invalid tool_call index: {idx!r}"})
                     continue
                 cur = assembled.setdefault(idx, {"id": None, "name": "", "arguments": ""})
@@ -666,7 +694,7 @@ def test_e_anthropic(base_url, model, max_tokens=1024):
     import re as _re
     ok = (
         r2.get("stop_reason") in ("end_turn", "stop")
-        and bool(_re.search(r"(?<!\d)18(?:\.0+)?(?!\d)", txt))
+        and bool(_re.search(r"(?<![\d.\-])18(?:\.0+)?(?!\.\d|\d|:\d)", txt))
         and not leaks
     )
     return {

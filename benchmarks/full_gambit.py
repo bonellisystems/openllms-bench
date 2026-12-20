@@ -9,9 +9,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +59,7 @@ def main() -> int:
     ap.add_argument("--cli-path", default="")
     ap.add_argument("--effort", default="default")
     ap.add_argument("--temperature", type=float, default=0.0)
-    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--max-tokens", type=int, default=None, help="Explicit hard completion token cap (unset = suite default)")
     ap.add_argument("--concurrency", type=int, default=4, help="Parallel item concurrency for supported suites")
     ap.add_argument("--visuals-dir", default="", help="Directory to save generated HTML/3D/Voxel visual artifacts")
     ap.add_argument("--timeout", type=int, default=180)
@@ -83,7 +85,12 @@ def main() -> int:
 
     if not args.suite or not args.model:
         ap.error("--suite and --model are required unless --list or --check is specified")
-    stage_ids = [s.strip() for s in args.suite.split(",") if s.strip()]
+    raw_ids = [s.strip() for s in args.suite.split(",") if s.strip()]
+    if not raw_ids:
+        ap.error("--suite must contain at least one suite ID")
+    if len(raw_ids) != len(set(raw_ids)):
+        ap.error(f"Duplicate suite IDs in --suite: {raw_ids}")
+    stage_ids = raw_ids
     unknown = [s for s in stage_ids if s not in GAMBIT_CATALOG]
     if unknown:
         ap.error(f"Unknown suite(s): {unknown}")
@@ -91,6 +98,10 @@ def main() -> int:
         ap.error("--out (or --out-dir) is required")
     if len(stage_ids) > 1 and args.out:
         ap.error("Use --out-dir instead of --out when running multiple suites")
+    if bool(args.judge_url) != bool(args.judge_model) and (args.judge_provider in ("", "local", "openai-compat")):
+        ap.error("Both --judge-url and --judge-model are required when configuring a local/openai-compat judge")
+    if args.judge_api_key_env and not os.environ.get(args.judge_api_key_env, "").strip():
+        ap.error(f"--judge-api-key-env {args.judge_api_key_env!r} is not set in environment")
 
     tgt = resolve_openai_compat_target(
         args.provider,
@@ -103,10 +114,8 @@ def main() -> int:
     emitter = ProgressEmitter(args.progress_file)
     cache_dir = Path(args.cache_dir)
 
-    bridge_ctx = None
-    judge_client = None
     any_failed = False
-    try:
+    with contextlib.ExitStack() as stack:
         eff_concurrency = max(1, int(args.concurrency or 1))
         if tgt["needs_bridge"]:
             bridge_max_c = 2 if tgt["bridge_mode"].startswith("cli-") else max(4, eff_concurrency)
@@ -124,12 +133,14 @@ def main() -> int:
                 upstream_url=args.url if tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.url else "",
             )
             base_url, api_key = bridge_ctx.start()
+            stack.callback(bridge_ctx.stop)
         else:
             base_url, api_key = tgt["base_url"], tgt["api_key"]
 
+        judge_client = None
         if args.judge_url and args.judge_model:
             j_prov = args.judge_provider or "openai-compat"
-            j_key = os.environ.get(args.judge_api_key_env, "local") if args.judge_api_key_env else (os.environ.get("OPENLLMS_API_KEY", "local") if j_prov == "local" else "local")
+            j_key = os.environ[args.judge_api_key_env].strip() if args.judge_api_key_env else (os.environ.get("OPENLLMS_API_KEY", "local") if j_prov == "local" else "local")
             judge_client = OpenAICompatClient(
                 args.judge_url,
                 args.judge_model,
@@ -139,82 +150,88 @@ def main() -> int:
                 max_tokens=64,
                 no_template_kwargs=(j_prov != "local"),
             )
+            stack.callback(judge_client.close)
 
-        with OpenAICompatClient(
-            base_url,
-            args.model,
-            api_key=api_key,
-            provider=args.provider,
-            timeout_s=float(args.timeout),
-            effort=args.effort,
-            temperature=args.temperature,
-            max_tokens=args.max_tokens,
-            max_connections=max(16, eff_concurrency),
-            no_template_kwargs=args.no_template_kwargs or (not tgt["send_template_kwargs"]),
-        ) as client:
-            for sid in stage_ids:
-                runner = get_stage_runner(sid)
-                meta = GAMBIT_CATALOG[sid]
-                total_hint = meta["fast_n"] if args.fast else meta["default_n"]
-                dest = Path(args.out) if (len(stage_ids) == 1 and args.out) else (Path(args.out_dir or ".") / f"{sid}.json")
-                vis_dir = Path(args.visuals_dir) if args.visuals_dir else (dest.parent / "visuals")
-                emitter.emit(sid, status="running", pillar=sid, completed=0, total=total_hint, message=f"Starting {meta['name']}")
+        client = stack.enter_context(
+            OpenAICompatClient(
+                base_url,
+                args.model,
+                api_key=api_key,
+                provider=args.provider,
+                timeout_s=float(args.timeout),
+                effort=args.effort,
+                temperature=args.temperature,
+                max_tokens=int(args.max_tokens) if args.max_tokens is not None else 2048,
+                explicit_max_tokens=(args.max_tokens is not None),
+                max_connections=max(16, eff_concurrency),
+                no_template_kwargs=args.no_template_kwargs or (not tgt["send_template_kwargs"]),
+            )
+        )
+        for sid in stage_ids:
+            runner = get_stage_runner(sid)
+            meta = GAMBIT_CATALOG[sid]
+            total_hint = meta["fast_n"] if args.fast else meta["default_n"]
+            dest = Path(args.out) if (len(stage_ids) == 1 and args.out) else (Path(args.out_dir or ".") / f"{sid}.json")
+            vis_dir = Path(args.visuals_dir) if args.visuals_dir else (dest.parent / "visuals" / dest.stem)
+            emitter.emit(sid, status="running", pillar=sid, completed=0, total=total_hint, message=f"Starting {meta['name']}")
 
-                def _cb(ev: dict[str, Any], _s=sid) -> None:
-                    emitter.emit(
-                        _s,
-                        status=str(ev.get("status") or "running"),
-                        pillar=str(ev.get("pillar") or _s),
-                        completed=int(ev.get("completed") or 0),
-                        total=int(ev.get("total") or total_hint),
-                        score_pct=ev.get("score_pct"),
-                        tps=ev.get("tps"),
-                        leaks=int(ev.get("leaks") or 0),
-                        errors=int(ev.get("errors") or 0),
-                    )
+            def _cb(ev: dict[str, Any], _s=sid) -> None:
+                emitter.emit(
+                    _s,
+                    status=str(ev.get("status") or "running"),
+                    pillar=str(ev.get("pillar") or _s),
+                    completed=int(ev.get("completed") or 0),
+                    total=int(ev.get("total") or total_hint),
+                    score_pct=ev.get("score_pct"),
+                    tps=ev.get("tps"),
+                    leaks=int(ev.get("leaks") or 0),
+                    errors=int(ev.get("errors") or 0),
+                )
 
+            try:
+                result = runner(
+                    client,
+                    fast=args.fast,
+                    cache_dir=cache_dir,
+                    judge_client=judge_client,
+                    concurrency=eff_concurrency,
+                    visuals_dir=vis_dir,
+                    on_progress=_cb,
+                )
+                result["model"] = args.model
+                result["provider"] = args.provider
+                result["transport"] = tgt["transport"]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.stem}_", suffix=".tmp")
                 try:
-                    result = runner(
-                        client,
-                        fast=args.fast,
-                        cache_dir=cache_dir,
-                        judge_client=judge_client,
-                        concurrency=eff_concurrency,
-                        visuals_dir=vis_dir,
-                        on_progress=_cb,
-                    )
-                    result["model"] = args.model
-                    result["provider"] = args.provider
-                    result["transport"] = tgt["transport"]
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-                    s = result["summary"]
-                    ok_suite = s["state"] == "scored"
-                    if not ok_suite:
-                        any_failed = True
-                    emitter.emit(
-                        sid,
-                        status="done" if ok_suite else "failed",
-                        pillar=sid,
-                        completed=s["n"],
-                        total=s["n"],
-                        score_pct=s["score_pct"],
-                        tps=s["tps"],
-                        leaks=s["leaks"],
-                        errors=s["errors"],
-                        message=f"{s['passed']}/{s['n']} ({s['score_pct']}%)" if ok_suite else f"invalid ({s['errors']} errors)",
-                    )
-                    print(f"[{sid}] state={s['state']} score={s['score_pct']}% ({s['passed']}/{s['n']}, errors={s['errors']}) -> {dest}", flush=True)
-                except Exception as exc:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                        tf.write(json.dumps(result, indent=2, allow_nan=False) + "\n")
+                    Path(tmp_name).replace(dest)
+                except Exception:
+                    Path(tmp_name).unlink(missing_ok=True)
+                    raise
+                s = result["summary"]
+                ok_suite = s["state"] == "scored"
+                if not ok_suite:
                     any_failed = True
-                    msg = redact_secrets(str(exc))
-                    emitter.emit(sid, status="failed", pillar=sid, completed=0, total=total_hint, errors=1, message=msg[:240])
-                    print(f"[{sid}] FAILED: {msg}", file=sys.stderr, flush=True)
-    finally:
-        if judge_client is not None:
-            judge_client.close()
-        if bridge_ctx is not None:
-            bridge_ctx.stop()
+                emitter.emit(
+                    sid,
+                    status="done" if ok_suite else "failed",
+                    pillar=sid,
+                    completed=s["n"],
+                    total=s["n"],
+                    score_pct=s["score_pct"],
+                    tps=s["tps"],
+                    leaks=s["leaks"],
+                    errors=s["errors"],
+                    message=f"{s['passed']}/{s['n']} ({s['score_pct']}%)" if ok_suite else f"invalid ({s['errors']} errors)",
+                )
+                print(f"[{sid}] state={s['state']} score={s['score_pct']}% ({s['passed']}/{s['n']}, errors={s['errors']}) -> {dest}", flush=True)
+            except Exception as exc:
+                any_failed = True
+                msg = redact_secrets(str(exc))
+                emitter.emit(sid, status="failed", pillar=sid, completed=0, total=total_hint, errors=1, message=msg[:240])
+                print(f"[{sid}] FAILED: {msg}", file=sys.stderr, flush=True)
     return 1 if any_failed else 0
 
 

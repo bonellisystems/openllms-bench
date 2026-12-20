@@ -19,6 +19,7 @@ import argparse
 import html as H
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -192,6 +193,9 @@ def validate_card_data(data: Any) -> list[str]:
                 if not isinstance(pname, str) or not pname.strip():
                     errs.append(f"intelligence_column.pillars[{p_idx}] missing non-empty string 'name'")
                     continue
+                if pname in by_name:
+                    errs.append(f"intelligence_column.pillars contains duplicate pillar {pname!r}")
+                    continue
                 by_name[pname] = p
             for req in _canonical_pillars_for(str(schema)):
                 if req not in by_name:
@@ -236,7 +240,7 @@ def _e(val: Any) -> str:
 
 def _pill_cls(tone: Any) -> str:
     t = (tone if isinstance(tone, str) else "cyan").lower()
-    return t if t in ("cyan", "green", "amber", "purple", "pink", "red") else "cyan"
+    return t if t in ("cyan", "green", "amber", "purple", "pink", "red", "slate") else "cyan"
 
 
 def render_html(data: dict[str, Any]) -> str:
@@ -292,7 +296,7 @@ def render_html(data: dict[str, Any]) -> str:
     # Left Column: Goodput SLO Ladder
     slo_rows_html = []
     for row in spd["slo_ladder"][:7]:
-        status = str(row.get("status", "PASS"))
+        status = str(row.get("status") if row.get("status") is not None else "—")
         su = status.upper()
         st_cls = "st-cliff" if ("CLIFF" in su or "FAIL" in su) else ("st-max" if "MAX" in su else ("st-peak" if "PEAK" in su else "st-pass"))
         hi_cls = " row-cliff" if ("CLIFF" in su or "FAIL" in su) else (" row-max" if "MAX" in su else "")
@@ -409,7 +413,7 @@ def render_html(data: dict[str, Any]) -> str:
     # Right Column: Verification Gates
     gates_html = []
     for g in eng["verification_gates"][:6]:
-        tone = _pill_cls(g.get("tone", "green"))
+        tone = _pill_cls(g.get("tone", "slate"))
         gates_html.append(
             f'<div class="gate-row">'
             f'<span class="gate-k">{_e(g.get("label", ""))}</span>'
@@ -738,7 +742,7 @@ def render_html(data: dict[str, Any]) -> str:
     <div class="panel">
       <div class="phdr">
         <div class="ptitle"><span class="dot dot-cyan"></span>{_e(intel.get("title", "INTELLIGENCE CEILINGS (FRONTIER IQ v3)" if is_v3_1 else ("INTELLIGENCE CEILINGS (1,638 FRONTIER IQ v2)" if is_v3 else "INTELLIGENCE CEILINGS (1,108 IQ + 23 V4)")))}</div>
-        <div class="psub">{_e(intel.get("subtitle", "0 Leaks · $0 Local Grading"))}</div>
+        <div class="psub">{_e(intel.get("subtitle", "Intelligence Pillars"))}</div>
       </div>
       <div class="pbars">{"".join(bars_html)}</div>
       {voxel_html}
@@ -748,7 +752,7 @@ def render_html(data: dict[str, Any]) -> str:
     <div class="panel">
       <div class="phdr">
         <div class="ptitle"><span class="dot dot-green"></span>{_e(eng.get("title", "ENGINE STACK & VERIFICATION"))}</div>
-        <div class="psub">{_e(eng.get("subtitle", "100% Lossless Gate"))}</div>
+        <div class="psub">{_e(eng.get("subtitle", "VERIFICATION GATE"))}</div>
       </div>
       <div class="wins-grid">{"".join(wins_html)}</div>
       <div class="sec-lbl">ZERO-COMPROMISE VERIFICATION GATE</div>
@@ -778,7 +782,10 @@ def optimize_png_under_1mb(png_path: Path, max_bytes: int = 980_000) -> int:
         im = Image.open(png_path).convert("RGBA")
         # Fast adaptive palette quantization keeps razor-sharp typography at ~350-550 KiB
         q = im.convert("RGB").quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-        tmp_path = png_path.with_suffix(".opt.tmp.png")
+        import tempfile
+        fd, tmp_str = tempfile.mkstemp(dir=str(png_path.parent), prefix=".opt_", suffix=".png")
+        os.close(fd)
+        tmp_path = Path(tmp_str)
         try:
             q.save(tmp_path, format="PNG", optimize=True)
             new_sz = tmp_path.stat().st_size

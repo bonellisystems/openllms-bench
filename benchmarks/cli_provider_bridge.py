@@ -97,6 +97,10 @@ def _int_or_none(val: Any) -> int | None:
     return val
 
 
+class _BridgeAuthError(ValueError):
+    """Raised on explicit credential/authentication failure (maps to HTTP 401)."""
+
+
 def _extract_usage_from_claude(obj: dict[str, Any]) -> dict[str, int] | None:
     u = obj.get("usage")
     if not isinstance(u, dict):
@@ -105,7 +109,10 @@ def _extract_usage_from_claude(obj: dict[str, Any]) -> dict[str, int] | None:
     out = _int_or_none(u.get("output_tokens"))
     if inp is None or out is None:
         return None
-    return {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out}
+    cache_read = _int_or_none(u.get("cache_read_input_tokens")) or 0
+    cache_create = _int_or_none(u.get("cache_creation_input_tokens")) or 0
+    total_in = inp + cache_read + cache_create
+    return {"prompt_tokens": total_in, "completion_tokens": out, "total_tokens": total_in + out}
 
 
 def _extract_usage_from_gemini(obj: dict[str, Any]) -> dict[str, int] | None:
@@ -161,7 +168,7 @@ def _parse_last_json_object(stdout: str) -> dict[str, Any] | None:
 def _parse_claude_output(stdout: str) -> tuple[str, dict[str, int] | None, str | None]:
     raw = (stdout or "").strip()
     if not raw:
-        return "", None, None
+        return "", None, "Claude CLI returned empty stdout"
     obj = _parse_last_json_object(raw)
     if obj is not None:
         if obj.get("is_error"):
@@ -169,13 +176,14 @@ def _parse_claude_output(stdout: str) -> tuple[str, dict[str, int] | None, str |
         text = obj.get("result")
         if isinstance(text, str):
             return text, _extract_usage_from_claude(obj), None
-    return raw, None, None
+        return "", None, "Claude CLI JSON output missing string 'result' field"
+    return "", None, "Claude CLI returned non-JSON output"
 
 
 def _parse_gemini_output(stdout: str) -> tuple[str, dict[str, int] | None, str | None]:
     raw = (stdout or "").strip()
     if not raw:
-        return "", None, None
+        return "", None, "Gemini CLI returned empty stdout"
     obj = _parse_last_json_object(raw)
     if obj is not None:
         if obj.get("error"):
@@ -183,16 +191,18 @@ def _parse_gemini_output(stdout: str) -> tuple[str, dict[str, int] | None, str |
         for k in ("response", "text", "result"):
             if isinstance(obj.get(k), str):
                 return obj[k], _extract_usage_from_gemini(obj), None
+        return "", None, "Gemini CLI JSON output missing 'response'/'text'/'result'"
     return raw, None, None
 
 
 def _parse_codex_output(stdout: str) -> tuple[str, dict[str, int] | None, str | None]:
     raw = (stdout or "").strip()
     if not raw:
-        return "", None, None
+        return "", None, "Codex CLI returned empty stdout"
     last_msg = ""
     usage: dict[str, int] | None = None
     saw_json = False
+    saw_turn_completed = False
     for line in raw.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -215,6 +225,7 @@ def _parse_codex_output(stdout: str) -> tuple[str, dict[str, int] | None, str | 
                     if parts:
                         last_msg = "\n".join(parts)
         elif etype == "turn.completed":
+            saw_turn_completed = True
             u = ev.get("usage")
             if isinstance(u, dict):
                 inp = _int_or_none(u.get("input_tokens"))
@@ -227,6 +238,8 @@ def _parse_codex_output(stdout: str) -> tuple[str, dict[str, int] | None, str | 
         elif isinstance(ev.get("result"), str):
             last_msg = ev["result"]
     if saw_json:
+        if not saw_turn_completed or not last_msg:
+            return "", None, "Codex CLI JSONL stream incomplete (missing turn.completed or agent_message)"
         return last_msg, usage, None
     return raw, None, None
 
@@ -480,11 +493,9 @@ class _BridgeState:
         effort = str(body.get("reasoning_effort") or "").lower()
         if effort == "none":
             effort = ""
-        sep_sys = self.mode == "cli-claude"
+        # Keep all prompt content (including system instructions) off argv on cli-claude.
+        sep_sys = False
         sys_prompt, stdin_prompt = render_messages_for_cli(messages, separate_system=sep_sys)
-        if sep_sys and sys_prompt.startswith("-"):
-            stdin_prompt = f"[System Instructions]\n{sys_prompt}\n\n{stdin_prompt}"
-            sys_prompt = ""
         try:
             cmd = build_cli_command(
                 self.mode,
@@ -533,7 +544,10 @@ class _BridgeState:
         return 200, _make_openai_response(model or self.mode, text, usage=usage)
 
     def handle_anthropic(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        key = resolve_api_key("anthropic", api_key=self.api_key, api_key_env=self.api_key_env, auth_mode=self.auth_mode, token_cmd=self.token_cmd)
+        try:
+            key = resolve_api_key("anthropic", api_key=self.api_key, api_key_env=self.api_key_env, auth_mode=self.auth_mode, token_cmd=self.token_cmd)
+        except ValueError as exc:
+            raise _BridgeAuthError(str(exc)) from exc
         model = str(body.get("model") or self.default_model)
         messages_in = body.get("messages") or []
         sys_parts: list[str] = []
@@ -555,7 +569,7 @@ class _BridgeState:
             if not isinstance(m, dict):
                 continue
             role = str(m.get("role") or "user").lower()
-            if role == "system":
+            if role in ("system", "developer"):
                 txt = _extract_text(m.get("content"))
                 if txt:
                     sys_parts.append(txt)
@@ -573,18 +587,26 @@ class _BridgeState:
                     try:
                         inp = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                     except (ValueError, TypeError):
-                        inp = {}
+                        return 400, {"error": {"message": f"Invalid JSON tool arguments for {fn.get('name')!r}", "type": "invalid_request_error"}}
+                    if not isinstance(inp, dict):
+                        return 400, {"error": {"message": f"Tool arguments for {fn.get('name')!r} must be a JSON object", "type": "invalid_request_error"}}
                     blocks.append({
                         "type": "tool_use",
                         "id": str(tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
                         "name": str(fn.get("name") or ""),
-                        "input": inp if isinstance(inp, dict) else {},
+                        "input": inp,
                     })
                 _append_msg("assistant", blocks)
-            else:
+            elif role == "user":
                 _append_msg("user", _openai_content_to_anthropic_blocks(m.get("content")))
+            else:
+                return 400, {"error": {"message": f"Unsupported message role {role!r}", "type": "invalid_request_error"}}
 
-        max_tok = int(body.get("max_tokens") or 1024)
+        raw_mt = body.get("max_tokens")
+        raw_mct = body.get("max_completion_tokens")
+        if raw_mt is not None and raw_mct is not None and int(raw_mt) != int(raw_mct):
+            return 400, {"error": {"message": "Conflicting max_tokens and max_completion_tokens", "type": "invalid_request_error"}}
+        max_tok = int(raw_mct if raw_mct is not None else (raw_mt if raw_mt is not None else 1024))
         payload: dict[str, Any] = {
             "model": model,
             "max_tokens": max_tok,
@@ -592,6 +614,15 @@ class _BridgeState:
         }
         if sys_parts:
             payload["system"] = "\n\n".join(sys_parts)
+        stop_val = body.get("stop")
+        if isinstance(stop_val, str) and stop_val:
+            payload["stop_sequences"] = [stop_val]
+        elif isinstance(stop_val, list) and stop_val:
+            payload["stop_sequences"] = [str(s) for s in stop_val if isinstance(s, str)]
+
+        tc_opt = body.get("tool_choice")
+        disable_parallel = body.get("parallel_tool_calls") is False
+        forced_tool = False
         if body.get("tools"):
             anth_tools: list[dict[str, Any]] = []
             for t in body["tools"]:
@@ -602,33 +633,55 @@ class _BridgeState:
                         "description": str(fn.get("description") or ""),
                         "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
                     })
-            if anth_tools:
+            if tc_opt == "none":
+                payload["tool_choice"] = {"type": "none"}
+                if anth_tools:
+                    payload["tools"] = anth_tools
+            elif anth_tools:
                 payload["tools"] = anth_tools
-        tc_opt = body.get("tool_choice")
-        if tc_opt == "auto":
-            payload["tool_choice"] = {"type": "auto"}
-        elif tc_opt == "required":
-            payload["tool_choice"] = {"type": "any"}
-        elif isinstance(tc_opt, dict) and (tc_opt.get("function") or {}).get("name"):
-            payload["tool_choice"] = {"type": "tool", "name": str(tc_opt["function"]["name"])}
+                if tc_opt == "auto":
+                    tc_obj: dict[str, Any] = {"type": "auto"}
+                    if disable_parallel:
+                        tc_obj["disable_parallel_tool_use"] = True
+                    payload["tool_choice"] = tc_obj
+                elif tc_opt == "required":
+                    forced_tool = True
+                    tc_obj = {"type": "any"}
+                    if disable_parallel:
+                        tc_obj["disable_parallel_tool_use"] = True
+                    payload["tool_choice"] = tc_obj
+                elif isinstance(tc_opt, dict) and (tc_opt.get("function") or {}).get("name"):
+                    forced_tool = True
+                    tc_obj = {"type": "tool", "name": str(tc_opt["function"]["name"])}
+                    if disable_parallel:
+                        tc_obj["disable_parallel_tool_use"] = True
+                    payload["tool_choice"] = tc_obj
+                elif disable_parallel:
+                    payload["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
 
         effort = str(body.get("reasoning_effort") or "").lower()
         thinking_on = effort in ("minimal", "low", "medium", "high", "xhigh", "max")
         if thinking_on:
+            if forced_tool:
+                return 400, {"error": {"message": "Forced tool_choice ('required'/named) is incompatible with Anthropic extended thinking", "type": "invalid_request_error"}}
             budgets = {"minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 12288, "max": 16384}
-            budget = budgets[effort]
-            if max_tok <= budget:
-                payload["max_tokens"] = budget + 1024
-            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            req_budget = budgets[effort]
+            if max_tok <= 1024:
+                return 400, {"error": {"message": f"max_tokens={max_tok} is too small for extended thinking (requires > 1024)", "type": "invalid_request_error"}}
+            eff_budget = min(req_budget, max_tok - 1)
+            payload["thinking"] = {"type": "enabled", "budget_tokens": eff_budget}
         elif body.get("temperature") is not None:
             payload["temperature"] = float(body["temperature"])
         elif body.get("top_p") is not None:
             payload["top_p"] = float(body["top_p"])
 
         base_ep = (self.upstream_url or "https://api.anthropic.com").rstrip("/")
-        if base_ep.endswith("/v1"):
-            base_ep = base_ep[:-3]
-        endpoint = base_ep + "/v1/messages"
+        if base_ep.endswith("/v1/messages"):
+            endpoint = base_ep
+        else:
+            if base_ep.endswith("/v1"):
+                base_ep = base_ep[:-3]
+            endpoint = base_ep + "/v1/messages"
         auth_headers = (
             {"Authorization": f"Bearer {key}"}
             if self.auth_mode == "bearer_oauth"
@@ -651,24 +704,31 @@ class _BridgeState:
         blocks = data.get("content") or []
         text = "".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
         thinking_txt = "".join(str(b.get("thinking") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "thinking") or None
-        tool_calls = [
-            {
-                "id": str(b.get("id") or f"call_{i}"),
-                "type": "function",
-                "function": {"name": str(b.get("name") or ""), "arguments": json.dumps(b.get("input") or {})},
-            }
-            for i, b in enumerate(blocks)
-            if isinstance(b, dict) and b.get("type") == "tool_use"
-        ]
         stop = data.get("stop_reason")
-        finish = "tool_calls" if tool_calls else ("length" if stop == "max_tokens" else "stop")
+        if stop == "max_tokens":
+            finish = "length"
+            tool_calls = []
+        else:
+            tool_calls = [
+                {
+                    "id": str(b.get("id") or f"call_{i}"),
+                    "type": "function",
+                    "function": {"name": str(b.get("name") or ""), "arguments": json.dumps(b.get("input") or {})},
+                }
+                for i, b in enumerate(blocks)
+                if isinstance(b, dict) and b.get("type") == "tool_use"
+            ]
+            finish = "tool_calls" if tool_calls else ("content_filter" if stop == "refusal" else "stop")
         usage_raw = data.get("usage")
         usage = None
         if isinstance(usage_raw, dict):
             inp = _int_or_none(usage_raw.get("input_tokens"))
             out = _int_or_none(usage_raw.get("output_tokens"))
             if inp is not None and out is not None:
-                usage = {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out}
+                c_read = _int_or_none(usage_raw.get("cache_read_input_tokens")) or 0
+                c_create = _int_or_none(usage_raw.get("cache_creation_input_tokens")) or 0
+                total_in = inp + c_read + c_create
+                usage = {"prompt_tokens": total_in, "completion_tokens": out, "total_tokens": total_in + out}
         return 200, _make_openai_response(
             str(data.get("model") or model),
             text,
@@ -678,18 +738,25 @@ class _BridgeState:
             reasoning_content=thinking_txt,
         )
 
-    def _get_cached_adc_token(self) -> str:
-        now = time.monotonic()
+    def _invalidate_adc_token(self) -> None:
         with self._adc_lock:
+            self._adc_token = ""
+            self._adc_expiry = 0.0
+
+    def _get_cached_adc_token(self) -> str:
+        with self._adc_lock:
+            now = time.monotonic()
             if self._adc_token and now < self._adc_expiry:
                 return self._adc_token
-            tok = resolve_api_key("google", api_key=self.api_key, api_key_env=self.api_key_env, auth_mode="oauth_adc", token_cmd=self.token_cmd)
+            try:
+                tok = resolve_api_key("google", api_key=self.api_key, api_key_env=self.api_key_env, auth_mode="oauth_adc", token_cmd=self.token_cmd)
+            except (ValueError, RuntimeError) as exc:
+                raise _BridgeAuthError(str(exc)) from exc
             self._adc_token = tok
-            self._adc_expiry = now + 2700.0
+            self._adc_expiry = time.monotonic() + 2700.0
             return tok
 
     def handle_vertex(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        tok = self._get_cached_adc_token()
         if self.upstream_url:
             endpoint = self.upstream_url + ("/chat/completions" if not self.upstream_url.endswith("/chat/completions") else "")
         else:
@@ -699,25 +766,34 @@ class _BridgeState:
             endpoint = f"https://{host}/v1/projects/{self.vertex_project}/locations/{self.vertex_location}/endpoints/openapi/chat/completions"
         fwd = dict(body)
         fwd["stream"] = False
+        fwd.pop("stream_options", None)
         fwd.pop("chat_template_kwargs", None)
-        mdl = str(fwd.get("model") or self.default_model or "")
-        if mdl and "/" not in mdl:
-            fwd["model"] = f"google/{mdl}"
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(fwd).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
-            method="POST",
-        )
-        try:
-            with self.sem, urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_body = redact_secrets(exc.read().decode("utf-8", errors="replace")[:400])
-            return exc.code, {"error": {"message": err_body, "type": "upstream_http_error"}}
-        except Exception as exc:
-            return 502, {"error": {"message": redact_secrets(str(exc)), "type": "upstream_error"}}
-        return 200, data
+        mdl = str(fwd.get("model") or self.default_model or "").strip()
+        if not mdl:
+            return 400, {"error": {"message": "model is required", "type": "invalid_request_error"}}
+        fwd["model"] = mdl if "/" in mdl else f"google/{mdl}"
+        encoded = json.dumps(fwd).encode("utf-8")
+        for attempt in range(2):
+            tok = self._get_cached_adc_token()
+            req = urllib.request.Request(
+                endpoint,
+                data=encoded,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                method="POST",
+            )
+            try:
+                with self.sem, urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                return 200, data
+            except urllib.error.HTTPError as exc:
+                err_body = redact_secrets(exc.read().decode("utf-8", errors="replace")[:400])
+                if exc.code == 401 and attempt == 0:
+                    self._invalidate_adc_token()
+                    continue
+                return exc.code, {"error": {"message": err_body, "type": "upstream_http_error"}}
+            except Exception as exc:
+                return 502, {"error": {"message": redact_secrets(str(exc)), "type": "upstream_error"}}
+        return 401, {"error": {"message": "Vertex authentication failed after token refresh", "type": "auth_error"}}
 
 
 def _make_handler(state: _BridgeState) -> type[BaseHTTPRequestHandler]:
@@ -780,10 +856,10 @@ def _make_handler(state: _BridgeState) -> type[BaseHTTPRequestHandler]:
                     code, resp = state.handle_vertex(body)
                 else:
                     code, resp = 500, {"error": {"message": f"Unsupported mode {state.mode!r}"}}
+            except _BridgeAuthError as exc:
+                code, resp = 401, {"error": {"message": redact_secrets(str(exc)), "type": "auth_error"}}
             except ValueError as exc:
-                msg = redact_secrets(str(exc))
-                status_c = 401 if ("key" in msg.lower() or "token" in msg.lower() or "env" in msg.lower()) else 400
-                code, resp = status_c, {"error": {"message": msg, "type": "bridge_config_error"}}
+                code, resp = 400, {"error": {"message": redact_secrets(str(exc)), "type": "bridge_config_error"}}
             except Exception as exc:
                 code, resp = 500, {"error": {"message": redact_secrets(str(exc)), "type": "bridge_error"}}
 
@@ -826,7 +902,7 @@ class BridgeHandle:
             raise ValueError(f"Unsupported bridge mode {mode!r}; expected one of {VALID_MODES}")
         self.host = host
         self.port = port
-        self.token = secrets.token_urlsafe(24)
+        self.token = os.environ.get("OPENLLMS_BRIDGE_TOKEN", "").strip() or secrets.token_urlsafe(24)
         self.state = _BridgeState(
             mode=mode,
             token=self.token,

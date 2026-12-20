@@ -122,7 +122,7 @@ def _norm_exact_text(s: str) -> str:
 
 
 def _strict_answer_match(pred: str, target: str) -> bool:
-    if not pred or not target:
+    if pred == "" or target == "":
         return False
     if _norm_exact_text(pred) == _norm_exact_text(target):
         return True
@@ -131,7 +131,8 @@ def _strict_answer_match(pred: str, target: str) -> bool:
 
 def _eval_math_500_row(item: dict[str, Any], pred_text: str) -> bool:
     ans = extract_boxed(pred_text)
-    return math_answers_match(ans, str(item["answer"]))
+    raw_tgt = item.get("answer")
+    return math_answers_match(ans, "" if raw_tgt is None else str(raw_tgt))
 
 
 def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
@@ -144,17 +145,18 @@ def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
     passed = errors = leaks = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
-        prompt = f"Solve the following math problem. Put your final answer inside \\boxed{{...}}.\n\n{it['problem']}"
         try:
+            prompt = f"Solve the following math problem. Put your final answer inside \\boxed{{...}}.\n\n{it['problem']}"
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024))
             ok = _eval_math_500_row(it, rep["content"])
+            raw_tgt = it.get("answer")
             return {
                 "id": str(it.get("unique_id") or idx),
                 "status": "pass" if ok else "wrong",
                 "completion_tokens": rep["completion_tokens"],
                 "leaks": rep["leaks"],
                 "pred": extract_boxed(rep["content"])[:80],
-                "target": str(it["answer"])[:80],
+                "target": ("" if raw_tgt is None else str(raw_tgt))[:80],
             }
         except Exception as exc:
             return {"id": str(it.get("unique_id") or idx), "status": "error", "error": str(exc)[:200]}
@@ -167,7 +169,7 @@ def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
         _emit(on_progress, "math_500", done, total, passed, errors, leaks)
 
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
-    return summarize_rows("math_500", rows, time.perf_counter() - t0, meta=meta)
+    return summarize_rows("math_500", rows, time.perf_counter() - t0, meta=meta, expected_n=cap)
 
 
 def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
@@ -190,16 +192,17 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
     passed = errors = leaks = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
-        prompt = (
-            f"{it['question']}\n"
-            f"A. {it['option_a']}\nB. {it['option_b']}\nC. {it['option_c']}\nD. {it['option_d']}\n"
-            "Answer with a single letter A, B, C, or D."
-        )
         lang = it["_lang"]
         try:
+            prompt = (
+                f"{it['question']}\n"
+                f"A. {it['option_a']}\nB. {it['option_b']}\nC. {it['option_c']}\nD. {it['option_d']}\n"
+                "Answer with a single letter A, B, C, or D."
+            )
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(512))
             pick = extract_mcq(rep["content"], "ABCD")
-            ok = pick == str(it["answer"]).strip().upper()
+            raw_ans = it.get("answer")
+            ok = pick == ("" if raw_ans is None else str(raw_ans)).strip().upper()
             return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
             return {"id": f"{lang}/{idx}", "lang": lang, "status": "error", "error": str(exc)[:200]}
@@ -211,16 +214,27 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
         leaks += int(row.get("leaks") or 0)
         _emit(on_progress, "global_mmlu_lite", done, total, passed, errors, leaks)
 
+    expected_n = per_lang * len(GLOBAL_MMLU_LANGS)
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
-    lang_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    lang_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for row in rows:
         lg = str(row.get("lang") or "")
         if lg:
             lang_stats[lg][0] += 1
             lang_stats[lg][1] += int(row.get("status") == "pass")
-    by_lang = {k: round(100.0 * v[1] / v[0], 2) for k, v in sorted(lang_stats.items()) if v[0] > 0}
-    macro = round(sum(by_lang.values()) / len(by_lang), 2) if by_lang else None
-    return summarize_rows("global_mmlu_lite", rows, time.perf_counter() - t0, meta=meta, extra={"by_language": by_lang, "macro_pct": macro})
+            lang_stats[lg][2] += int(row.get("status") == "error")
+    any_lang_err = any(v[2] > 0 for v in lang_stats.values())
+    by_lang = {
+        k: (round(100.0 * v[1] / v[0], 2) if v[2] == 0 else None)
+        for k, v in sorted(lang_stats.items())
+        if v[0] > 0
+    }
+    valid_langs = [v for v in by_lang.values() if isinstance(v, (int, float))]
+    macro = round(sum(valid_langs) / len(valid_langs), 2) if (by_lang and not any_lang_err and len(valid_langs) == len(by_lang)) else None
+    return summarize_rows(
+        "global_mmlu_lite", rows, time.perf_counter() - t0, meta=meta,
+        expected_n=expected_n, extra={"by_language": by_lang, "macro_pct": macro},
+    )
 
 
 def _norm_lcr_key(s: str) -> str:
@@ -264,11 +278,12 @@ def _assemble_aa_lcr_docs(
     chunks: list[str] = []
     for name in names:
         key = _norm_lcr_key(name)
-        txt = by_set_name.get((doc_set, key))
-        if txt is None:
+        if doc_set:
+            txt = by_set_name.get((doc_set, key))
+        else:
             txt = by_name.get(key)
-        if txt is None:
-            raise RuntimeError(f"AA-LCR document missing from zip: set={doc_set!r} file={name!r}")
+        if txt is None or not txt.strip():
+            raise RuntimeError(f"AA-LCR document missing or empty in zip: set={doc_set!r} file={name!r}")
         chunks.append(f"--- FILE: {name} ---\n{txt}")
     docs = "\n\n".join(chunks).strip()
     if not docs:
@@ -278,11 +293,12 @@ def _assemble_aa_lcr_docs(
 
 def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["aa_lcr"]
+    cap = meta["fast_n"] if fast else meta["default_n"]
     csv_path = download_cached(AA_LCR_URL, cache_dir / "gambit", filename="AA-LCR_Dataset.csv")
     zip_path = download_cached(AA_LCR_ZIP_URL, cache_dir / "gambit", filename="AA-LCR_extracted-text.zip")
     by_set_name, by_name = _load_aa_lcr_doc_index(zip_path)
     with csv_path.open(encoding="utf-8-sig", newline="") as fh:
-        items = list(csv.DictReader(fh))[: (meta["fast_n"] if fast else meta["default_n"])]
+        items = list(csv.DictReader(fh))[:cap]
     t0 = time.perf_counter()
     passed = errors = leaks = 0
 
@@ -290,10 +306,10 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
         qid = str(it.get("question_id") or idx)
         try:
             docs = _assemble_aa_lcr_docs(it, by_set_name, by_name)
-            q = str(it.get("question") or "")
-            target = str(it.get("answer") or "")
+            q = "" if it.get("question") is None else str(it.get("question"))
+            target = "" if it.get("answer") is None else str(it.get("answer"))
             prompt = f"{docs}\n\nQuestion: {q}\nGive only the concise exact final answer."
-            rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024), timeout_s=300.0)
+            rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024), timeout_s=max(300.0, client.timeout_s))
             pred = rep["content"].strip()
             if judge_client is not None:
                 ok = judge_answer(q, target, pred, judge_client, system_prompt=_AA_LCR_JUDGE_SYSTEM)
@@ -312,7 +328,13 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
 
     # Keep 100K long-context requests serialized so single >64K big slots are never contended.
     rows = run_parallel(items, _work, concurrency=1, on_item_done=_done)
-    return summarize_rows("aa_lcr", rows, time.perf_counter() - t0, meta=meta, extra={"used_judge": judge_client is not None})
+    return summarize_rows(
+        "aa_lcr", rows, time.perf_counter() - t0, meta=meta,
+        expected_n=cap,
+        grading_mode="llm_judge" if judge_client is not None else "deterministic",
+        judge_model=judge_client.model if judge_client is not None else "",
+        extra={"used_judge": judge_client is not None},
+    )
 
 
 def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
@@ -325,15 +347,16 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
     import pyarrow.parquet as pq
 
     meta = GAMBIT_CATALOG["hle_diamond"]
+    cap = meta["fast_n"] if fast else meta["default_n"]
     path = download_cached(HLE_DIAMOND_PARQUET, cache_dir / "gambit", filename="hle_diamond.parquet", bearer_token=token)
     raw = pq.read_table(path).to_pylist()
-    items = [r for r in raw if not r.get("image")][: (meta["fast_n"] if fast else meta["default_n"])]
+    items = [r for r in raw if not r.get("image")][:cap]
     t0 = time.perf_counter()
     passed = errors = leaks = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
-        q = str(it.get("question") or "")
-        target = str(it.get("answer") or "")
+        q = "" if it.get("question") is None else str(it.get("question"))
+        target = "" if it.get("answer") is None else str(it.get("answer"))
         try:
             rep = client.chat([{"role": "user", "content": q + "\n\nGive your concise final answer."}], max_tokens=client.effective_max_tokens(1024))
             pred = extract_boxed(rep["content"]) if "\\boxed" in rep["content"] else rep["content"].strip()
@@ -353,7 +376,13 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
         _emit(on_progress, "hle_diamond", done, total, passed, errors, leaks)
 
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
-    return summarize_rows("hle_diamond", rows, time.perf_counter() - t0, meta=meta, extra={"used_judge": judge_client is not None})
+    return summarize_rows(
+        "hle_diamond", rows, time.perf_counter() - t0, meta=meta,
+        expected_n=cap,
+        grading_mode="llm_judge" if judge_client is not None else "deterministic",
+        judge_model=judge_client.model if judge_client is not None else "",
+        extra={"used_judge": judge_client is not None},
+    )
 
 
 def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
@@ -361,12 +390,16 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
 
     meta = GAMBIT_CATALOG["mmmu_pro"]
     cap = meta["fast_n"] if fast else meta["default_n"]
+    # Draw evenly across ALL shards so shard 1 is always covered.
+    per_shard = math.ceil(cap / len(MMMU_PRO_SHARDS))
+    shard_counts: list[int] = []
     items: list[dict[str, Any]] = []
     for s_idx, url in enumerate(MMMU_PRO_SHARDS):
         path = download_cached(url, cache_dir / "gambit", filename=f"mmmu_pro_10opt_shard{s_idx}.parquet")
-        items.extend(pq.read_table(path).to_pylist())
-        if len(items) >= cap:
-            break
+        shard_rows = pq.read_table(path).to_pylist()
+        take = shard_rows[:per_shard]
+        shard_counts.append(len(take))
+        items.extend(take)
     items = items[:cap]
     t0 = time.perf_counter()
     passed = errors = leaks = 0
@@ -384,13 +417,15 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
             opts = parse_mmmu_options(it.get("options"))
             if not opts:
                 raise RuntimeError(f"MMMU-Pro row {rid} options failed to parse")
-            letters = "ABCDEFGHIJ"
+            letters = "ABCDEFGHIJ"[:len(opts)]
             opt_lines = "\n".join(f"{letters[i]}. {o}" for i, o in enumerate(opts) if i < len(letters))
-            prompt = f"{it.get('question', '')}\n{opt_lines}\nRespond with a single letter A-J."
+            img_note = f"\nImages attached: {len(images)}." if len(images) > 1 else ""
+            prompt = f"{it.get('question', '')}{img_note}\n{opt_lines}\nRespond with a single letter from {letters}."
             msgs = _build_vision_messages(prompt, images)
             rep = client.chat(msgs, max_tokens=client.effective_max_tokens(512))
-            pick = extract_mcq(rep["content"], "ABCDEFGHIJ")
-            ok = pick == str(it.get("answer") or "").strip().upper()
+            pick = extract_mcq(rep["content"], letters)
+            raw_ans = it.get("answer")
+            ok = pick == ("" if raw_ans is None else str(raw_ans)).strip().upper()
             return {"id": rid, "images": len(images), "status": "pass" if ok else "wrong", "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
             return {"id": rid, "status": "error", "error": str(exc)[:200]}
@@ -405,22 +440,65 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
     # Local vision servers typically admit one full-size image request at a time.
     eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
     rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
-    return summarize_rows("mmmu_pro", rows, time.perf_counter() - t0, meta=meta)
+    return summarize_rows("mmmu_pro", rows, time.perf_counter() - t0, meta=meta, expected_n=cap, extra={"shard_counts": shard_counts})
 
 
-def _vials_answer_matches(pred: str, target: str, metadata: Any) -> bool:
+def _extract_vials_scalar(pred: str) -> float | None:
+    """Parse ONE unambiguous final scalar (never grab '5' out of '2/5' or 'See figure 5.')."""
+    raw = str(pred or "").strip().replace("\u2212", "-")
+    if not raw:
+        return None
+    # Strip surrounding bold/markdown and trailing period/units when unambiguous.
+    boxed = extract_boxed(raw) if "\\boxed" in raw else ""
+    cand = (boxed or raw).strip().rstrip(".")
+    # Reject fraction ratios like "2/5" or prose with multiple unrelated numbers.
+    if re.fullmatch(r"\s*[+-]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*%?\s*", cand):
+        s_num = cand.replace(",", "").replace("%", "").strip()
+        try:
+            v = float(s_num)
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+    # Allow explicit "Answer: <scalar>" / "Final answer is <scalar>" with nothing trailing besides optional unit/period.
+    m_ans = re.search(
+        r"(?:final\s+answer|answer)\s*(?:is\s+|[:=]\s*)([+-]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:[a-zA-Z%°µ]+)?\s*\.?\s*$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_ans:
+        try:
+            v = float(m_ans.group(1).replace(",", ""))
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _has_valid_vials_bounds(metadata: Any) -> tuple[float, float] | None:
     if isinstance(metadata, dict):
         lo = metadata.get("answer_lower_bound")
         hi = metadata.get("answer_upper_bound")
-        if isinstance(lo, (int, float)) and isinstance(hi, (int, float)) and math.isfinite(lo) and math.isfinite(hi):
-            nums = re.findall(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", pred.replace(",", ""))
-            if nums:
-                try:
-                    val = float(nums[-1])
-                    if lo <= val <= hi:
-                        return True
-                except ValueError:
-                    pass
+        if (
+            isinstance(lo, (int, float))
+            and isinstance(hi, (int, float))
+            and not isinstance(lo, bool)
+            and not isinstance(hi, bool)
+            and math.isfinite(lo)
+            and math.isfinite(hi)
+            and lo <= hi
+        ):
+            return float(lo), float(hi)
+    return None
+
+
+def _vials_answer_matches(pred: str, target: str, metadata: Any) -> bool:
+    bounds = _has_valid_vials_bounds(metadata)
+    if bounds is not None:
+        lo, hi = bounds
+        val = _extract_vials_scalar(pred)
+        if val is None:
+            return False
+        return lo <= val <= hi
     return _strict_answer_match(pred, target)
 
 
@@ -428,8 +506,9 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
     import pyarrow.parquet as pq
 
     meta = GAMBIT_CATALOG["vials_vision"]
+    cap = meta["fast_n"] if fast else meta["default_n"]
     path = download_cached(VIALS_PARQUET, cache_dir / "gambit", filename="vials_tasks.parquet")
-    items = pq.read_table(path).to_pylist()[: (meta["fast_n"] if fast else meta["default_n"])]
+    items = pq.read_table(path).to_pylist()[:cap]
     t0 = time.perf_counter()
     passed = errors = leaks = 0
 
@@ -449,12 +528,15 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
                     images.append(b_single)
             if not images:
                 raise RuntimeError(f"VIALS row {rid} contained zero images")
-            q = str(it.get("question") or "")
-            target = str(it.get("answer") or "")
+            q = "" if it.get("question") is None else str(it.get("question"))
+            target = "" if it.get("answer") is None else str(it.get("answer"))
             msgs = _build_vision_messages(q + "\nGive only the concise final answer.", images)
             rep = client.chat(msgs, max_tokens=client.effective_max_tokens(512))
             pred = rep["content"].strip()
-            if judge_client is not None:
+            # Authoritative numeric bounds ALWAYS take precedence over LLM judge.
+            if _has_valid_vials_bounds(it.get("metadata")) is not None:
+                ok = _vials_answer_matches(pred, target, it.get("metadata"))
+            elif judge_client is not None:
                 ok = judge_answer(q, target, pred, judge_client)
             else:
                 ok = _vials_answer_matches(pred, target, it.get("metadata"))
@@ -471,34 +553,50 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
 
     eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
     rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
-    return summarize_rows("vials_vision", rows, time.perf_counter() - t0, meta=meta, extra={"used_judge": judge_client is not None})
+    return summarize_rows(
+        "vials_vision", rows, time.perf_counter() - t0, meta=meta,
+        expected_n=cap,
+        grading_mode="llm_judge" if judge_client is not None else "deterministic",
+        judge_model=judge_client.model if judge_client is not None else "",
+        extra={"used_judge": judge_client is not None},
+    )
 
 
 def _norm_stdout(s: str) -> str:
-    return "\n".join(ln.rstrip() for ln in str(s or "").strip().splitlines()).casefold()
+    norm_nl = str(s or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.rstrip() for ln in norm_nl.split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
 
 
 def grade_livecode_local(code: str, cases: list[dict[str, str]], *, timeout_s: float = 4.0, total_timeout_s: float = 30.0) -> dict[str, Any]:
-    """Grade stdin/stdout LiveCodeBench cases via isolated local Python subprocess (zero Docker)."""
+    """Grade stdin/stdout LiveCodeBench cases via scrubbed-env Python subprocess (fresh cwd per case, zero Docker)."""
+    if not isinstance(cases, list) or len(cases) == 0:
+        return {"status": "dataset_error", "cases_passed": 0, "cases_total": 0}
     program = extract_code_block(code, "python")
     try:
         compile(program, "<submission>", "exec")
     except (SyntaxError, ValueError, RecursionError):
         return {"status": "compile_error", "cases_passed": 0, "cases_total": len(cases)}
     deadline = time.monotonic() + total_timeout_s
-    with tempfile.TemporaryDirectory(prefix="openllms-lcb-") as td:
-        wd = Path(td)
-        for i, case in enumerate(cases):
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                return {"status": "case_timeout", "cases_passed": i, "cases_total": len(cases)}
-            res = run_isolated_python(program, stdin=case["input"], cwd=wd, timeout_s=min(timeout_s, rem))
-            if res["status"] == "timeout":
-                return {"status": "case_timeout", "cases_passed": i, "cases_total": len(cases)}
-            if not res["ok"]:
-                return {"status": "runtime_error", "cases_passed": i, "cases_total": len(cases)}
-            if _norm_stdout(res["stdout"]) != _norm_stdout(case["output"]):
-                return {"status": "wrong", "cases_passed": i, "cases_total": len(cases)}
+    for i, case in enumerate(cases):
+        if not isinstance(case, dict) or "input" not in case or "output" not in case:
+            return {"status": "dataset_error", "cases_passed": i, "cases_total": len(cases)}
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return {"status": "case_timeout", "cases_passed": i, "cases_total": len(cases)}
+        # Fresh disposable temp directory per test case prevents cross-case filesystem leakage.
+        with tempfile.TemporaryDirectory(prefix="openllms-lcb-") as td:
+            res = run_isolated_python(program, stdin=str(case["input"]), cwd=Path(td), timeout_s=min(timeout_s, rem))
+        if res["status"] == "timeout":
+            return {"status": "case_timeout", "cases_passed": i, "cases_total": len(cases)}
+        if res["status"] == "output_limit_exceeded":
+            return {"status": "output_limit_exceeded", "cases_passed": i, "cases_total": len(cases)}
+        if not res["ok"]:
+            return {"status": "runtime_error", "cases_passed": i, "cases_total": len(cases)}
+        if _norm_stdout(res["stdout"]) != _norm_stdout(str(case["output"])):
+            return {"status": "wrong", "cases_passed": i, "cases_total": len(cases)}
     return {"status": "pass", "cases_passed": len(cases), "cases_total": len(cases)}
 
 
@@ -506,9 +604,8 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
     import mac_panels
 
     meta = GAMBIT_CATALOG["livecode_local"]
-    items = list(mac_panels.livecode(cache_dir))
-    if fast:
-        items = items[: meta["fast_n"]]
+    cap = meta["fast_n"] if fast else meta["default_n"]
+    items = list(mac_panels.livecode(cache_dir))[:cap]
     t0 = time.perf_counter()
     passed = errors = leaks = 0
 
@@ -516,7 +613,8 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
         try:
             rep = client.chat([{"role": "user", "content": it["prompt"]}], max_tokens=client.effective_max_tokens(2048))
             g = grade_livecode_local(rep["content"], it["target"])
-            return {"id": it["id"], "status": g["status"], "cases_passed": g["cases_passed"], "cases_total": g["cases_total"], "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+            status = "error" if g["status"] == "dataset_error" else g["status"]
+            return {"id": it["id"], "status": status, "cases_passed": g["cases_passed"], "cases_total": g["cases_total"], "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
         except Exception as exc:
             return {"id": it["id"], "status": "error", "error": str(exc)[:200]}
 
@@ -528,7 +626,7 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
         _emit(on_progress, "livecode_local", done, total, passed, errors, leaks)
 
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
-    return summarize_rows("livecode_local", rows, time.perf_counter() - t0, meta=meta)
+    return summarize_rows("livecode_local", rows, time.perf_counter() - t0, meta=meta, expected_n=cap)
 
 
 def _sc_math_grader() -> tuple[bool, bool]:

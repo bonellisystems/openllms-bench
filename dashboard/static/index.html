@@ -304,17 +304,18 @@
   <section id="tab-export" class="tab-pane">
     <div class="panel" style="margin-top:0;">
       <div class="form-grid" style="grid-template-columns: repeat(3, 1fr);">
-        <div><label>Baseline Run</label><select id="expBase"></select></div>
-        <div><label>Previous Wave Run</label><select id="expPrev"></select></div>
-        <div><label>Current Wave Run</label><select id="expCur"></select></div>
+        <div><label>Baseline Run</label><select id="expBase" onchange="invalidateExport()"></select></div>
+        <div><label>Previous Wave Run</label><select id="expPrev" onchange="invalidateExport()"></select></div>
+        <div><label>Current Wave Run</label><select id="expCur" onchange="invalidateExport()"></select></div>
       </div>
       <div class="toolbar">
         <button class="primary" onclick="generateExport('markdown')">Generate Wave Markdown</button>
         <button onclick="generateExport('retina_json')">Generate Retina Card v3.1 JSON</button>
-        <button onclick="copyExport()">Copy Output</button>
-        <button onclick="downloadExport()">Download</button>
+        <button id="btnCopyExport" onclick="copyExport()">Copy Output</button>
+        <button id="btnDownloadExport" onclick="downloadExport()">Download</button>
         <span id="opsecBadge" class="pill">OpSec: Not scanned</span>
       </div>
+      <div id="exportValidationErrors" class="pill red hidden" style="display:block; margin-bottom:10px; white-space:normal;"></div>
       <pre id="exportPreview" class="log-box" style="max-height:520px;">Select a run and generate an export.</pre>
     </div>
   </section>
@@ -393,7 +394,7 @@
       <div><label>Wave Slug</label><input id="launchWave" placeholder="e.g. w24"></div>
       <div><label>Effort</label><select id="launchEffort"><option value="default" selected>default</option><option value="off">off</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></div>
       <div><label>Temperature</label><input id="launchTemp" type="number" step="0.1" value="" placeholder="server default (e.g. 0.0)"></div>
-      <div><label>Concurrency</label><input id="launchConc" type="number" min="1" value="16"></div>
+      <div><label>Concurrency</label><input id="launchConc" type="number" min="1" value="" placeholder="auto (16 local / 2 CLI)"></div>
       <div style="display:flex; align-items:flex-end;">
         <label class="check-item" style="width:100%; margin:0; text-transform:none; letter-spacing:0;">
           <input type="checkbox" id="launchFrontier"> Pin as Frontier Cloud Baseline
@@ -660,7 +661,7 @@ function renderRuns() {
           <b>${esc(st.stage)}</b><span class="mono stage-cnt">${st.completed}/${st.total || '?'} (${pct}%)</span>
         </div>
         <div class="bar-bg"><div class="bar-fill ${fillCls}" style="width:${pct}%"></div></div>
-        <div class="rig-meta stage-meta">${esc(st.status)} ${st.score_pct != null ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${st.tps != null ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}</div>
+        <div class="rig-meta stage-meta">${esc(st.status)} ${typeof st.score_pct === 'number' && Number.isFinite(st.score_pct) ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${typeof st.tps === 'number' && Number.isFinite(st.tps) ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}</div>
       </div>`;
     }).join('');
     const canCancel = r.status === 'queued' || r.status === 'running' || r.status === 'scoring';
@@ -718,12 +719,20 @@ async function importExisting() {
   } catch (e) { alert('Import failed: ' + e.message); }
 }
 
+function filteredLeaderboardRows() {
+  let rows = STATE.leaderboard.slice();
+  if (STATE.filter === 'local') rows = rows.filter(r => r.provider === 'local' || (!r.is_frontier_baseline && r.transport === 'http-v1'));
+  if (STATE.filter === 'frontier') rows = rows.filter(r => r.is_frontier_baseline);
+  return rows;
+}
+
 function setLeaderFilter(f) {
   STATE.filter = f;
   document.getElementById('fltAll').classList.toggle('primary', f === 'all');
   document.getElementById('fltLocal').classList.toggle('primary', f === 'local');
   document.getElementById('fltFrontier').classList.toggle('primary', f === 'frontier');
   renderLeaderboard();
+  renderScatter();
 }
 
 async function loadLeaderboard() {
@@ -740,9 +749,7 @@ async function loadLeaderboard() {
 }
 
 function renderLeaderboard() {
-  let rows = STATE.leaderboard.slice();
-  if (STATE.filter === 'local') rows = rows.filter(r => !r.is_frontier_baseline);
-  if (STATE.filter === 'frontier') rows = rows.filter(r => r.is_frontier_baseline);
+  const rows = filteredLeaderboardRows();
   const tb = document.getElementById('leaderboardBody');
   const p = (r, k) => r.pillars?.[k]?.score_pct;
   let html = rows.map(r => {
@@ -788,7 +795,7 @@ function renderLeaderboard() {
 function renderScatter() {
   const wrap = document.getElementById('scatterWrap');
   const scoreY = r => r.headroom_v3 ?? r.headroom_det_5p ?? r.continuity_v2 ?? r.gambit_upstream;
-  const pts = STATE.leaderboard.filter(r => typeof scoreY(r) === 'number');
+  const pts = filteredLeaderboardRows().filter(r => typeof scoreY(r) === 'number');
   if (!pts.length) { wrap.innerHTML = '<div class="empty">Run or import scored assessments to render the scatter plot.</div>'; return; }
   const W = 540, H = 260, P = 36;
   const maxX = Math.max(20, ...pts.map(p => p.solo_off_median_tps || 0)) * 1.15;
@@ -815,7 +822,11 @@ function renderScatter() {
 }
 
 function populateRunSelects() {
-  const opts = '<option value="">— none —</option>' + STATE.runs.map(r => `<option value="${esc(r.id)}">${esc(r.pack)} (${esc(r.model)} · ${esc(r.rig_id)})</option>`).join('');
+  const opts = '<option value="">— none —</option>' + STATE.runs.map(r => {
+    const shortId = String(r.id || '').slice(0, 8);
+    const meta = [r.model, r.rig_id, r.wave, r.status, shortId].filter(Boolean).join(' · ');
+    return `<option value="${esc(r.id)}">${esc(r.pack)} (${esc(meta)})</option>`;
+  }).join('');
   for (const id of ['cmpRef', 'cmpCand', 'expBase', 'expPrev', 'expCur', 'visRunSelect']) {
     const el = document.getElementById(id);
     if (!el) continue;
@@ -842,17 +853,22 @@ async function loadVisualGallery() {
   const sel = document.getElementById('visRunSelect');
   const grid = document.getElementById('visualGalleryGrid');
   const pill = document.getElementById('visCountPill');
-  if (!sel || !sel.value) {
-    STATE.visItems = [];
-    if (pill) pill.textContent = '0 artifacts';
+  const reqRunId = sel ? sel.value : '';
+  STATE.visItems = [];
+  if (pill) pill.textContent = '0 artifacts';
+  if (!reqRunId) {
     if (grid) grid.innerHTML = '<div class="empty">Select an assessment run above to inspect Pelican/SVG drawings and interactive 3D/Voxel worlds.</div>';
     return;
   }
   try {
-    const data = await api(`/api/runs/${encodeURIComponent(sel.value)}/visuals`);
+    const data = await api(`/api/runs/${encodeURIComponent(reqRunId)}/visuals`);
+    if (!sel || sel.value !== reqRunId) return;
     STATE.visItems = data.items || [];
     renderVisualGallery();
   } catch (e) {
+    if (!sel || sel.value !== reqRunId) return;
+    STATE.visItems = [];
+    if (pill) pill.textContent = '0 artifacts';
     if (grid) grid.innerHTML = `<div class="empty">Failed to load visuals: ${esc(e.message)}</div>`;
   }
 }
@@ -940,9 +956,31 @@ async function runCompare() {
   } catch (e) { out.innerHTML = `<span class="pill red">${esc(e.message)}</span>`; }
 }
 
+function setExportButtonsDisabled(disabled) {
+  const cBtn = document.getElementById('btnCopyExport');
+  const dBtn = document.getElementById('btnDownloadExport');
+  if (cBtn) cBtn.disabled = disabled;
+  if (dBtn) dBtn.disabled = disabled;
+}
+function invalidateExport() {
+  STATE.lastExportText = '';
+  const badge = document.getElementById('opsecBadge');
+  if (badge) {
+    badge.textContent = 'OpSec: Not scanned';
+    badge.className = 'pill';
+  }
+  const errBox = document.getElementById('exportValidationErrors');
+  if (errBox) {
+    errBox.textContent = '';
+    errBox.classList.add('hidden');
+  }
+  setExportButtonsDisabled(true);
+}
 async function generateExport(fmt) {
   const cur = document.getElementById('expCur').value;
   if (!cur) { alert('Select a Current Wave Run.'); return; }
+  invalidateExport();
+  document.getElementById('exportPreview').textContent = 'Generating export...';
   try {
     const res = await api('/api/export/wave', {
       method: 'POST', headers: {'Content-Type':'application/json'},
@@ -954,13 +992,26 @@ async function generateExport(fmt) {
       }),
     });
     const text = fmt === 'retina_json' ? JSON.stringify(res.card, null, 2) : res.markdown;
+    const valErrs = Array.isArray(res.validation_errors) ? res.validation_errors : [];
     STATE.lastExportText = text;
     STATE.lastExportExt = fmt === 'retina_json' ? 'json' : 'md';
     document.getElementById('exportPreview').textContent = text;
     const badge = document.getElementById('opsecBadge');
     badge.textContent = `OpSec Hits: ${res.opsec_hit_count}`;
     badge.className = 'pill ' + (res.opsec_hit_count === 0 ? 'green' : 'red');
+    const errBox = document.getElementById('exportValidationErrors');
+    if (errBox) {
+      if (valErrs.length) {
+        errBox.textContent = `Validation errors (${valErrs.length}): ${valErrs.join(' · ')}`;
+        errBox.classList.remove('hidden');
+      } else {
+        errBox.textContent = '';
+        errBox.classList.add('hidden');
+      }
+    }
+    setExportButtonsDisabled(valErrs.length > 0);
   } catch (e) {
+    document.getElementById('exportPreview').textContent = 'Export failed: ' + e.message;
     notifyError('Export failed', e);
   }
 }
@@ -1013,8 +1064,9 @@ function selectAllStages(checked) {
 function selectCompatibleStages() {
   const rigIds = Array.from(document.querySelectorAll('.lr-rig:checked')).map(cb => cb.value);
   const selectedRigs = rigIds.map(id => STATE.rigs.find(r => r.id === id)).filter(Boolean);
-  const noLocalEndpoint = selectedRigs.length > 0 && selectedRigs.every(r =>
-    r.kind === 'cli_headless' || (r.kind === 'cloud_api' && !(r.base_url || '').trim())
+  const noLocalEndpoint = selectedRigs.length > 0 && selectedRigs.some(r =>
+    r.kind === 'cli_headless' ||
+    ((r.kind === 'cloud_api' || r.kind === 'local_rig') && !(r.base_url || '').trim())
   );
   document.querySelectorAll('.lr-stage').forEach(cb => {
     const st = STATE.stages[cb.value] || {};
@@ -1076,24 +1128,40 @@ async function submitLaunch() {
   if (!rig_ids.length) { alert('Select at least one target rig.'); return; }
   if (!stages.length) { alert('Select at least one stage.'); return; }
   const rawTemp = document.getElementById('launchTemp').value.trim();
+  const rawConc = document.getElementById('launchConc').value.trim();
+  const presetKey = document.getElementById('launchPreset').value;
+  const presetObj = STATE.presets[presetKey] || {};
+  const presetStages = Array.isArray(presetObj.stages) ? presetObj.stages : [];
+  const matchesPreset = presetStages.length === stages.length && presetStages.every(s => stages.includes(s));
+  const options = {
+    effort: document.getElementById('launchEffort').value,
+    temperature: rawTemp === '' ? null : parseFloat(rawTemp),
+    fast_mode: document.getElementById('launchFastMode').checked,
+    judge_url: document.getElementById('launchJudgeUrl').value.trim(),
+    judge_model: document.getElementById('launchJudgeModel').value.trim(),
+    judge_provider: document.getElementById('launchJudgeProvider').value.trim(),
+    judge_api_key_env: document.getElementById('launchJudgeKeyEnv').value.trim(),
+  };
+  if (rawConc !== '') {
+    const parsedConc = parseInt(rawConc, 10);
+    if (!Number.isFinite(parsedConc) || parsedConc < 1) {
+      alert('Concurrency must be an integer >= 1 (or leave blank for auto).');
+      return;
+    }
+    options.concurrency = parsedConc;
+  }
+  if (matchesPreset && presetObj.iq_tier) {
+    options.iq_tier = presetObj.iq_tier;
+  }
   const payload = {
     rig_ids,
-    preset: document.getElementById('launchPreset').value,
+    preset: presetKey,
     stages,
     model: document.getElementById('launchModel').value.trim(),
     pack: document.getElementById('launchPack').value.trim(),
     wave: document.getElementById('launchWave').value.trim(),
     is_frontier_baseline: document.getElementById('launchFrontier').checked,
-    options: {
-      effort: document.getElementById('launchEffort').value,
-      temperature: rawTemp === '' ? null : parseFloat(rawTemp),
-      concurrency: parseInt(document.getElementById('launchConc').value || '16', 10),
-      fast_mode: document.getElementById('launchFastMode').checked,
-      judge_url: document.getElementById('launchJudgeUrl').value.trim(),
-      judge_model: document.getElementById('launchJudgeModel').value.trim(),
-      judge_provider: document.getElementById('launchJudgeProvider').value.trim(),
-      judge_api_key_env: document.getElementById('launchJudgeKeyEnv').value.trim(),
-    },
+    options,
   };
   try {
     await api('/api/runs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
@@ -1394,7 +1462,7 @@ function patchStageProgressInPlace(ev) {
   }
   const meta = box.querySelector('.stage-meta');
   if (meta) {
-    meta.textContent = `${st.status} ${st.score_pct != null ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${st.tps != null ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}`.trim();
+    meta.textContent = `${st.status} ${typeof st.score_pct === 'number' && Number.isFinite(st.score_pct) ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${typeof st.tps === 'number' && Number.isFinite(st.tps) ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}`.trim();
   }
   return true;
 }
@@ -1402,12 +1470,22 @@ function patchStageProgressInPlace(ev) {
 function connectSSE() {
   const es = new EventSource('/api/events');
   const dot = document.getElementById('sseDot');
-  es.onopen = () => dot.className = 'dot ok';
+  let hasOpened = false;
+  es.onopen = () => {
+    dot.className = 'dot ok';
+    if (hasOpened) scheduleRunsReload();
+    hasOpened = true;
+  };
   es.onerror = () => dot.className = 'dot warn';
   es.onmessage = raw => {
     let ev;
     try { ev = JSON.parse(raw.data); } catch { return; }
     if (!ev || ev.kind === 'hello') return;
+    if (ev.kind === 'locks_updated') {
+      STATE.locks = ev.payload?.locks || ev.payload || STATE.locks;
+      renderRigs();
+      return;
+    }
     if (ev.kind === 'stage_progress') {
       if (!patchStageProgressInPlace(ev)) scheduleRunsReload();
       return;

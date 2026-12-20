@@ -150,7 +150,7 @@ class DashboardStore:
 
     def create_run(self, data: dict[str, Any]) -> dict[str, Any]:
         now = utc_now()
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO runs (
@@ -193,8 +193,27 @@ class DashboardStore:
                     """,
                     (data["id"], st, now),
                 )
-            self._conn.commit()
         return self.get_run(data["id"])  # type: ignore[return-value]
+
+    def claim_queued_run(self, run_id: str, started_at: str) -> bool:
+        """Atomically transition a queued run to running; returns True only for the single winning dispatcher."""
+        now = utc_now()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+                (started_at, now, run_id),
+            )
+            return cur.rowcount == 1
+
+    def cancel_queued_run(self, run_id: str, finished_at: str) -> bool:
+        """Atomically cancel a run only if it is still queued."""
+        now = utc_now()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE runs SET status = 'cancelled', error = 'Cancelled while queued', finished_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+                (finished_at, now, run_id),
+            )
+            return cur.rowcount == 1
 
     def update_run(self, run_id: str, **fields: Any) -> dict[str, Any] | None:
         if not fields:
@@ -222,9 +241,8 @@ class DashboardStore:
             sets.append(f"{col} = ?")
             vals.append(v)
         vals.append(run_id)
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id = ?", vals)
-            self._conn.commit()
         return self.get_run(run_id)
 
     def upsert_stage(
@@ -244,7 +262,7 @@ class DashboardStore:
         artifact_path: str = "",
     ) -> dict[str, Any]:
         now = utc_now()
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO stage_runs (
@@ -266,7 +284,6 @@ class DashboardStore:
                 """,
                 (run_id, stage, status, pillar, int(completed), int(total), score_pct, tps, int(leaks), int(errors), message, artifact_path, now),
             )
-            self._conn.commit()
             row = self._conn.execute(
                 "SELECT * FROM stage_runs WHERE run_id = ? AND stage = ?",
                 (run_id, stage),
@@ -309,17 +326,44 @@ class DashboardStore:
                 by_run.setdefault(s["run_id"], []).append(dict(s))
             return [self._row_to_run(row, by_run.get(row["id"], [])) for row in rows]
 
+    def list_queued_runs_fifo(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Return queued runs oldest-first so older jobs never starve behind >100 newer jobs."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs WHERE status = 'queued' ORDER BY created_at ASC, id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._row_to_run(row, []) for row in rows]
+
+    def list_active_runs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs WHERE status IN ('queued', 'running', 'scoring') ORDER BY created_at DESC"
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [row["id"] for row in rows]
+            placeholders = ",".join("?" for _ in ids)
+            st_all = self._conn.execute(
+                f"SELECT * FROM stage_runs WHERE run_id IN ({placeholders}) ORDER BY rowid ASC",
+                ids,
+            ).fetchall()
+            by_run: dict[str, list[dict[str, Any]]] = {rid: [] for rid in ids}
+            for s in st_all:
+                by_run.setdefault(s["run_id"], []).append(dict(s))
+            return [self._row_to_run(row, by_run.get(row["id"], [])) for row in rows]
+
     def list_frontier_runs(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM runs WHERE is_frontier_baseline = 1 ORDER BY created_at DESC LIMIT ?",
+                "SELECT * FROM runs WHERE is_frontier_baseline = 1 AND status = 'done' ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
             return [self._row_to_run(row, []) for row in rows]
 
     def append_event(self, kind: str, payload: dict[str, Any], *, run_id: str | None = None, stage: str = "") -> int:
         now = utc_now()
-        with self._lock:
+        with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO events (run_id, stage, kind, payload_json, ts) VALUES (?, ?, ?, ?, ?)",
                 (run_id, stage, kind, json.dumps(payload), now),
@@ -330,7 +374,6 @@ class DashboardStore:
                     "DELETE FROM events WHERE id <= ?",
                     (max(0, rowid - 5000),),
                 )
-            self._conn.commit()
             return rowid
 
     def list_events_since(self, last_id: int = 0, limit: int = 100) -> list[dict[str, Any]]:
@@ -352,23 +395,28 @@ class DashboardStore:
             ]
 
     def reconcile_orphaned_runs(self) -> list[str]:
-        """Mark all prior running/scoring rows as failed on controller restart (no lockless ghost runs)."""
+        """Mark all prior running/scoring rows failed on controller restart, flagging any still-alive PID."""
         now = utc_now()
         recovered: list[str] = []
-        with self._lock:
+        with self._lock, self._conn:
             rows = self._conn.execute(
-                "SELECT id FROM runs WHERE status IN ('running', 'scoring')"
+                "SELECT id, pid FROM runs WHERE status IN ('running', 'scoring')"
             ).fetchall()
             for r in rows:
+                pid = r["pid"]
+                still_alive = isinstance(pid, int) and pid > 0 and pid_is_alive(pid)
+                err_msg = (
+                    f"Controller restarted while PID {pid} was still alive — verify process stopped"
+                    if still_alive
+                    else "Controller restarted while job was in flight"
+                )
                 self._conn.execute(
-                    "UPDATE runs SET status = 'failed', pid = NULL, error = 'Controller restarted while job was in flight', finished_at = ?, updated_at = ? WHERE id = ?",
-                    (now, now, r["id"]),
+                    "UPDATE runs SET status = 'failed', pid = NULL, error = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+                    (err_msg, now, now, r["id"]),
                 )
                 self._conn.execute(
                     "UPDATE stage_runs SET status = 'failed', message = 'Orphaned after restart', updated_at = ? WHERE run_id = ? AND status IN ('running', 'scoring')",
                     (now, r["id"]),
                 )
                 recovered.append(str(r["id"]))
-            if recovered:
-                self._conn.commit()
         return recovered

@@ -9,14 +9,19 @@ from cards.render_retina_card import validate_card_data
 
 _OPSEC_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("lan_ip", re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"), "[LAN_IP]"),
-    ("win_path", re.compile(r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\/\s\"'`]+", re.IGNORECASE), "[LOCAL_PATH]"),
+    # Match FULL Windows drive paths BEFORE narrower user-profile patterns so no tail filename leaks!
     ("win_drive", re.compile(r"\b[A-Za-z]:\\[^\s\"'`]+"), "[LOCAL_PATH]"),
+    ("win_path", re.compile(r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\/\s\"'`]+", re.IGNORECASE), "[LOCAL_PATH]"),
     ("unc_path", re.compile(r"\\\\[A-Za-z0-9._-]+\\[^\s\"'`]+"), "[LOCAL_PATH]"),
-    ("unix_home", re.compile(r"/(?:Users|home)/[^/\s\"'`]+"), "~"),
+    ("unix_home", re.compile(r"/(?:Users|home)/[^\s\"'`]+"), "~"),
     ("hostname", re.compile(r"\bspark-?[1-4]\b", re.IGNORECASE), "[NODE]"),
     ("bearer_tok", re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/=]{12,}", re.IGNORECASE), r"\1[REDACTED]"),
     ("api_token", re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.|hf_|ghp_|github_pat_|AKIA)[A-Za-z0-9_\-]{12,}\b"), "[REDACTED]"),
 )
+
+
+def _md_cell(val: Any) -> str:
+    return str(val if val is not None else "").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
 
 
 def opsec_scan(text: str) -> list[dict[str, str]]:
@@ -115,7 +120,7 @@ def export_wave_markdown(
             b_tps = base_off.get(wname)
             mult = f" ({cur_tps / b_tps:.2f}×)" if isinstance(cur_tps, (int, float)) and isinstance(b_tps, (int, float)) and b_tps > 0 else ""
             lines.append(
-                f"| {rank} | **{wname}** | {_fmt_num(b_tps)} | {_fmt_num(p_tps)} | {_fmt_num(cur_tps)} | "
+                f"| {rank} | **{_md_cell(wname)}** | {_fmt_num(b_tps)} | {_fmt_num(p_tps)} | {_fmt_num(cur_tps)} | "
                 f"{_fmt_delta(cur_tps, p_tps, ' tok/s')} · {_fmt_delta(cur_tps, b_tps, ' tok/s')}{mult} |"
             )
         lines.append("")
@@ -164,7 +169,7 @@ def export_wave_markdown(
         lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
         for fr in frontier_runs:
             lines.append(
-                f"| **{fr.get('pack') or fr.get('model')}** | `{fr.get('transport', '')}` | "
+                f"| **{_md_cell(fr.get('pack') or fr.get('model'))}** | `{_md_cell(fr.get('transport', ''))}` | "
                 f"{_fmt_num(_composite(fr, 'headroom_v3_composite'), '%')} | "
                 f"{_fmt_num(_composite(fr, 'headroom_v3_deterministic_composite'), '%')} | "
                 f"{_fmt_num(_composite(fr, 'continuity_v2_composite'), '%')} | "
@@ -187,7 +192,29 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
     headroom = sc_sum.get("headroom_v3_composite")
     det = sc_sum.get("headroom_v3_deterministic_composite")
     iq_v2 = sc_sum.get("continuity_v2_composite")
-    headline = headroom if headroom is not None else (det if det is not None else iq_v2)
+    if headroom is not None:
+        headline, headline_badge = headroom, "HEADROOM v3"
+    elif det is not None:
+        headline, headline_badge = det, "DET 5-PILLAR"
+    elif iq_v2 is not None:
+        headline, headline_badge = iq_v2, "IQ v2"
+    else:
+        headline, headline_badge = None, "N/A"
+
+    pf_depths = speed.get("prefill_depths") if isinstance(speed.get("prefill_depths"), dict) else {}
+
+    def _pf_row(label: str, keys: tuple[str, ...]) -> dict[str, str]:
+        for k in keys:
+            entry = pf_depths.get(k)
+            if isinstance(entry, dict) and isinstance(entry.get("prefill_tok_s"), (int, float)):
+                return {"depth": label, "tok_s": _fmt_num(entry["prefill_tok_s"]), "note": f"TTFT {entry.get('ttft_s', '—')}s"}
+            if isinstance(entry, (int, float)):
+                return {"depth": label, "tok_s": _fmt_num(entry), "note": "measured"}
+        return {"depth": label, "tok_s": "—", "note": "Run standard_prefill" if not pf_depths else "not measured"}
+
+    pf_4k = _pf_row("4K Cold", ("4k", "4K", "4096"))
+    pf_128k = _pf_row("128K Cold", ("128k", "128K", "131072"))
+    pf_1m = _pf_row("1M Cold", ("1m", "1M", "1048576"))
 
     def _p(name: str, pid: str) -> dict[str, Any]:
         val = _pillar_pct(run, pid)
@@ -226,9 +253,9 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
                 "subline": f"Agg {_fmt_num(speed.get('max_slo_agg_tok_s'), ' tok/s')}",
             },
             "cold_prefill": {
-                "value": "—",
+                "value": pf_128k["tok_s"] if pf_128k["tok_s"] != "—" else pf_4k["tok_s"],
                 "badge": "PREFILL",
-                "subline": "Run standard_prefill for 4K→1M ladder",
+                "subline": "Measured 4K→1M ladder" if pf_depths else "Run standard_prefill for 4K→1M ladder",
             },
             "solo_decode": {
                 "value": _fmt_num(speed.get("c1_off_median_tps"), " tok/s"),
@@ -237,7 +264,7 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
             },
             "iq_and_vulcan": {
                 "value": _fmt_num(headline, "%"),
-                "badge": "FRONTIER v3",
+                "badge": headline_badge,
                 "subline": f"6P={_fmt_num(headroom, '%')} · 5P={_fmt_num(det, '%')} · v2={_fmt_num(iq_v2, '%')}",
             },
         },
@@ -268,11 +295,7 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
                     "status": "CLIFF" if cliff_c is not None else "—",
                 },
             ],
-            "prefill_ladder": [
-                {"depth": "4K Cold", "tok_s": "—", "note": "Run standard_prefill"},
-                {"depth": "128K Cold", "tok_s": "—", "note": "Run standard_prefill"},
-                {"depth": "1M Cold", "tok_s": "—", "note": "Run standard_prefill"},
-            ],
+            "prefill_ladder": [pf_4k, pf_128k, pf_1m],
             "solo_workloads": {
                 "JSON": _solo("JSON"),
                 "CODE": _solo("Code", "CODE"),

@@ -54,13 +54,18 @@ _REQUIRED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
 def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str]:
     node_bin = shutil.which("node")
     if not node_bin:
-        return True, ""
+        return False, "node_missing"
+    checked = 0
     for idx, (attrs, body) in enumerate(scripts):
         if not body.strip():
             continue
+        checked += 1
         is_module = bool(
             re.search(r"type\s*=\s*['\"]module['\"]", attrs, re.I)
             or re.search(r"^\s*import\s+", body, re.M)
@@ -84,35 +89,43 @@ def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str]:
             return False, f"js_syntax_timeout script#{idx}"
         finally:
             tmp_path.unlink(missing_ok=True)
+    if checked == 0:
+        return False, "empty_inline_script"
     return True, ""
 
 
 def _check_voxel_world(text: str) -> tuple[bool, str]:
-    """Deterministically verify single-file Three.js voxel HTML including JS syntax checking."""
+    """Deterministically verify single-file Three.js voxel HTML (comments stripped, executable script checked)."""
     html_doc = extract_html_document(text)
     low = html_doc.casefold()
     if len(html_doc) < 500 or "<html" not in low or "</html>" not in low:
         return False, "incomplete_html"
     if _STUB_COMMENT_RE.search(html_doc):
         return False, "stub_comment"
-    if not _THREE_IMPORT_RE.search(html_doc):
+    # Strip HTML comments so commented-out code cannot satisfy structural checks.
+    no_comments = _HTML_COMMENT_RE.sub("", html_doc)
+    if not _THREE_IMPORT_RE.search(no_comments):
         return False, "missing_three_import"
-    if _LEGACY_THREE_R150_RE.search(html_doc):
+    if _LEGACY_THREE_R150_RE.search(no_comments):
         return False, "legacy_three_r150_path"
-    for label, pat in _REQUIRED_PATTERNS:
-        if not pat.search(html_doc):
-            return False, f"missing_{label.lower()}"
 
     inline_scripts: list[tuple[str, str]] = []
-    for m in _INLINE_SCRIPT_RE.finditer(html_doc):
+    for m in _INLINE_SCRIPT_RE.finditer(no_comments):
         attrs = m.group("attrs") or ""
         if re.search(r"\bsrc\s*=", attrs, re.I):
             continue
         if re.search(r"type\s*=\s*['\"]importmap['\"]", attrs, re.I):
             continue
-        inline_scripts.append((attrs, m.group("body") or ""))
+        body = m.group("body") or ""
+        if body.strip():
+            inline_scripts.append((attrs, body))
     if not inline_scripts:
         return False, "missing_inline_script"
+    # Check required Three.js patterns strictly inside executable inline script bodies.
+    exec_js = "\n".join(body for _, body in inline_scripts)
+    for label, pat in _REQUIRED_PATTERNS:
+        if not pat.search(exec_js):
+            return False, f"missing_{label.lower()}"
     return _check_js_syntax(inline_scripts)
 
 
@@ -175,7 +188,7 @@ def run_voxel_worlds_re(
         _emit(on_progress, "voxel_worlds_re", done, total, passed, errors, leaks)
 
     rows = run_parallel(selected, _work, concurrency=concurrency, on_item_done=_done)
-    return summarize_rows("voxel_worlds_re", rows, time.perf_counter() - t0, meta=meta)
+    return summarize_rows("voxel_worlds_re", rows, time.perf_counter() - t0, meta=meta, expected_n=len(selected))
 
 
 def self_check_voxel_worlds_re() -> tuple[bool, bool]:
@@ -206,11 +219,18 @@ def self_check_voxel_worlds_re() -> tuple[bool, bool]:
     neg_stub_ok, _ = _check_voxel_world(oracle.replace("animate();", "// TODO finish world\nanimate();"))
     neg_syntax_ok, neg_syntax_reason = _check_voxel_world(oracle.replace("renderer.render(scene, camera);", "renderer.render(scene, camera;);"))
     neg_legacy_ok, neg_legacy_reason = _check_voxel_world(oracle.replace("three@0.169.0/build/three.module.js", "three@0.160.0/examples/js/three.min.js"))
+    commented_fake = (
+        "<!DOCTYPE html><html><head><title>Fake</title>"
+        "<!-- three.module.js Scene PerspectiveCamera WebGLRenderer DirectionalLight BoxGeometry OrbitControls requestAnimationFrame resize "
+        + ("x" * 500) + " -->"
+        "</head><body><script></script></body></html>"
+    )
+    neg_comment_ok, _ = _check_voxel_world(commented_fake)
     # Ensure legitimate identifier containing 'todo' (toDouble) is NOT falsely rejected!
     benign_ident_ok, _ = _check_voxel_world(oracle.replace("const mesh", "const toDouble = 2; const mesh"))
     pos = bool(pos_ok and benign_ident_ok)
-    syntax_caught = (not neg_syntax_ok) and (neg_syntax_reason.startswith("js_syntax_error") or not shutil.which("node"))
-    neg = bool((not neg_stub_ok) and syntax_caught and (not neg_legacy_ok) and neg_legacy_reason == "legacy_three_r150_path")
+    syntax_caught = (not neg_syntax_ok) and neg_syntax_reason.startswith("js_syntax_error")
+    neg = bool((not neg_stub_ok) and syntax_caught and (not neg_legacy_ok) and neg_legacy_reason == "legacy_three_r150_path" and (not neg_comment_ok))
     return pos, neg
 
 

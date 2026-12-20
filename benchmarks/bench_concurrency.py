@@ -43,6 +43,8 @@ class StreamState:
         self.usage = {}
         self.usage_at_finish = False
         self.last_count = 0
+        self.has_visible_text = False
+        self.has_reasoning_text = False
         self.has_text = False
 
     def accept(self, event):
@@ -82,7 +84,14 @@ class StreamState:
         parts = [delta[k] for k in ("content", "reasoning", "reasoning_content") if delta.get(k) is not None]
         if any(not isinstance(part, str) for part in parts):
             raise ValueError("Non-text stream")
-        self.has_text |= any(part.strip() for part in parts)
+        vis = delta.get("content")
+        if isinstance(vis, str) and vis.strip():
+            self.has_visible_text = True
+        for rk in ("reasoning", "reasoning_content"):
+            rv = delta.get(rk)
+            if isinstance(rv, str) and rv.strip():
+                self.has_reasoning_text = True
+        self.has_text = self.has_visible_text or self.has_reasoning_text
         finish = choice.get("finish_reason")
         if any(parts) and usage.get("completion_tokens") is None:
             # A previous usage event only covered the prefix up to that point (before this delta).
@@ -185,9 +194,9 @@ def one_stream(
         dt = time.perf_counter() - t0
         toks = stream.usage.get("completion_tokens")
         finish_reason = stream.finish
-        if (not stream.has_text or not toks or not (finish_reason == "stop" or
+        if (not stream.has_visible_text or not toks or not (finish_reason == "stop" or
                 (finish_reason in ("length", "max_tokens") and toks == max_tok))):
-            raise ValueError("Stream ended without a valid stop or a full budget")
+            raise ValueError("Stream ended without visible output, valid stop, or full budget")
         return {
             "ok": True,
             "served_model": stream.identity.get("model"),
