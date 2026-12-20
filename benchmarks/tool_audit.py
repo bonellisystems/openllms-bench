@@ -21,8 +21,15 @@ _API_KEY = ""
 
 LEAK_MARKERS = [
     "<tool_call>", "</tool_call>", "<|tool_call|>", "<function_calls>",
-    "<｜DSML｜", "function_call", "<arg_key>", "<arg_value>",
+    "<｜DSML｜", "<arg_key>", "<arg_value>",
 ]
+
+
+def normalize_base_url(url):
+    u = (url or "").strip().rstrip("/")
+    if u.endswith("/v1"):
+        u = u[:-3]
+    return u
 
 TOOLS_OPENAI = [
     {
@@ -181,7 +188,7 @@ def exec_mock_tool(name, args):
 
 def test_a_multiturn(base_url, model, extra_body=None):
     """3-turn sequential tool loop."""
-    url = f"{base_url}/v1/chat/completions"
+    url = f"{normalize_base_url(base_url)}/v1/chat/completions"
     messages = [
         {"role": "system", "content": "You are a customer support agent. Always use the provided tools step-by-step and never guess values."},
         {"role": "user", "content": "Customer 'alice' reported a damaged item on her latest order. Look up her user record, check her latest order price, issue a full refund for that exact amount, and give me the refund confirmation code."},
@@ -208,8 +215,10 @@ def test_a_multiturn(base_url, model, extra_body=None):
         tcs = msg.get("tool_calls") or []
         leaks.extend(check_leaks(content))
         if tcs:
-            # Verify OpenAI schema of each tool_call
+            # Verify OpenAI schema of each tool_call and preserve reasoning_content across turns
             assistant_msg = {"role": "assistant", "content": msg.get("content"), "tool_calls": tcs}
+            if msg.get("reasoning_content"):
+                assistant_msg["reasoning_content"] = msg["reasoning_content"]
             messages.append(assistant_msg)
             for tc in tcs:
                 fn = tc.get("function", {})
@@ -229,13 +238,36 @@ def test_a_multiturn(base_url, model, extra_body=None):
             # Final answer!
             names = [c["name"] for c in calls_made]
             has_all = ("lookup_user" in names and "get_order" in names and "issue_refund" in names)
+            lookup_ok = any(
+                c["name"] == "lookup_user"
+                and isinstance(c["args"], dict)
+                and "alice" in str(c["args"].get("username", "")).lower()
+                for c in calls_made
+            )
+            order_ok = any(
+                c["name"] == "get_order"
+                and isinstance(c["args"], dict)
+                and str(c["args"].get("order_id", "")).strip() == "ORD-9042"
+                for c in calls_made
+            )
+            refund_ok = any(
+                c["name"] == "issue_refund"
+                and isinstance(c["args"], dict)
+                and str(c["args"].get("order_id", "")).strip() == "ORD-9042"
+                and isinstance(c["args"].get("amount_usd"), (int, float))
+                and not isinstance(c["args"].get("amount_usd"), bool)
+                and abs(float(c["args"]["amount_usd"]) - 149.50) <= 0.01
+                for c in calls_made
+            )
+            args_valid = lookup_ok and order_ok and refund_ok
             has_conf = ("REF-778899" in content)
             bad_finish = any(c["finish_reason"] != "tool_calls" for c in calls_made)
-            ok = has_all and has_conf and not leaks and not bad_finish
+            ok = has_all and args_valid and has_conf and not leaks and not bad_finish
             return {
                 "pass": ok,
                 "turns": step + 1,
                 "calls": names,
+                "args_valid": args_valid,
                 "has_confirmation": has_conf,
                 "bad_finish_reason": bad_finish,
                 "leaks": leaks,
@@ -246,7 +278,7 @@ def test_a_multiturn(base_url, model, extra_body=None):
 
 def test_b_parallel(base_url, model, extra_body=None):
     """Parallel tool calls in a single turn."""
-    url = f"{base_url}/v1/chat/completions"
+    url = f"{normalize_base_url(base_url)}/v1/chat/completions"
     payload = {
         "model": model,
         "messages": [
@@ -282,7 +314,7 @@ def test_b_parallel(base_url, model, extra_body=None):
 
 def test_c_forced_and_schema(base_url, model, extra_body=None):
     """Test tool_choice='required', named tool_choice, and response_format json_schema."""
-    url = f"{base_url}/v1/chat/completions"
+    url = f"{normalize_base_url(base_url)}/v1/chat/completions"
     out = {}
 
     # C1: tool_choice="required"
@@ -367,7 +399,14 @@ def test_c_forced_and_schema(base_url, model, extra_body=None):
         txt = r3["choices"][0]["message"].get("content") or ""
         try:
             obj = json.loads(txt)
-            ok3 = isinstance(obj.get("city"), str) and isinstance(obj.get("population_millions"), int) and isinstance(obj.get("is_capital"), bool)
+            ok3 = (
+                isinstance(obj, dict)
+                and set(obj.keys()) == {"city", "population_millions", "is_capital"}
+                and obj.get("city") == "Tokyo"
+                and type(obj.get("population_millions")) is int
+                and obj.get("population_millions") == 14
+                and obj.get("is_capital") is True
+            )
         except Exception:
             obj = None
             ok3 = False
@@ -381,7 +420,7 @@ def test_c_forced_and_schema(base_url, model, extra_body=None):
 
 def test_d_streaming(base_url, model, extra_body=None):
     """Streaming SSE delta.tool_calls compliance."""
-    url = f"{base_url}/v1/chat/completions"
+    url = f"{normalize_base_url(base_url)}/v1/chat/completions"
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": "What is the weather in Tokyo?"}],
@@ -435,7 +474,7 @@ def test_d_streaming(base_url, model, extra_body=None):
 
 def test_e_anthropic(base_url, model):
     """Anthropic /v1/messages tool_use -> tool_result."""
-    url = f"{base_url}/v1/messages"
+    url = f"{normalize_base_url(base_url)}/v1/messages"
     tools = [
         {
             "name": "get_weather",
@@ -491,14 +530,15 @@ def main():
     ap.add_argument("--thinking-both", action="store_true", help="Run A+D with both enable_thinking=false and enable_thinking=true")
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""), help="Optional Bearer API key")
     ap.add_argument("--skip-anthropic", action="store_true", help="Skip Anthropic /v1/messages test on OpenAI-only servers")
+    ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     global _API_KEY
     _API_KEY = args.api_key
 
     res = {"label": args.label or args.model, "url": args.url, "model": args.model, "tests": {}}
-    no_think = {"chat_template_kwargs": {"enable_thinking": False}}
-    yes_think = {"chat_template_kwargs": {"enable_thinking": True}}
+    no_think = None if args.no_template_kwargs else {"chat_template_kwargs": {"enable_thinking": False}}
+    yes_think = None if args.no_template_kwargs else {"chat_template_kwargs": {"enable_thinking": True}}
 
     print(f"=== Tool-Calling Audit: {res['label']} ({args.url}) ===", flush=True)
     suite = [

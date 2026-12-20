@@ -192,9 +192,11 @@ def _sample_is_correct(sample: Any) -> bool:
     first = next(iter(scores.values()))
     val = getattr(first, "value", None)
     if isinstance(val, dict):
-        # IFEval uses prompt_level_strict
-        v = val.get("prompt_level_strict")
-        return v in (1, 1.0, "C", True)
+        for key in ("prompt_level_strict", "prompt_strict_acc", "final_acc", "inst_level_strict"):
+            if key in val:
+                v = val[key]
+                return v in (1, 1.0, "C", True)
+        return False
     return val in (1, 1.0, "C", True)
 
 
@@ -307,6 +309,16 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
     }
 
 
+_NON_PROPORTION_SUFFIXES = ("_pct", "_count", "_n", "_s", "_ms", "_tokens")
+
+
+def _scale_metric(key: str, val: float) -> float:
+    fval = float(val)
+    if 0.0 <= fval <= 1.0 and not key.endswith(_NON_PROPORTION_SUFFIXES):
+        return round(fval * 100.0, 2)
+    return round(fval, 2)
+
+
 def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | None, float | None, dict[str, Any]]:
     """Extract primary accuracy (0-100), stderr (0-100), and raw metric map from EvalLog."""
     all_metrics: dict[str, float] = {}
@@ -314,9 +326,11 @@ def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | 
         for sc in log.results.scores:
             for k, m in (sc.metrics or {}).items():
                 val = getattr(m, "value", None)
-                if isinstance(val, (int, float)):
-                    all_metrics[k] = round(float(val) * 100.0, 2) if val <= 1.0 else round(float(val), 2)
-                    all_metrics[f"{sc.name}.{k}"] = all_metrics[k]
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    scaled = _scale_metric(k, val)
+                    if k not in all_metrics:
+                        all_metrics[k] = scaled
+                    all_metrics[f"{sc.name}.{k}"] = scaled
 
     acc = None
     for pk in preferred_keys:
@@ -333,6 +347,56 @@ def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | 
             se = all_metrics[sk]
             break
     return acc, se, all_metrics
+
+
+def _summarize_suite(
+    benchmark_rows: list[dict[str, Any]],
+    expected_pillars: list[str],
+) -> tuple[dict[str, dict[str, Any]], float | None, str, list[str]]:
+    """Aggregate pillar scores and enforce completeness gating on composite_index."""
+    pillar_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    incomplete_reasons: list[str] = []
+
+    for r in benchmark_rows:
+        bid = r["id"]
+        if r.get("status") != "success":
+            incomplete_reasons.append(f"{bid}: status={r.get('status')}")
+        if r.get("score_pct") is None:
+            incomplete_reasons.append(f"{bid}: missing score_pct")
+        if int(r.get("sample_errors") or 0) > 0:
+            incomplete_reasons.append(f"{bid}: sample_errors={r['sample_errors']}")
+        if int(r.get("n_scored") or 0) < int(r.get("n_target") or 0):
+            incomplete_reasons.append(f"{bid}: scored {r.get('n_scored')}/{r.get('n_target')}")
+        if r.get("score_pct") is not None:
+            pillar_buckets[r["pillar_group"]].append(r)
+
+    pillars: dict[str, dict[str, Any]] = {}
+    pillar_scores: list[float] = []
+    for pg, rows in pillar_buckets.items():
+        tot_n = sum(r["n_scored"] or r["n_target"] for r in rows)
+        w_score = (
+            sum((r["score_pct"] or 0.0) * (r["n_scored"] or r["n_target"]) for r in rows) / tot_n
+            if tot_n > 0
+            else 0.0
+        )
+        w_score = round(w_score, 2)
+        pillars[pg] = {
+            "pillar": rows[0]["pillar"],
+            "score_pct": w_score,
+            "n": tot_n,
+            "wall_clock_s": round(max(r["wall_clock_s"] for r in rows), 2),
+            "components": [r["id"] for r in rows],
+        }
+        pillar_scores.append(w_score)
+
+    missing_pillars = sorted(set(expected_pillars) - set(pillars))
+    for mp in missing_pillars:
+        incomplete_reasons.append(f"missing pillar: {mp}")
+
+    if incomplete_reasons or not pillar_scores:
+        return pillars, None, "incomplete", incomplete_reasons
+    composite = round(sum(pillar_scores) / len(pillar_scores), 2)
+    return pillars, composite, "complete", []
 
 
 def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -445,15 +509,16 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
 
     specs: list[dict[str, Any]] = []
 
+    code_sandbox = getattr(args, "sandbox", "docker") or "docker"
     # 1. HumanEval-164 Rush (included across all tiers: 0, fast, 1, 2)
-    he_task = humaneval(sandbox="local")
+    he_task = humaneval(sandbox=code_sandbox)
     specs.append({
         "id": "humaneval_rush",
         "pillar": "Coding + Rush",
         "name": "HumanEval-164 Rush",
         "task": he_task,
         "n_target": len(he_task.dataset),
-        "sandbox": "local",
+        "sandbox": code_sandbox,
         "preferred_metrics": ("accuracy", "pass_at_1", "mean"),
         "is_rush": True,
     })
@@ -496,14 +561,14 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
     )
     apps_sub = _fixed_subset(list(apps_full.dataset), target_n=args.apps_n, seed=FIXED_SEED)
     apps_sliced = slice_task(apps_full, apps_sub, f"apps_comp_{len(apps_sub)}")
-    apps_sliced.sandbox = SandboxEnvironmentSpec("local")
+    apps_sliced.sandbox = SandboxEnvironmentSpec(code_sandbox)
     specs.append({
         "id": "apps_competition",
         "pillar": "Hard Coding",
         "name": f"APPS Competition ({len(apps_sub)})",
         "task": apps_sliced,
         "n_target": len(apps_sub),
-        "sandbox": "local",
+        "sandbox": code_sandbox,
         "preferred_metrics": ("accuracy", "mean"),
         "is_rush": False,
     })
@@ -626,6 +691,17 @@ def main() -> int:
     ap.add_argument("--effort", default="default", help="Reasoning effort label (e.g. off, low, high, max)")
     ap.add_argument("--send-effort", action="store_true", help="Send --effort as OpenAI reasoning_effort in GenerateConfig")
     ap.add_argument(
+        "--sandbox",
+        choices=("docker", "local"),
+        default="docker",
+        help="Sandbox for code execution tasks (HumanEval, APPS). Default: docker.",
+    )
+    ap.add_argument(
+        "--allow-unsafe-local-sandbox",
+        action="store_true",
+        help="Required with --sandbox local to acknowledge executing model-generated code on the host.",
+    )
+    ap.add_argument(
         "--tier",
         choices=("0", "fast", "1", "2"),
         default="1",
@@ -667,6 +743,19 @@ def main() -> int:
 
     if not args.dry_run and not args.from_eval_dir and not args.url:
         ap.error("--url is required unless --from-eval-dir or --dry-run is provided")
+    if not args.dry_run and not args.from_eval_dir and args.sandbox == "local" and not args.allow_unsafe_local_sandbox:
+        print(
+            "ERROR: --sandbox local executes untrusted model-generated code directly on the host. "
+            "Use --sandbox docker (default) or explicitly pass --allow-unsafe-local-sandbox inside an isolated environment.",
+            file=sys.stderr,
+        )
+        return 2
+    effort_sent = bool(args.send_effort and args.effort not in ("", "default"))
+    if not args.dry_run and not args.from_eval_dir and args.effort not in ("", "default") and not effort_sent:
+        print(
+            f"WARNING: --effort {args.effort!r} is metadata-only without --send-effort and will NOT be sent to the server.",
+            file=sys.stderr,
+        )
 
     from inspect_ai import eval as inspect_eval
     from inspect_ai.log import read_eval_log
@@ -746,6 +835,8 @@ def main() -> int:
             "sample_errors": tel["sample_errors"],
             "metrics": raw_metrics,
         }
+        if bid == "ifeval" and "prompt_strict_acc" in raw_metrics:
+            row["prompt_strict_pct"] = raw_metrics["prompt_strict_acc"]
         if tel["breakdown"]:
             row["breakdown"] = tel["breakdown"]
         forensics_by_id[bid] = tel["forensics"]
@@ -929,32 +1020,9 @@ def main() -> int:
         total_wall = round(time.monotonic() - suite_t0, 2)
         finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Compute pillar-level scores (merging aime2025 + aime2026 weighted by n_scored)
-    pillar_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in benchmark_rows:
-        if r["score_pct"] is not None:
-            pillar_buckets[r["pillar_group"]].append(r)
-
-    pillars: dict[str, dict[str, Any]] = {}
-    pillar_scores: list[float] = []
-    for pg, rows in pillar_buckets.items():
-        tot_n = sum(r["n_scored"] or r["n_target"] for r in rows)
-        w_score = (
-            sum((r["score_pct"] or 0.0) * (r["n_scored"] or r["n_target"]) for r in rows) / tot_n
-            if tot_n > 0
-            else 0.0
-        )
-        w_score = round(w_score, 2)
-        pillars[pg] = {
-            "pillar": rows[0]["pillar"],
-            "score_pct": w_score,
-            "n": tot_n,
-            "wall_clock_s": round(max(r["wall_clock_s"] for r in rows), 2),
-            "components": [r["id"] for r in rows],
-        }
-        pillar_scores.append(w_score)
-
-    composite = round(sum(pillar_scores) / len(pillar_scores), 2) if pillar_scores else None
+    # Compute pillar-level scores and gate composite_index on full suite completeness
+    expected_pillars = sorted({s.get("pillar_group") or s["id"] for s in specs})
+    pillars, composite, suite_status, incomplete_reasons = _summarize_suite(benchmark_rows, expected_pillars)
     tot_samples = sum(r["n_scored"] for r in benchmark_rows)
     tot_prompt = sum(r["prompt_tokens"] for r in benchmark_rows)
     tot_comp = sum(r["completion_tokens"] for r in benchmark_rows)
@@ -1001,10 +1069,17 @@ def main() -> int:
             "timeout_s": args.timeout,
             "stream": not args.no_stream,
             "stream_idle_timeout_s": args.stream_idle_timeout if not args.no_stream else None,
+            "effort_requested": args.effort,
+            "effort_sent": effort_sent,
+            "sandbox": args.sandbox,
+            "pipelined": (not args.serial) and len([s for s in specs if not s.get("is_rush")]) > 1,
         },
         "summary": {
+            "suite_status": suite_status,
+            "incomplete_reasons": incomplete_reasons,
             "composite_index": composite,
             "n_pillars": len(pillars),
+            "expected_pillars": len(expected_pillars),
             "n_samples": tot_samples,
             "humaneval_rush_score_pct": rush_score,
             "humaneval_rush_wall_s": rush_s,
@@ -1047,6 +1122,9 @@ def main() -> int:
 
     if tmp_log_ctx is not None:
         tmp_log_ctx.cleanup()
+    if suite_status != "complete":
+        print(f"ERROR: Suite incomplete ({len(incomplete_reasons)} issue(s)): {'; '.join(incomplete_reasons)}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -149,7 +149,7 @@ def validate_card_data(data: dict[str, Any]) -> list[str]:
                     errs.append(f"intelligence_column.pillars missing mandatory pillar {req!r}")
                 else:
                     p = by_name[req]
-                    if not isinstance(p.get("pct"), (int, float)):
+                    if not isinstance(p.get("pct"), (int, float)) or isinstance(p.get("pct"), bool):
                         errs.append(f"pillar {req!r} missing numeric 'pct'")
                     elif not (0.0 <= float(p["pct"]) <= 100.0):
                         errs.append(f"pillar {req!r} pct out of [0, 100]: {p['pct']}")
@@ -210,12 +210,13 @@ def render_html(data: dict[str, Any]) -> str:
             f"</div>"
         )
 
+    is_v3 = data.get("schema") == SCHEMA_VERSION_V3
     # Top 4 KPIs (exact fixed order)
     kpi_defs = [
         ("max_slo", "MAX GOODPUT SLO", "green"),
         ("cold_prefill", "COLD PREFILL (4K → 1M)", "cyan"),
         ("solo_decode", "SOLO DECODE (C=1 · 5-WORKLOAD)", "purple"),
-        ("iq_and_vulcan", "OPENLLMS IQ v1 & VULCAN V4", "amber"),
+        ("iq_and_vulcan", "OPENLLMS FRONTIER IQ v2" if is_v3 else "OPENLLMS IQ v1 & VULCAN V4", "amber"),
     ]
     kpi_html = []
     for key, default_title, default_tone in kpi_defs:
@@ -655,7 +656,7 @@ def render_html(data: dict[str, Any]) -> str:
 
     <div class="panel">
       <div class="phdr">
-        <div class="ptitle"><span class="dot dot-cyan"></span>{_e(intel.get("title", "INTELLIGENCE CEILINGS (1,108 IQ + 23 V4)"))}</div>
+        <div class="ptitle"><span class="dot dot-cyan"></span>{_e(intel.get("title", "INTELLIGENCE CEILINGS (1,638 FRONTIER IQ v2)" if is_v3 else "INTELLIGENCE CEILINGS (1,108 IQ + 23 V4)"))}</div>
         <div class="psub">{_e(intel.get("subtitle", "0 Leaks · $0 Local Grading"))}</div>
       </div>
       <div class="pbars">{"".join(bars_html)}</div>

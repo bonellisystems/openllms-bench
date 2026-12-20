@@ -186,11 +186,15 @@ def pct(vals, p):
     s = sorted(vals)
     if len(s) == 1:
         return s[0]
-    idx = (p / 100.0) * (len(s) - 1)
-    lo = int(math.floor(idx))
-    hi = min(len(s) - 1, lo + 1)
-    frac = idx - lo
-    return s[lo] * (1.0 - frac) + s[hi] * frac
+    idx = min(len(s) - 1, max(0, math.ceil((p / 100.0) * len(s)) - 1))
+    return s[idx]
+
+
+def normalize_v1_url(base_url):
+    u = (base_url or "").strip().rstrip("/")
+    if not u.endswith("/v1"):
+        u = u + "/v1"
+    return u
 
 
 def stats_ms(vals_s):
@@ -232,6 +236,7 @@ def stream_chat(
     logprobs=False,
     top_logprobs=None,
     timeout=3600,
+    api_key=None,
 ):
     body = {
         "model": model,
@@ -258,10 +263,14 @@ def stream_chat(
         if top_logprobs is not None:
             body["top_logprobs"] = top_logprobs
 
+    hdrs = {"Content-Type": "application/json"}
+    key = api_key if api_key is not None else (os.getenv("OPENLLMS_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
+    if key:
+        hdrs["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(
-        base_url.rstrip("/") + "/v1/chat/completions",
+        normalize_v1_url(base_url) + "/chat/completions",
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=hdrs,
     )
 
     t0 = time.perf_counter()
@@ -599,6 +608,7 @@ def run_concurrency_sweep(args, thinking, sampling):
         fail = [r for r in rows if not r.get("ok")]
         tot_toks = sum(r["completion_tokens"] for r in ok)
         agg_tps = tot_toks / wall_s if wall_s > 0 else 0.0
+        per_stream_wall = agg_tps / n if n > 0 else 0.0
         per_stream = [r["decode_tps"] for r in ok]
         ttfts = [r["ttft_s"] for r in ok if r["ttft_s"] is not None]
         ttfats = [r["ttfat_s"] for r in ok if r["ttfat_s"] is not None]
@@ -612,8 +622,9 @@ def run_concurrency_sweep(args, thinking, sampling):
         itl_stats = stats_ms(all_itls)
 
         p95_ttft_s = (ttft_stats["p95_ms"] / 1000.0) if ttft_stats["p95_ms"] is not None else 999.0
-        slo_pass = (len(fail) == 0 and len(ok) == n and p95_ttft_s < 2.0 and mean_ps > 15.0)
-        slo_strict_pass = (len(fail) == 0 and len(ok) == n and (max(ttfts) if ttfts else 999.0) < 2.0 and min_ps > 15.0)
+        slo_pass_wall = (len(fail) == 0 and len(ok) == n and p95_ttft_s < 2.0 and per_stream_wall >= 15.0)
+        slo_pass = (len(fail) == 0 and len(ok) == n and p95_ttft_s < 2.0 and mean_ps >= 15.0)
+        slo_strict_pass = (len(fail) == 0 and len(ok) == n and (max(ttfts) if ttfts else 999.0) < 2.0 and min_ps >= 15.0)
         rps = len(ok) / wall_s if wall_s > 0 else 0.0
 
         rec = {
@@ -626,6 +637,7 @@ def run_concurrency_sweep(args, thinking, sampling):
             "wall_s": round(wall_s, 3),
             "total_tokens": tot_toks,
             "agg_tps": round(agg_tps, 2),
+            "per_stream_wall_tps": round(per_stream_wall, 2),
             "per_stream_mean_tps": round(mean_ps, 2),
             "per_stream_median_tps": round(med_ps, 2),
             "per_stream_min_tps": round(min_ps, 2),
@@ -633,25 +645,34 @@ def run_concurrency_sweep(args, thinking, sampling):
             "ttft": ttft_stats,
             "ttfat": ttfat_stats,
             "itl": itl_stats,
+            "slo_pass_p95_wall": slo_pass_wall,
             "slo_pass_p95_mean": slo_pass,
             "slo_pass_max_min": slo_strict_pass,
             "memory": mem,
         }
         results.append(rec)
-        if slo_pass:
-            best_goodput = {"max_streams": n, "requests_per_sec": round(rps, 4), "agg_tps": round(agg_tps, 2), "per_stream_mean_tps": round(mean_ps, 2), "ttft_p95_ms": ttft_stats["p95_ms"]}
+        if slo_pass_wall:
+            best_goodput = {
+                "max_streams": n,
+                "requests_per_sec": round(rps, 4),
+                "agg_tps": round(agg_tps, 2),
+                "per_stream_wall_tps": round(per_stream_wall, 2),
+                "per_stream_mean_tps": round(mean_ps, 2),
+                "ttft_p95_ms": ttft_stats["p95_ms"],
+            }
 
         print(
             f"[conc {'ON ' if thinking else 'OFF'} n={n:>3}] ok={len(ok)}/{n} agg={agg_tps:6.1f} tok/s "
-            f"per_stream={mean_ps:5.1f} (min {min_ps:4.1f}) TTFT p50/p95={ttft_stats['p50_ms']}/{ttft_stats['p95_ms']}ms "
+            f"wall/str={per_stream_wall:5.1f} decode/str={mean_ps:5.1f} (min {min_ps:4.1f}) "
+            f"TTFT p50/p95={ttft_stats['p50_ms']}/{ttft_stats['p95_ms']}ms "
             f"ITL p50/p95={itl_stats['p50_ms']}/{itl_stats['p95_ms']}ms VRAM={mem['peak_gpu_in_use_gib']}GiB "
-            f"SLO={'PASS' if slo_pass else 'FAIL'}",
+            f"SLO={'PASS' if slo_pass_wall else 'FAIL'}",
             flush=True,
         )
 
         if len(fail) > 0:
             break
-        if args.stop_on_degrade and n >= 16 and mean_ps < 15.0:
+        if args.stop_on_degrade and n >= 16 and per_stream_wall < 15.0:
             break
 
     return {"levels": results, "goodput_slo_ttft2s_ps15": best_goodput}
@@ -906,6 +927,22 @@ def run_thinking_overhead(args, modes, sampling):
 # Section 5: Accuracy & Quality (RULER, PPL/KL, JSON/Tools, Spot + 4K-8K)
 # ---------------------------------------------------------------------------
 
+def grade_ruler_multi_needle(txt_mn, needles):
+    """Verify each needle key maps to its own passkey (rejects swapped key-value mappings)."""
+    parsed = extract_json(txt_mn or "")
+    if isinstance(parsed, dict):
+        hits = sum(
+            1 for k, v in needles
+            if str(parsed.get(k, "")).strip() == str(v)
+        )
+        return hits, True
+    hits = sum(
+        1 for k, v in needles
+        if re.search(rf"\b{re.escape(k)}\b[^\n]{{0,40}}\b{re.escape(str(v))}\b", txt_mn or "")
+    )
+    return hits, False
+
+
 def run_ruler(args, sampling):
     depths = [int(x) for x in args.ruler_depths.split(",") if x.strip()]
     results = []
@@ -935,7 +972,7 @@ def run_ruler(args, sampling):
         )
         r_mn = stream_chat(args.url, args.model, [{"role": "user", "content": pr_mn}], 256, thinking=False, sampling=sampling, timeout=args.timeout)
         txt_mn = r_mn.get("content_text", "")
-        hits_mn = sum(1 for _, v in needles if v in txt_mn)
+        hits_mn, parsed_json_mn = grade_ruler_multi_needle(txt_mn, needles)
         mn_score = hits_mn / len(needles)
 
         # 5b: Aggregation (count exact occurrences of 3 unique markers)
@@ -965,7 +1002,7 @@ def run_ruler(args, sampling):
             parsed = {}
         for tag, cnt in tags:
             got = parsed.get(tag)
-            if isinstance(got, (int, float)):
+            if isinstance(got, (int, float)) and not isinstance(got, bool):
                 if int(got) == cnt:
                     ag_exact += 1
                     ag_near += 1
@@ -1012,8 +1049,67 @@ def run_ruler(args, sampling):
     return results
 
 
+def compute_top_k_kl(b_top, c_top):
+    """Exact renormalized KL divergence D_KL(P || Q) over union support of top-k logprobs.
+
+    P is normalized over b_top (0 outside b_top); Q is normalized over union(b_top, c_top)
+    with a positive floor mass exp(min(c_top) - 2.0) for baseline tokens missing from c_top.
+    By Gibbs' inequality this is always >= 0, equals 0 iff P == Q, and avoids the upward
+    bias of clamping per-term (log p - log q) at 0.
+    """
+    if not b_top or not c_top:
+        return None
+    z_b = sum(math.exp(v) for v in b_top.values())
+    if z_b <= 0.0:
+        return None
+    floor_q = math.exp(min(c_top.values()) - 2.0)
+    raw_q = {tok: math.exp(lp) for tok, lp in c_top.items()}
+    for tok in b_top:
+        if tok not in raw_q:
+            raw_q[tok] = floor_q
+    z_q = sum(raw_q.values())
+    if z_q <= 0.0:
+        return None
+    kl = 0.0
+    for tok, blp in b_top.items():
+        p = math.exp(blp) / z_b
+        q = raw_q[tok] / z_q
+        if p > 0.0 and q > 0.0:
+            kl += p * math.log(p / q)
+    return max(0.0, kl)
+
+
+def compare_logprob_sequences(base_rows, cand_rows):
+    """Compare logprobs only over token-aligned prefix positions (stops at first token divergence)."""
+    kls = []
+    agree = 0
+    aligned_positions = 0
+    diverged_passages = 0
+    for b_row, c_row in zip(base_rows, cand_rows):
+        for bp, cp in zip(b_row.get("logprobs", []), c_row.get("logprobs", [])):
+            # At this index, all preceding tokens matched, so P(.|x_<i) and Q(.|x_<i) share identical prefix.
+            aligned_positions += 1
+            b_top = {t["token"]: float(t["logprob"]) for t in (bp.get("top_logprobs") or []) if "token" in t}
+            c_top = {t["token"]: float(t["logprob"]) for t in (cp.get("top_logprobs") or []) if "token" in t}
+            kl = compute_top_k_kl(b_top, c_top)
+            if kl is not None:
+                kls.append(kl)
+            if bp.get("token") == cp.get("token"):
+                agree += 1
+            else:
+                # Prefixes diverge from the next position onward; do not compare mismatched contexts.
+                diverged_passages += 1
+                break
+    return {
+        "aligned_positions": aligned_positions,
+        "diverged_passages": diverged_passages,
+        "top1_agree_vs_baseline": round(agree / aligned_positions, 4) if aligned_positions > 0 else None,
+        "kl_vs_baseline": round(sum(kls) / len(kls), 5) if kls else None,
+    }
+
+
 def run_ppl_kl(args, sampling):
-    """Evaluate token-level NLL/PPL & top-k KL divergence via logprobs (if supported by backend)."""
+    """Evaluate self-generation NLL & prefix-aligned top-k KL divergence via logprobs (if supported)."""
     passages = [
         "Continue this technical explanation accurately: In modern GPU architectures, warp-level matrix multiply-accumulate instructions",
         "Complete this Python implementation cleanly:\n```python\ndef dijkstra(graph, start):\n",
@@ -1042,11 +1138,25 @@ def run_ppl_kl(args, sampling):
             "text_sha": hashlib.sha256((r.get("content_text") or "").encode()).hexdigest()[:12],
         })
 
-    out = {"supported": supported, "n_tokens": len(nlls), "mean_nll": None, "perplexity": None, "kl_vs_baseline": None, "top1_agree_vs_baseline": None}
+    out = {
+        "supported": supported,
+        "n_tokens": len(nlls),
+        "self_mean_nll": None,
+        "self_perplexity": None,
+        "mean_nll": None,
+        "perplexity": None,
+        "kl_vs_baseline": None,
+        "top1_agree_vs_baseline": None,
+        "aligned_positions": 0,
+        "diverged_passages": 0,
+        "note": "self-generation NLL (not corpus perplexity); KL computed over token-aligned prefix positions only",
+    }
     if supported and nlls:
         mean_nll = sum(nlls) / len(nlls)
-        out["mean_nll"] = round(mean_nll, 5)
-        out["perplexity"] = round(math.exp(min(mean_nll, 20.0)), 4)
+        out["self_mean_nll"] = round(mean_nll, 5)
+        out["self_perplexity"] = round(math.exp(min(mean_nll, 20.0)), 4)
+        out["mean_nll"] = out["self_mean_nll"]
+        out["perplexity"] = out["self_perplexity"]
 
     if args.save_logprobs:
         Path(args.save_logprobs).parent.mkdir(parents=True, exist_ok=True)
@@ -1054,33 +1164,12 @@ def run_ppl_kl(args, sampling):
 
     if supported and args.baseline_logprobs and Path(args.baseline_logprobs).exists():
         base = json.loads(Path(args.baseline_logprobs).read_text())
-        kls = []
-        agree = 0
-        total_pos = 0
-        for b_row, c_row in zip(base.get("rows", []), rows):
-            for bp, cp in zip(b_row.get("logprobs", []), c_row.get("logprobs", [])):
-                total_pos += 1
-                if bp.get("token") == cp.get("token"):
-                    agree += 1
-                b_top = {t["token"]: float(t["logprob"]) for t in (bp.get("top_logprobs") or []) if "token" in t}
-                c_top = {t["token"]: float(t["logprob"]) for t in (cp.get("top_logprobs") or []) if "token" in t}
-                if b_top and c_top:
-                    floor_lp = min(c_top.values()) - 2.0
-                    kl = 0.0
-                    z = sum(math.exp(v) for v in b_top.values()) or 1.0
-                    for tok, blp in b_top.items():
-                        p = math.exp(blp) / z
-                        clp = c_top.get(tok, floor_lp)
-                        kl += p * max(0.0, blp - clp)
-                    kls.append(kl)
-        if total_pos > 0:
-            out["top1_agree_vs_baseline"] = round(agree / total_pos, 4)
-        if kls:
-            out["kl_vs_baseline"] = round(sum(kls) / len(kls), 5)
+        cmp = compare_logprob_sequences(base.get("rows", []), rows)
+        out.update(cmp)
 
     print(
-        f"[ppl/kl] supported={supported} n={out['n_tokens']} ppl={out['perplexity']} "
-        f"kl={out['kl_vs_baseline']} top1_agree={out['top1_agree_vs_baseline']}",
+        f"[ppl/kl] supported={supported} n={out['n_tokens']} self_ppl={out['self_perplexity']} "
+        f"kl={out['kl_vs_baseline']} aligned={out['aligned_positions']} top1_agree={out['top1_agree_vs_baseline']}",
         flush=True,
     )
     return out
@@ -1094,7 +1183,7 @@ def validate_schema_1(obj):
         return False
     if not isinstance(obj["service"], str) or not isinstance(obj["version"], str):
         return False
-    if not isinstance(obj["replicas"], int) or not isinstance(obj["healthy"], bool):
+    if not isinstance(obj["replicas"], int) or isinstance(obj["replicas"], bool) or not isinstance(obj["healthy"], bool):
         return False
     if not isinstance(obj["endpoints"], list) or len(obj["endpoints"]) < 2:
         return False
@@ -1118,7 +1207,12 @@ def validate_schema_3(obj):
     for it in obj["items"]:
         if not isinstance(it, dict) or not isinstance(it.get("sku"), str):
             return False
-        if not isinstance(it.get("qty"), int) or not isinstance(it.get("unit_price"), (int, float)):
+        if (
+            not isinstance(it.get("qty"), int)
+            or isinstance(it.get("qty"), bool)
+            or not isinstance(it.get("unit_price"), (int, float))
+            or isinstance(it.get("unit_price"), bool)
+        ):
             return False
     return isinstance(obj.get("currency"), str) and len(obj["currency"]) == 3
 
@@ -1194,7 +1288,7 @@ def run_structured_and_tools(args, modes, sampling):
 
     tool_tasks = [
         ("weather_tokyo", "What is the current weather in Tokyo in celsius? Call the appropriate tool.", "get_weather", lambda a: isinstance(a.get("city"), str) and "tokyo" in a["city"].lower() and a.get("units") == "celsius"),
-        ("metrics_auth", "Check the latency metrics for the 'auth-gateway' service over the last 30 minutes using the tool.", "query_metrics", lambda a: isinstance(a.get("service"), str) and "auth" in a["service"].lower() and isinstance(a.get("window_minutes"), int) and a["window_minutes"] == 30),
+        ("metrics_auth", "Check the latency metrics for the 'auth-gateway' service over the last 30 minutes using the tool.", "query_metrics", lambda a: isinstance(a.get("service"), str) and "auth" in a["service"].lower() and isinstance(a.get("window_minutes"), int) and not isinstance(a.get("window_minutes"), bool) and a["window_minutes"] == 30),
     ]
 
     # Probe native response_format grammar support once
@@ -1268,14 +1362,28 @@ def eval_python_sandbox(code_text, test_snippet):
     d = os.path.realpath(tempfile.mkdtemp(prefix="stdbench-"))
     try:
         path = os.path.join(d, "sol.py")
-        Path(path).write_text(code + "\n\n" + test_snippet + "\n")
-        p = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", SANDBOX_PROFILE.format(dir=d), sys.executable, "-I", path],
-            cwd=d, capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
-        )
-        return p.returncode == 0, (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1][:120]
+        Path(path).write_text(code + "\n\n" + test_snippet + "\n", encoding="utf-8")
+        if sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
+            cmd = ["/usr/bin/sandbox-exec", "-p", SANDBOX_PROFILE.format(dir=d), sys.executable, "-I", path]
+            p = subprocess.run(cmd, cwd=d, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+            return p.returncode == 0, (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1][:120]
+        if shutil.which("docker"):
+            docker_cmd = [
+                "docker", "run", "--rm", "--network=none", "--read-only",
+                "--cap-drop=ALL", "--pids-limit=64", "--memory=512m",
+                "-v", f"{d}:/work:ro", "-w", "/work",
+                "python:3.12-slim", "python", "-I", "/work/sol.py",
+            ]
+            p = subprocess.run(docker_cmd, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+            stderr_lines = p.stderr.decode(errors="replace").strip().splitlines()
+            if p.returncode != 0 and any("cannot connect to the docker daemon" in ln.lower() or "error during connect" in ln.lower() for ln in stderr_lines):
+                return False, "sandbox_unavailable: docker daemon not running"
+            return p.returncode == 0, (stderr_lines or [""])[-1][:120]
+        return False, "sandbox_unavailable: requires macOS sandbox-exec or Docker"
     except subprocess.TimeoutExpired:
         return False, "timeout"
+    except FileNotFoundError:
+        return False, "sandbox_unavailable"
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -1429,19 +1537,20 @@ def render_markdown(report):
             lines.append(f"### Concurrency Sweep — Thinking {mode_key.upper()}")
             gp = c.get("goodput_slo_ttft2s_ps15")
             if gp:
-                lines.append(f"- **Goodput (TTFT p95 < 2s & per-stream > 15 tok/s)**: **{gp['max_streams']} streams**, **{gp['requests_per_sec']:.3f} req/s**, {gp['agg_tps']} agg tok/s ({gp['per_stream_mean_tps']} tok/s/stream, TTFT p95 {gp['ttft_p95_ms']} ms)")
+                lines.append(f"- **Goodput (TTFT p95 < 2s & wall per-stream >= 15 tok/s)**: **{gp['max_streams']} streams**, **{gp['requests_per_sec']:.3f} req/s**, {gp['agg_tps']} agg tok/s ({gp.get('per_stream_wall_tps', gp['per_stream_mean_tps'])} wall / {gp['per_stream_mean_tps']} decode tok/s/stream, TTFT p95 {gp['ttft_p95_ms']} ms)")
             else:
-                lines.append("- **Goodput (TTFT p95 < 2s & per-stream > 15 tok/s)**: none met both SLOs")
+                lines.append("- **Goodput (TTFT p95 < 2s & wall per-stream >= 15 tok/s)**: none met both SLOs")
             lines.append("")
-            lines.append("| Streams | OK | Per-Stream tok/s (mean / min) | Agg tok/s | Req/s | TTFT p50 / p95 / p99 (ms) | ITL p50 / p95 / p99 (ms) | Peak GPU VRAM (GiB) | SLO |")
+            lines.append("| Streams | OK | Wall / Decode tok/s/str (min) | Agg tok/s | Req/s | TTFT p50 / p95 / p99 (ms) | ITL p50 / p95 / p99 (ms) | Peak GPU VRAM (GiB) | SLO |")
             lines.append("|---|---|---|---|---|---|---|---|---|")
             for r in c["levels"]:
                 tt = r["ttft"]
                 it = r["itl"]
+                slo_ok = r.get("slo_pass_p95_wall", r["slo_pass_p95_mean"])
                 lines.append(
-                    f"| {r['streams']} | {r['ok']}/{r['streams']} | {r['per_stream_mean_tps']} / {r['per_stream_min_tps']} | "
+                    f"| {r['streams']} | {r['ok']}/{r['streams']} | {r.get('per_stream_wall_tps', r['per_stream_mean_tps'])} / {r['per_stream_mean_tps']} ({r['per_stream_min_tps']}) | "
                     f"**{r['agg_tps']}** | {r['requests_per_sec']:.3f} | {tt['p50_ms']} / {tt['p95_ms']} / {tt['p99_ms']} | "
-                    f"{it['p50_ms']} / {it['p95_ms']} / {it['p99_ms']} | {r['memory']['peak_gpu_in_use_gib']} | {'PASS' if r['slo_pass_p95_mean'] else 'FAIL'} |"
+                    f"{it['p50_ms']} / {it['p95_ms']} / {it['p99_ms']} | {r['memory']['peak_gpu_in_use_gib']} | {'PASS' if slo_ok else 'FAIL'} |"
                 )
             lines.append("")
 
@@ -1515,7 +1624,7 @@ def render_markdown(report):
             lines.append("")
         if s5.get("ppl_kl"):
             pk = s5["ppl_kl"]
-            lines.append(f"### Perplexity & KL-Divergence: supported={pk['supported']}, PPL={pk['perplexity']}, mean_NLL={pk['mean_nll']}, KL_vs_base={pk['kl_vs_baseline']}, top1_agree={pk['top1_agree_vs_baseline']}")
+            lines.append(f"### Self-Generation NLL & Prefix-Aligned KL-Divergence: supported={pk['supported']}, self_PPL={pk.get('self_perplexity', pk['perplexity'])}, self_NLL={pk.get('self_mean_nll', pk['mean_nll'])}, KL_vs_base={pk['kl_vs_baseline']} (aligned={pk.get('aligned_positions')}), top1_agree={pk['top1_agree_vs_baseline']}")
             lines.append("")
         st = s5.get("structured_and_tools") or {}
         if st:
@@ -1613,6 +1722,7 @@ def main():
     p.add_argument("--min-p", type=float, default=None)
     p.add_argument("--save-logprobs", default="")
     p.add_argument("--baseline-logprobs", default="")
+    p.add_argument("--api-key", default=os.getenv("OPENLLMS_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
     p.add_argument("--timeout", type=int, default=3600)
     p.add_argument("--out", required=True)
     p.add_argument("--md", default="")
@@ -1625,6 +1735,8 @@ def main():
         except Exception:
             pass
 
+    if args.api_key:
+        os.environ["OPENLLMS_API_KEY"] = args.api_key
     secs = {int(x) for x in args.sections.split(",") if x.strip()}
     modes = [m.strip().lower() == "on" for m in args.modes.split(",") if m.strip()]
     sampling = {"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k, "min_p": args.min_p}

@@ -37,43 +37,60 @@ DSML_LEAK_RE = re.compile(
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def normalize_v1_url(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    if not u.endswith("/v1"):
+        u = u + "/v1"
+    return u
+
+
 def build_repo_context_7k() -> str:
-    """Build a deterministic ~7K-token repository context from local workspace files for the Agentic workload."""
+    """Build a frozen, deterministic ~7K-token synthetic Zig engine context for the Agentic workload.
+
+    Always deterministic across machines and commits (never depends on mutable local repo files).
+    """
     parts: list[str] = [
         "You are an autonomous systems engineering agent working on the TensorFold Metal inference engine repository.\n"
-        "Inspect the repository excerpts below and call the appropriate tool to answer the user's request.\n"
+        "Inspect the repository excerpts below and call the appropriate tool to answer the user's request.\n\n"
+        "--- FILE: config.zig ---\n"
+        "pub const EngineConfig = struct {\n"
+        "    num_layers: u32 = 64,\n"
+        "    hidden_dim: u32 = 4096,\n"
+        "    kv_heads: u32 = 8,\n"
+        "    head_dim: u32 = 128,\n"
+        "    max_seq_len: u32 = 131072,\n"
+        "    kv_quant_bits: u8 = 8,\n"
+        "    prefix_cache_slots: u32 = 256,\n"
+        "};\n\n"
+        "--- FILE: loop.zig ---\n"
+        "pub const LoopAdapter = struct {\n"
+        "    depth: u32 = 1,\n"
+        "    max_depth: u32 = 4,\n"
+        "    residual_scale: f32 = 1.0,\n"
+        "    pub fn step(self: *const LoopAdapter, pass_idx: u32) bool {\n"
+        "        return pass_idx < self.depth and pass_idx < self.max_depth;\n"
+        "    }\n"
+        "};\n\n"
+        "--- FILE: snapshot.zig ---\n"
+        "pub const PageWatermark = struct { epoch: u64 = 0, used_pages: u32 = 0, pinned: bool = false };\n\n"
+        "--- FILE: layer.zig ---\n"
     ]
-    candidates = [
-        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "config.zig",
-        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "layer.zig",
-        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "loop.zig",
-        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "draft.zig",
-        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "snapshot.zig",
-        ROOT / "engine-ash" / "zig" / "src" / "families" / "deepseek_v41_metal" / "model.zig",
-    ]
-    total_chars = 0
+    total_chars = sum(len(p) for p in parts)
     target_chars = 26500  # ~7,000 tokens
-    for p in candidates:
-        if not p.exists():
-            continue
-        txt = p.read_text(encoding="utf-8", errors="replace")
-        remaining = target_chars - total_chars
-        if remaining <= 0:
-            break
-        chunk = txt[:remaining]
-        parts.append(f"\n--- FILE: {p.name} ---\n{chunk}\n")
-        total_chars += len(chunk)
-    if total_chars < 20000:
-        # Fallback: build deterministic ~7K-token synthetic + repo context when engine-ash is absent
-        for p in sorted((ROOT / "benchmarks").glob("*.py")):
-            txt = p.read_text(encoding="utf-8", errors="replace")
-            remaining = target_chars - total_chars
-            if remaining <= 0:
-                break
-            chunk = txt[:remaining]
-            parts.append(f"\n--- FILE: {p.name} ---\n{chunk}\n")
-            total_chars += len(chunk)
-        parts.append("\n--- FILE: loop.zig ---\npub const LoopAdapter = struct { depth: u32 = 1 };\n")
+    block_idx = 0
+    while total_chars < target_chars:
+        fname = ("layer.zig", "draft.zig", "model.zig", "scheduler.zig")[block_idx % 4]
+        fn_block = (
+            f"// {fname} block {block_idx:03d}: deterministic Metal dispatch descriptor\n"
+            f"pub fn dispatchStage{block_idx:03d}(slot: u32, tokens: u32, kv_page: u32) u64 {{\n"
+            f"    const stride: u64 = @as(u64, slot) * 128 + @as(u64, kv_page) * 4096;\n"
+            f"    const workgroups: u64 = (@as(u64, tokens) + 31) / 32;\n"
+            f"    return (stride ^ (workgroups << 16)) +% {block_idx * 17 + 31};\n"
+            f"}}\n"
+        )
+        parts.append(fn_block)
+        total_chars += len(fn_block)
+        block_idx += 1
     return "".join(parts)
 
 
@@ -148,9 +165,11 @@ def validate_strict_json(text: str) -> bool:
     req_top = {"service", "status", "latency_p99_ms", "incidents", "recommendations"}
     if set(obj.keys()) != req_top:
         return False
+    if not isinstance(obj["service"], str) or not obj["service"].strip():
+        return False
     if obj["status"] not in ("healthy", "degraded", "critical"):
         return False
-    if not isinstance(obj["latency_p99_ms"], (int, float)):
+    if not isinstance(obj["latency_p99_ms"], (int, float)) or isinstance(obj["latency_p99_ms"], bool):
         return False
     incs = obj["incidents"]
     if not isinstance(incs, list) or len(incs) < 3:
@@ -158,6 +177,8 @@ def validate_strict_json(text: str) -> bool:
     req_inc = {"id", "severity", "component", "root_cause", "mitigated"}
     for inc in incs:
         if not isinstance(inc, dict) or set(inc.keys()) != req_inc:
+            return False
+        if not all(isinstance(inc[f], str) and inc[f].strip() for f in ("id", "component", "root_cause")):
             return False
         if inc["severity"] not in ("sev1", "sev2", "sev3") or not isinstance(inc["mitigated"], bool):
             return False
@@ -174,13 +195,14 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
     if api_key:
         hdrs["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
-        url.rstrip("/") + "/chat/completions",
+        normalize_v1_url(url) + "/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers=hdrs,
         method="POST",
     )
     t_start = time.perf_counter()
     t_first: float | None = None
+    t_last: float | None = None
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tool_calls_by_idx: dict[int, dict[str, Any]] = {}
@@ -209,10 +231,13 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
                 finish_reason = ch["finish_reason"]
             delta = ch.get("delta") or {}
             c_piece = delta.get("content")
-            r_piece = delta.get("reasoning_content")
+            r_piece = delta.get("reasoning_content") or delta.get("reasoning")
             tcs = delta.get("tool_calls")
-            if (c_piece or r_piece or tcs) and t_first is None:
-                t_first = time.perf_counter()
+            if c_piece or r_piece or tcs:
+                now = time.perf_counter()
+                if t_first is None:
+                    t_first = now
+                t_last = now
             if c_piece:
                 content_parts.append(c_piece)
             if r_piece:
@@ -230,15 +255,18 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
                         slot["function"]["arguments"] += fn["arguments"]
 
     t_end = time.perf_counter()
-    if t_first is None:
-        t_first = t_end
-    ttft_ms = (t_first - t_start) * 1000.0
-    decode_s = max(t_end - t_first, 1e-6)
+    ttft_ms = ((t_first - t_start) * 1000.0) if t_first is not None else ((t_end - t_start) * 1000.0)
+    decode_s = (t_last - t_first) if (t_first is not None and t_last is not None) else 0.0
     comp_toks = int(usage.get("completion_tokens", 0) or 0)
     prompt_toks = int(usage.get("prompt_tokens", 0) or 0)
     cached_toks = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
-    # Standard decode tok/s = (comp_toks - 1) / decode_s (falling back to wall if 1 token)
-    decode_tps = (max(comp_toks - 1, 1) / decode_s) if comp_toks > 1 else (comp_toks / max(t_end - t_start, 1e-6))
+    # Standard decode tok/s = (comp_toks - 1) / decode_s; emit None if server omitted usage
+    if comp_toks > 1 and decode_s > 1e-6:
+        decode_tps: float | None = round((comp_toks - 1) / decode_s, 1)
+    elif comp_toks > 0:
+        decode_tps = round(comp_toks / max(t_end - t_start, 1e-6), 1)
+    else:
+        decode_tps = None
 
     content = "".join(content_parts)
     reasoning = "".join(reasoning_parts)
@@ -247,7 +275,7 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
 
     return {
         "ttft_ms": round(ttft_ms, 1),
-        "decode_tps": round(decode_tps, 1),
+        "decode_tps": decode_tps,
         "wall_s": round(t_end - t_start, 3),
         "prompt_tokens": prompt_toks,
         "cached_tokens": cached_toks,
@@ -285,6 +313,7 @@ def main() -> int:
     ap.add_argument("--url", default="http://127.0.0.1:8895/v1")
     ap.add_argument("--model", default="DeepSeek-V4.1-Flash")
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--thinking-max-tokens", type=int, default=4096, help="Minimum max_tokens for thinking low/max modes on standard servers")
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -408,8 +437,8 @@ def main() -> int:
                 body.update(mextra)
                 if mname in ("low", "max"):
                     body["seed"] = 20261203 + rep
-                # TensorFold adds --thinking-reserve on top of max_tokens, so keep answer budgets tight and realistic!
-                if wname == "JSON":
+                    body["max_tokens"] = max(int(body.get("max_tokens", 512)), args.thinking_max_tokens)
+                elif wname == "JSON":
                     body["max_tokens"] = 1024
                 r = stream_request(args.url, body, api_key=args.api_key)
                 valid = True
@@ -423,13 +452,15 @@ def main() -> int:
                 wres["valid_count"] += int(valid)
                 wres["total_runs"] += 1
                 all_ttfts.append(r["ttft_ms"])
+                tps_str = f"{r['decode_tps']:6.1f}" if r["decode_tps"] is not None else "   n/a"
                 print(
-                    f"  [{wname:7s} | {mname:3s} | r{rep+1}] {r['decode_tps']:6.1f} tok/s | "
+                    f"  [{wname:7s} | {mname:3s} | r{rep+1}] {tps_str} tok/s | "
                     f"TTFT {r['ttft_ms']:6.1f} ms | toks={r['completion_tokens']:4d} | "
                     f"cached={r['cached_tokens']:4d} | valid={valid} | leak={r['leak']}",
                     flush=True,
                 )
-            med_tps = round(statistics.median(x["decode_tps"] for x in runs), 1)
+            tps_vals = [x["decode_tps"] for x in runs if x["decode_tps"] is not None]
+            med_tps = round(statistics.median(tps_vals), 1) if tps_vals else None
             med_ttft = round(statistics.median(x["ttft_ms"] for x in runs), 1)
             wres["modes"][mname] = {
                 "median_tps": med_tps,
@@ -461,7 +492,8 @@ def main() -> int:
             val = f"`{w['valid_count']}/{w['total_runs']}` valid tools, `{w['leaks']}` leaks"
         else:
             val = f"`{w['leaks']}` leaks"
-        print(f"| **{wname}** | {off:.1f} | {low:.1f} | {mx:.1f} | {ttft:.0f} | {val} |")
+        fmt_tps = lambda v: f"{v:.1f}" if v is not None else "n/a"
+        print(f"| **{wname}** | {fmt_tps(off)} | {fmt_tps(low)} | {fmt_tps(mx)} | {ttft:.0f} | {val} |")
     return 0
 
 

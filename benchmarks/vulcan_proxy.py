@@ -76,6 +76,35 @@ def is_zero_temp(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) == 0.0
 
 
+def merge_usage_dicts(first: dict[str, Any] | None, second: dict[str, Any] | None) -> dict[str, Any]:
+    """Sum token usage across an initial completion and a proxy-initiated second completion."""
+    u1 = first if isinstance(first, dict) else {}
+    u2 = second if isinstance(second, dict) else {}
+    out: dict[str, Any] = dict(u2)
+    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        v1 = u1.get(k)
+        v2 = u2.get(k)
+        if isinstance(v1, int) and not isinstance(v1, bool) and isinstance(v2, int) and not isinstance(v2, bool):
+            out[k] = v1 + v2
+        elif isinstance(v1, int) and not isinstance(v1, bool) and k not in out:
+            out[k] = v1
+    if "prompt_tokens" in out and "completion_tokens" in out and "total_tokens" not in out:
+        out["total_tokens"] = out["prompt_tokens"] + out["completion_tokens"]
+    for det_key, sub_key in (
+        ("prompt_tokens_details", "cached_tokens"),
+        ("completion_tokens_details", "reasoning_tokens"),
+    ):
+        d1 = u1.get(det_key) if isinstance(u1.get(det_key), dict) else {}
+        d2 = u2.get(det_key) if isinstance(u2.get(det_key), dict) else {}
+        if sub_key in d1 or sub_key in d2:
+            merged_det = dict(d2)
+            s1 = d1.get(sub_key, 0) if isinstance(d1.get(sub_key), int) and not isinstance(d1.get(sub_key), bool) else 0
+            s2 = d2.get(sub_key, 0) if isinstance(d2.get(sub_key), int) and not isinstance(d2.get(sub_key), bool) else 0
+            merged_det[sub_key] = s1 + s2
+            out[det_key] = merged_det
+    return out
+
+
 class ReasoningCache:
     """Thread-safe cache of assistant reasoning_content per conversation turn."""
 
@@ -130,10 +159,25 @@ class ReasoningCache:
         with self._lock:
             self.stats["pre_exit_resumed"] += 1
 
+    def reset_conversation(self, cid: str) -> None:
+        """Clear per-conversation state when a fresh run begins with the same prompt."""
+        if not cid:
+            return
+        with self._lock:
+            self._pre_exit_nudged.discard(cid)
+            self._anti_thrash_seen.pop(cid, None)
+            stale = [k for k in self._by_turn if k[0] == cid]
+            for k in stale:
+                self._by_turn.pop(k, None)
+
     @staticmethod
-    def conv_id(messages: list[dict[str, Any]]) -> str:
-        """Stable identifier for one task run from its initial system+user messages."""
+    def conv_id(messages: list[dict[str, Any]], session_id: str | None = None) -> str:
+        """Stable identifier for one task run from its optional session ID and initial system+user messages."""
         h = hashlib.sha256()
+        if session_id:
+            h.update(b"sid:")
+            h.update(str(session_id).encode("utf-8"))
+            h.update(b"\0")
         for m in messages[:2]:
             h.update(str(m.get("role", "")).encode("utf-8"))
             h.update(b"\0")
@@ -157,8 +201,8 @@ class ReasoningCache:
                 names.append(str(tc["name"]))
         return tuple(names)
 
-    def inject(self, messages: list[dict[str, Any]]) -> tuple[str, int, int]:
-        cid = self.conv_id(messages)
+    def inject(self, messages: list[dict[str, Any]], session_id: str | None = None) -> tuple[str, int, int]:
+        cid = self.conv_id(messages, session_id=session_id)
         injected = 0
         eligible = 0
         with self._lock:
@@ -227,7 +271,7 @@ def make_handler(
     anti_thrash_default: bool = False,
     anti_thrash_max_redirects: int = 3,
     loop_guard_default: bool = False,
-    strip_zero_temp: bool = True,
+    strip_zero_temp: bool = False,
     inject_rc: bool = True,
     timeout_s: float = 1800.0,
     reasoning_effort: str | None = None,
@@ -248,10 +292,19 @@ def make_handler(
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
-        def _send_json(self, status: int, body_bytes: bytes, content_type: str = "application/json") -> None:
+        def _send_json(
+            self,
+            status: int,
+            body_bytes: bytes,
+            content_type: str = "application/json",
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body_bytes)))
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(body_bytes)
 
@@ -372,10 +425,17 @@ def make_handler(
             lg_in_saved = 0
 
             if isinstance(messages, list):
+                session_id = self.headers.get("X-OpenLLMs-Session-Id") or None
+                is_fresh_conv = not any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
+                cid_preview = cache.conv_id(messages, session_id=session_id)
+                if is_fresh_conv:
+                    cache.reset_conversation(cid_preview)
+                    if hasattr(tracker, "reset_conversation"):
+                        tracker.reset_conversation(cid_preview)
                 if inject_rc:
-                    cid, injected, eligible = cache.inject(messages)
+                    cid, injected, eligible = cache.inject(messages, session_id=session_id)
                 else:
-                    cid = cache.conv_id(messages)
+                    cid = cid_preview
 
                 if loop_guard_on:
                     san_msgs, san_turns, lg_in_saved = sanitize_messages_looping_reasoning(messages)
@@ -425,6 +485,30 @@ def make_handler(
                 headers=fwd_headers,
                 method="POST",
             )
+            if payload.get("stream"):
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        ct = resp.headers.get("Content-Type", "text/event-stream")
+                        self.send_response(resp.status)
+                        self.send_header("Content-Type", ct)
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        for chunk in resp:
+                            if not chunk:
+                                continue
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                            self.wfile.write(chunk)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                except urllib.error.HTTPError as e:
+                    err_bytes = e.read()
+                    self._send_json(e.code, err_bytes, e.headers.get("Content-Type", "application/json"))
+                except Exception as e:
+                    self._send_json(502, json.dumps({"error": str(e)}).encode("utf-8"))
+                return
             try:
                 with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                     resp_bytes = resp.read()
@@ -449,6 +533,7 @@ def make_handler(
             finish = ""
             ntools = 0
             pre_exit_tag = ""
+            extra_resp_headers: dict[str, str] = {}
             try:
                 resp_obj = json.loads(resp_bytes.decode("utf-8"))
                 usage = resp_obj.get("usage") or {}
@@ -498,14 +583,18 @@ def make_handler(
                                 n_tcs = nmsg.get("tool_calls") or []
                                 n_txt = (nmsg.get("content") or "").strip()
                                 if n_tcs or n_txt:
-                                    resp_bytes = nbytes
-                                    ct = nct
+                                    merged_usage = merge_usage_dicts(usage, nobj.get("usage"))
+                                    if merged_usage:
+                                        nobj["usage"] = merged_usage
                                     resp_obj = nobj
-                                    usage = resp_obj.get("usage") or usage
+                                    resp_bytes = json.dumps(resp_obj).encode("utf-8")
+                                    ct = nct
+                                    usage = merged_usage or usage
                                     choice = nchoice
                                     finish = choice.get("finish_reason", "")
                                     msg = nmsg
                                     ntools = len(n_tcs)
+                                    extra_resp_headers["X-OpenLLMs-Proxy-Nudged"] = "1"
                                     if n_tcs:
                                         cache.mark_pre_exit_resumed()
                                     pre_exit_tag = f" pre_exit_nudge={'resumed' if n_tcs else 'confirmed'}({','.join(assessment['reasons'])})"
@@ -533,7 +622,7 @@ def make_handler(
                 f"{comp_tag}{lg_tag}{anti_thrash_tag}{pre_exit_tag} dt={time.monotonic()-t0:.1f}s",
                 flush=True,
             )
-            self._send_json(status, resp_bytes, ct)
+            self._send_json(status, resp_bytes, ct, extra_headers=extra_resp_headers or None)
 
     return ProxyHandler
 
@@ -543,7 +632,18 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8896)
     ap.add_argument("--upstream", default="http://127.0.0.1:8080")
-    ap.add_argument("--no-strip-zero-temp", action="store_true")
+    ap.add_argument(
+        "--strip-zero-temp",
+        action="store_true",
+        default=False,
+        help="Opt-in: strip or replace temperature==0 (OFF by default so benchmark determinism is preserved)",
+    )
+    ap.add_argument(
+        "--no-strip-zero-temp",
+        dest="strip_zero_temp",
+        action="store_false",
+        help="Deprecated no-op alias (temperature==0 is already preserved by default)",
+    )
     ap.add_argument("--no-inject-rc", action="store_true")
     ap.add_argument("--reasoning-effort", default=None)
     ap.add_argument("--temperature", type=float, default=None)
@@ -609,7 +709,7 @@ def main() -> int:
         anti_thrash_default=args.anti_thrash,
         anti_thrash_max_redirects=args.anti_thrash_max_redirects,
         loop_guard_default=args.loop_guard,
-        strip_zero_temp=not args.no_strip_zero_temp,
+        strip_zero_temp=args.strip_zero_temp,
         inject_rc=not args.no_inject_rc,
         timeout_s=args.timeout,
         reasoning_effort=args.reasoning_effort,
@@ -623,7 +723,7 @@ def main() -> int:
     server.daemon_threads = True
     print(
         f"[proxy] listening on http://{args.host}:{args.port} -> {normalize_upstream(args.upstream)} "
-        f"(strip_zero_temp={not args.no_strip_zero_temp}, inject_rc={not args.no_inject_rc}, "
+        f"(strip_zero_temp={args.strip_zero_temp}, inject_rc={not args.no_inject_rc}, "
         f"reasoning_effort={normalize_effort(args.reasoning_effort)}, compact_context={args.compact_context}, "
         f"keep_rc_turns={args.compact_keep_reasoning_turns}, epoch_stride={args.compact_epoch_stride}, "
         f"emergency_toks={args.compact_max_emergency_tokens}, evidence_pin={args.evidence_pin}, "

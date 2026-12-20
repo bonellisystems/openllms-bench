@@ -659,6 +659,14 @@ class CompactionTracker:
         with self._lock:
             return self._rc_watermarks.get(cid, 0)
 
+    def reset_conversation(self, cid: str) -> None:
+        if not cid:
+            return
+        with self._lock:
+            self._watermarks.pop(cid, None)
+            self._rc_watermarks.pop(cid, None)
+            self._last_epoch_turns.pop(cid, None)
+
     def compact(
         self,
         messages: list[dict[str, Any]],
