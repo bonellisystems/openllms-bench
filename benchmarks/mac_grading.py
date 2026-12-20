@@ -73,11 +73,34 @@ emit(results)
 """
 
 
+def _parse_fenced_blocks(text):
+    blocks = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^[ \t]*(`{3,})([^`]*)$", lines[i])
+        if not m:
+            i += 1
+            continue
+        fence_len = len(m.group(1))
+        lang = m.group(2).strip()
+        body = []
+        i += 1
+        closed = False
+        while i < len(lines):
+            if re.match(rf"^[ \t]*`{{{fence_len},}}[ \t]*$", lines[i]):
+                closed = True
+                i += 1
+                break
+            body.append(lines[i])
+            i += 1
+        if closed:
+            blocks.append((lang, "\n".join(body)))
+    return blocks
+
+
 def _extract_code(answer):
-    blocks = [
-        (m.group(1).strip(), m.group(2))
-        for m in re.finditer(r"```([^\r\n`]*)\r?\n(.*?)\r?\n?```", answer, re.S)
-    ]
+    blocks = _parse_fenced_blocks(answer)
     py_blocks = [
         code for lang, code in blocks
         if lang and re.fullmatch(r"(?:python[\d.]*|py)", lang.split()[0], re.I)

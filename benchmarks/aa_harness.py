@@ -612,7 +612,7 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
                     total += 1
                     if tr.get("exception_info"):
                         errors += 1
-                    if _trial_passed(tr):
+                    elif _trial_passed(tr):
                         passed += 1
             pass_rate = round(100.0 * passed / total, 2) if (total > 0 and errors == 0) else None
         else:
@@ -655,21 +655,21 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
                             except (TypeError, ValueError):
                                 r_ok = False
                                 break
-                            if not math.isfinite(rv):
+                            if not math.isfinite(rv) or not (0.0 <= rv <= 1.0):
                                 r_ok = False
                                 break
                             r_sum += rv * len(r_ids)
                             r_tot += len(r_ids)
                         if r_ok and nt > 0 and r_tot == nt:
                             rate_val = r_sum / r_tot
-                if rate_val is not None and not math.isfinite(rate_val):
+                if rate_val is not None and (not math.isfinite(rate_val) or not (0.0 <= rate_val <= 1.0)):
                     rate_val = None
                 if rate_val is not None and nt > 0:
                     weighted_pass += rate_val * nt
                     scored_trials += nt
             if total > 0 and scored_trials == total and errors == 0:
-                passed = int(round(weighted_pass))
                 pass_rate = round(100.0 * weighted_pass / total, 2)
+                passed = int(round(weighted_pass)) if abs(weighted_pass - round(weighted_pass)) <= 1e-6 else None
             else:
                 passed = None
                 pass_rate = None
@@ -773,6 +773,7 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
         panel not in ("svg", "svg-load")
         and n > 0
         and errors == 0
+        and invalid == 0
         and review == 0
         and pending == 0
         and timeouts < n
@@ -807,19 +808,28 @@ def normalize_results(paths: list[Path]) -> dict[str, Any]:
     pooled: dict[str, dict[str, Any]] = {}
     for bname, items in grouped.items():
         tot_n = sum(int(x.get("n_tasks", x.get("n_trials", 0)) or 0) for x in items)
-        tot_pass = sum(int(x.get("passed", 0) or 0) for x in items)
+        tot_pass = sum(int(x["passed"]) for x in items) if all(x.get("passed") is not None for x in items) else None
         tot_err = sum(int(x.get("errors", x.get("n_errors", 0)) or 0) for x in items)
         rates = [
             float(x["pass_at_1_pct"]) if x.get("pass_at_1_pct") is not None else float(x["accuracy_pct"])
             for x in items
             if x.get("pass_at_1_pct") is not None or x.get("accuracy_pct") is not None
         ]
+        pooled_pct: float | None = None
+        if tot_n > 0 and tot_err == 0 and len(rates) == len(items):
+            if tot_pass is not None:
+                pooled_pct = round(100.0 * tot_pass / tot_n, 2)
+            else:
+                pooled_pct = round(
+                    sum(r * int(x.get("n_tasks", x.get("n_trials", 0)) or 0) for r, x in zip(rates, items)) / tot_n,
+                    2,
+                )
         pooled[bname] = {
             "n_runs": len(items),
             "total_items": tot_n,
             "total_passed": tot_pass,
             "total_errors": tot_err,
-            "pooled_pct": round(100.0 * tot_pass / tot_n, 2) if (tot_n > 0 and tot_err == 0 and len(rates) == len(items)) else None,
+            "pooled_pct": pooled_pct,
             "mean_run_pct": round(sum(rates) / len(rates), 2) if (rates and tot_err == 0 and len(rates) == len(items)) else None,
         }
     return {

@@ -233,10 +233,11 @@ def visible_candidate(root, ns):
     return False
 
 
-def _normalize_css(css):
+def _normalize_css(css, *, strip_comments=True):
     """Strip CSS comments, unwrap line continuations, and decode CSS hex/char escapes."""
     text = css.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
-    text = re.sub(r"/\*.*?(?:\*/|$)", "", text, flags=re.S)
+    if strip_comments:
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     text = re.sub(r"\\\n", "", text)
 
     def _decode_hex(match):
@@ -277,9 +278,14 @@ def svg_status(answer):
             if (name.startswith("on") or name in {"src", "data", "http-equiv"}
                     or (name == "href" and not value.strip().startswith("#"))):
                 return "invalid_svg"
-        css = " ".join([*node.attrib.values(), "".join(node.itertext()) if tag == "style" else ""])
-        if _BAD_CSS_RE.search(css) or _BAD_CSS_RE.search(_normalize_css(css)):
-            return "invalid_svg"
+        css_fields = [*node.attrib.values()]
+        if tag == "style":
+            css_fields.append("".join(node.itertext()))
+        for css in css_fields:
+            if (_BAD_CSS_RE.search(css)
+                    or _BAD_CSS_RE.search(_normalize_css(css, strip_comments=True))
+                    or _BAD_CSS_RE.search(_normalize_css(css, strip_comments=False))):
+                return "invalid_svg"
     return "review" if visible_candidate(root, ns) else "invalid_svg"
 
 
