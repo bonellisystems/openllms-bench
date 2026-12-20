@@ -574,6 +574,14 @@ class Orchestrator:
                 "stderr": subprocess.STDOUT,
                 "text": True,
             }
+            if rec["provider"] in ("local", "openai-compat"):
+                env_name = str((rec.get("options") or {}).get("api_key_env") or rig.get("api_key_env") or "")
+                tok = os.environ.get(env_name, "") if env_name else ""
+                if tok:
+                    child_env = os.environ.copy()
+                    child_env["OPENLLMS_API_KEY"] = tok
+                    child_env["OPENAI_API_KEY"] = tok
+                    popen_kwargs["env"] = child_env
             if os.name != "nt":
                 popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(cmd, **popen_kwargs)

@@ -221,7 +221,7 @@
         <button onclick="dismissSetupBanner()">Dismiss</button>
       </div>
     </div>
-    <h2>Local Rigs (5 Nodes)</h2>
+    <h2 id="localRigsHeading">Local Rigs</h2>
     <div id="localRigsGrid" class="rig-grid"></div>
 
     <h2>Multi-Node Clusters</h2>
@@ -501,8 +501,11 @@ function renderRigCard(rig) {
   const lockedBy = STATE.locks.node_locks?.[rig.id] || (STATE.locks.active_by_rig?.[rig.id] || [])[0] || '';
   const dotCls = h.status === 'online' || h.status === 'configured' || h.status === 'ready' ? 'ok'
     : h.status === 'degraded' || h.status === 'needs_key' || h.status === 'needs_auth' ? 'warn'
+    : h.status === 'cluster_member' ? 'ok'
     : h.status === 'offline' || h.status === 'missing_cli' ? 'bad' : '';
-  const sub = rig.kind === 'local_cluster' ? `members: ${(rig.members || []).join(', ')}` : (rig.base_url || rig.api_key_env || rig.provider);
+  const sub = rig.kind === 'local_cluster'
+    ? `${rig.base_url ? rig.base_url + ' · ' : ''}members: ${(rig.members || []).join(', ')}`
+    : (rig.base_url || rig.api_key_env || rig.provider);
   const loadedLine = (h.status === 'online' && (h.models || []).length)
     ? `loaded: ${h.models.join(', ')}`
     : (h.detail || rig.auth_mode);
@@ -535,6 +538,8 @@ function renderRigs() {
   const local = STATE.rigs.filter(r => r.kind === 'local_rig');
   const clusters = STATE.rigs.filter(r => r.kind === 'local_cluster');
   const cloud = STATE.rigs.filter(r => r.kind === 'cloud_api' || r.kind === 'cli_headless');
+  const heading = document.getElementById('localRigsHeading');
+  if (heading) heading.textContent = `Local Rigs (${local.length} Nodes)`;
   document.getElementById('localRigsGrid').innerHTML = local.map(renderRigCard).join('') || '<div class="empty">No local rigs configured.</div>';
   document.getElementById('clusterRigsGrid').innerHTML = clusters.map(renderRigCard).join('') || '<div class="empty">No clusters configured.</div>';
   document.getElementById('cloudRigsGrid').innerHTML = cloud.map(renderRigCard).join('') || '<div class="empty">No cloud or CLI targets configured.</div>';
@@ -542,7 +547,8 @@ function renderRigs() {
   const queued = STATE.runs.filter(r => r.status === 'queued').length;
   document.getElementById('rigCountPill').textContent = `${busyLocal}/${local.length} Local Rigs Active`;
   document.getElementById('queuePill').textContent = `${queued} Queued`;
-  const allPlaceholderOffline = local.length > 0 && local.every(r => {
+  const directLocal = local.filter(r => STATE.health[r.id]?.status !== 'cluster_member');
+  const allPlaceholderOffline = directLocal.length > 0 && directLocal.every(r => {
     const h = STATE.health[r.id];
     return h && h.status === 'offline' && h.is_placeholder;
   });

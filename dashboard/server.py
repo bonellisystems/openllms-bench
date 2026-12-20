@@ -188,7 +188,8 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/env":
-                self._send_json(200, {"vars": get_env_status(state.dotenv_path)})
+                extra = [str(r.get("api_key_env") or "") for r in registry.list_rigs() if r.get("api_key_env")]
+                self._send_json(200, {"vars": get_env_status(state.dotenv_path, extra_vars=extra)})
                 return
 
             if path == "/api/rigs/health":
@@ -303,7 +304,13 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/env":
                 try:
-                    updated = set_env_var(state.dotenv_path, str(body.get("name") or ""), str(body.get("value") or ""))
+                    extra = [str(r.get("api_key_env") or "") for r in registry.list_rigs() if r.get("api_key_env")]
+                    updated = set_env_var(
+                        state.dotenv_path,
+                        str(body.get("name") or ""),
+                        str(body.get("value") or ""),
+                        extra_vars=extra,
+                    )
                 except ValueError as exc:
                     self._send_json(400, {"detail": str(exc)})
                     return

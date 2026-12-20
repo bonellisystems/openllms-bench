@@ -42,6 +42,7 @@ _PLACEHOLDER_URLS = frozenset(
     }
 )
 _RIG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _RAW_SECRET_RE = re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.)[A-Za-z0-9_\-]{12,}\b")
 _DOTENV_LOCK = threading.Lock()
 
@@ -90,13 +91,18 @@ def load_dotenv_into_env(path: str | Path | None = None) -> dict[str, str]:
     return loaded
 
 
-def get_env_status(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
-    """Return ONLY set/unset status and source for managed env vars (never secret values!)."""
+def get_env_status(path: str | Path | None = None, extra_vars: list[str] | tuple[str, ...] = ()) -> dict[str, dict[str, Any]]:
+    """Return ONLY set/unset status and source for managed + rig-referenced env vars (never secret values!)."""
     p = Path(path or os.environ.get("OPENLLMS_DOTENV_PATH") or DEFAULT_DOTENV_PATH)
     with _DOTENV_LOCK:
         file_vals = _parse_dotenv(p)
+    names: list[str] = list(MANAGED_ENV_VARS)
+    for ev in extra_vars:
+        cand = str(ev or "").strip()
+        if cand and _ENV_NAME_RE.match(cand) and cand not in names:
+            names.append(cand)
     out: dict[str, dict[str, Any]] = {}
-    for var in MANAGED_ENV_VARS:
+    for var in names:
         if var in file_vals and file_vals[var]:
             out[var] = {"is_set": True, "source": "dotenv"}
         elif os.environ.get(var):
@@ -106,10 +112,11 @@ def get_env_status(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
     return out
 
 
-def set_env_var(path: str | Path | None, name: str, value: str) -> dict[str, dict[str, Any]]:
-    """Write or clear a managed API key / project setting in gitignored dashboard/.env and live process env."""
-    if name not in MANAGED_ENV_VARS:
-        raise ValueError(f"Unsupported env var {name!r}; allowed: {list(MANAGED_ENV_VARS)}")
+def set_env_var(path: str | Path | None, name: str, value: str, *, extra_vars: list[str] | tuple[str, ...] = ()) -> dict[str, dict[str, Any]]:
+    """Write or clear a managed or valid rig-referenced env var in gitignored dashboard/.env and live process env."""
+    clean_name = (name or "").strip()
+    if clean_name not in MANAGED_ENV_VARS and not _ENV_NAME_RE.match(clean_name):
+        raise ValueError(f"Unsupported env var name {name!r}; use uppercase A-Z, 0-9, _")
     clean_val = (value or "").strip()
     if "\n" in clean_val or "\r" in clean_val:
         raise ValueError("Env var value must be a single line")
@@ -117,13 +124,13 @@ def set_env_var(path: str | Path | None, name: str, value: str) -> dict[str, dic
     with _DOTENV_LOCK:
         cur = _parse_dotenv(p)
         if clean_val:
-            cur[name] = clean_val
-            os.environ[name] = clean_val
+            cur[clean_name] = clean_val
+            os.environ[clean_name] = clean_val
         else:
-            cur.pop(name, None)
-            os.environ.pop(name, None)
+            cur.pop(clean_name, None)
+            os.environ.pop(clean_name, None)
         _write_dotenv(p, cur)
-    return get_env_status(p)
+    return get_env_status(p, extra_vars=extra_vars)
 
 
 def validate_rig(rig: dict[str, Any], known_ids: set[str] | None = None) -> dict[str, Any]:
@@ -274,7 +281,12 @@ _CLI_BIN_MAP = {
 }
 
 
-async def probe_single_rig(rig: dict[str, Any], timeout_s: float = 3.0) -> dict[str, Any]:
+async def probe_single_rig(
+    rig: dict[str, Any],
+    timeout_s: float = 3.0,
+    *,
+    member_of_clusters: list[str] | None = None,
+) -> dict[str, Any]:
     """Non-invasive health check: HTTP /v1/models for local, env check for cloud, find_cli_binary for CLI."""
     rid = rig["id"]
     kind = rig.get("kind", "local_rig")
@@ -328,14 +340,25 @@ async def probe_single_rig(rig: dict[str, Any], timeout_s: float = 3.0) -> dict[
     # local_rig or local_cluster: probe HTTP /v1/models
     base_url = normalize_v1_url(rig.get("base_url") or "")
     if not base_url:
+        if kind == "local_rig" and member_of_clusters:
+            return {
+                "id": rid,
+                "status": "cluster_member",
+                "models": [],
+                "is_placeholder": False,
+                "detail": f"Worker member of {', '.join(member_of_clusters)} (head-only API)",
+            }
         return {"id": rid, "status": "unconfigured", "models": [], "is_placeholder": True, "detail": "No base_url set — click Edit to configure"}
     is_placeholder = base_url in _PLACEHOLDER_URLS
     headers: dict[str, str] = {}
-    if rig.get("api_key_env") and os.environ.get(rig["api_key_env"]):
-        headers["Authorization"] = f"Bearer {os.environ[rig['api_key_env']]}"
+    env_name = str(rig.get("api_key_env") or "")
+    if env_name and os.environ.get(env_name):
+        headers["Authorization"] = f"Bearer {os.environ[env_name]}"
     try:
         async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
             resp = await client.get(f"{base_url}/models", headers=headers)
+            if resp.status_code == 401 and "Authorization" not in headers:
+                resp = await client.get(f"{base_url}/models", headers={"Authorization": "Bearer local"})
             if resp.status_code == 200:
                 data = resp.json()
                 ids = [str(m.get("id")) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
@@ -345,6 +368,14 @@ async def probe_single_rig(rig: dict[str, Any], timeout_s: float = 3.0) -> dict[
                     "models": ids,
                     "is_placeholder": False,
                     "detail": f"{len(ids)} model(s) loaded",
+                }
+            if resp.status_code == 401:
+                return {
+                    "id": rid,
+                    "status": "needs_key",
+                    "models": [],
+                    "is_placeholder": is_placeholder,
+                    "detail": f"HTTP 401 — set {env_name or 'Bearer token'} in API Keys tab",
                 }
             return {"id": rid, "status": "degraded", "models": [], "is_placeholder": is_placeholder, "detail": f"HTTP {resp.status_code}"}
     except Exception as exc:
@@ -357,5 +388,12 @@ async def probe_single_rig(rig: dict[str, Any], timeout_s: float = 3.0) -> dict[
 
 
 async def probe_all_rigs(rigs: list[dict[str, Any]], timeout_s: float = 3.0) -> dict[str, dict[str, Any]]:
-    results = await asyncio.gather(*(probe_single_rig(r, timeout_s=timeout_s) for r in rigs))
+    member_map: dict[str, list[str]] = {}
+    for r in rigs:
+        if r.get("kind") == "local_cluster":
+            for m in r.get("members") or []:
+                member_map.setdefault(str(m), []).append(str(r["id"]))
+    results = await asyncio.gather(
+        *(probe_single_rig(r, timeout_s=timeout_s, member_of_clusters=member_map.get(r["id"])) for r in rigs)
+    )
     return {r["id"]: r for r in results}

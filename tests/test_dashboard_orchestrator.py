@@ -216,6 +216,21 @@ class TestDashboardAndOrchestrator(unittest.TestCase):
                     self.assertEqual(clr.status_code, 200)
                     self.assertFalse(clr.json()["vars"]["ANTHROPIC_API_KEY"]["is_set"])
 
+                    # Custom rig api_key_env surfaces in GET /api/env, and empty-URL member returns cluster_member
+                    client.post("/api/rigs/bulk", json={"rigs": [
+                        {"id": "spark-1", "api_key_env": "MY_NODE_TOKEN"},
+                        {"id": "spark-2", "base_url": ""},
+                    ]})
+                    env_custom = client.get("/api/env").json()["vars"]
+                    self.assertIn("MY_NODE_TOKEN", env_custom)
+                    self.assertFalse(env_custom["MY_NODE_TOKEN"]["is_set"])
+
+                    from dashboard.config import probe_all_rigs
+                    import asyncio
+                    health_map = asyncio.run(probe_all_rigs(client.get("/api/rigs").json()["rigs"], timeout_s=0.5))
+                    self.assertEqual(health_map["spark-2"]["status"], "cluster_member")
+                    self.assertIn("spark-4x", health_map["spark-2"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()
