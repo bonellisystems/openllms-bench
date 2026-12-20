@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import uuid
 from functools import lru_cache
 
 from mac_enterprise import docker
+from mac_grading import _extract_code
 from mac_panels import asset
 
 RECIPE = """FROM python@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
@@ -41,7 +41,11 @@ with os.fdopen(output, 'w') as out:
 
 # Prefix this code with the checksum-verified upstream scoring module inside the verifier.
 VERIFY = """
-import base64, cadquery as cq, json, sys
+import base64, cadquery as cq, json, os, sys
+_out_fd = os.dup(1)
+_devnull = os.open(os.devnull, os.O_WRONLY)
+os.dup2(_devnull, 1)
+os.close(_devnull)
 data = json.load(sys.stdin)
 def load(which):
     path = Path('/tmp/' + which + '.step')
@@ -65,14 +69,15 @@ out = {'target_svg':preview, 'baseline':baseline, 'iou':0, 'improvement':0, 'sta
 if data['predicted']:
     try:
         prediction, drawing = load('predicted')
-    except (ValueError, RuntimeError, TypeError):
-        pass
-    else:
         iou = iou_step_vs_step(prediction, target)
         score = norm_iou(iou, baseline)
+    except Exception:
+        pass
+    else:
         out.update(predicted_svg=drawing, iou=iou, improvement=score,
                    status='pass' if score >= 0.95 else 'wrong')
-print(json.dumps(out))
+with os.fdopen(_out_fd, 'w') as _out:
+    json.dump(out, _out)
 """
 
 
@@ -93,14 +98,20 @@ def worker(image, script, data):
         proc = subprocess.run(cmd, input=json.dumps(data).encode(), capture_output=True, timeout=90)
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        if script == EXPORT:
-            return None
-        raise
-    if script == EXPORT and proc.returncode in (134, 135, 136, 137, 139):
         return None
-    if proc.returncode:
+    except BaseException:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        raise
+    if proc.returncode == 125:
         raise RuntimeError("CAD worker failed: " + proc.stderr[-650:].decode(errors="replace"))
-    return json.loads(proc.stdout)
+    if proc.returncode != 0:
+        return None
+    if not proc.stdout.strip():
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        return None
 
 
 @lru_cache(maxsize=10)
@@ -112,11 +123,17 @@ def original_step(image, source):
 
 
 def grade(item, answer, image, cache):
-    block = re.fullmatch(r"\s*```(?:python3?|py)?\s*\n(.*?)\n```\s*", answer, re.S | re.I)
-    predicted = worker(image, EXPORT, block[1] if block else answer) if answer.strip() else None
+    program = _extract_code(answer)
+    predicted = worker(image, EXPORT, program) if answer.strip() else None
     scorer = asset("cad_iou", cache).read_text("utf8")
+    orig = original_step(image, item["original"])
     result = worker(image, scorer + "\n" + VERIFY, {"target": item["target"], "predicted": predicted,
-                                                    "original": original_step(image, item["original"])})
+                                                    "original": orig})
+    if result is None and predicted is not None:
+        result = worker(image, scorer + "\n" + VERIFY, {"target": item["target"], "predicted": None,
+                                                        "original": orig})
+    if result is None:
+        raise RuntimeError("CAD verifier failed on target/original")
     return dict(result, instruction=item["instruction"], dataset_baseline=item["baseline"])
 
 

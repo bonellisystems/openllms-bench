@@ -1,4 +1,5 @@
 """Positive controls for disposable EnterpriseOps seeds. Never sent to inference."""
+from datetime import datetime, timedelta
 import json
 import uuid
 
@@ -8,15 +9,21 @@ def exercise(item, mapping):
         reply = mapping[name].rpc("tools/call", {"name": name, "arguments": arguments})
         if reply.get("isError"):
             raise ValueError(f"Enterprise control failed at {name}")
-        data = json.loads(reply["content"][0]["text"])
-        if data.get("success") is False:
+        content = reply.get("content")
+        if (not isinstance(content, list) or not content or not isinstance(content[0], dict)
+                or not isinstance(content[0].get("text"), str)):
+            raise ValueError(f"Enterprise control failed at {name}: malformed tool response")
+        data = json.loads(content[0]["text"])
+        if not isinstance(data, dict) or data.get("success") is False:
             raise ValueError(f"Enterprise control failed at {name}")
         return data.get("data", data)
 
     def event(calendar, title, date, hour, zone, **kw):
-        def stamp(h):
-            return {"dateTime": f"{date}T{h:02d}:00:00", "timeZone": zone}
-        call("create_event", calendarId=calendar, summary=title, start=stamp(hour), end=stamp(hour+1), **kw)
+        start_dt = datetime.fromisoformat(f"{date}T{hour:02d}:00:00")
+        end_dt = start_dt + timedelta(hours=1)
+        call("create_event", calendarId=calendar, summary=title,
+             start={"dateTime": start_dt.isoformat(), "timeZone": zone},
+             end={"dateTime": end_dt.isoformat(), "timeZone": zone}, **kw)
 
     def share(file, email, role):
         call("create_permission", fileId=file, type="user", role=role,

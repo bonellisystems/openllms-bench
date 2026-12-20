@@ -6,6 +6,7 @@ import subprocess
 import tarfile
 import time
 import tomllib
+import uuid
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
@@ -87,15 +88,16 @@ def build(task, folder):
 @contextmanager
 def isolated(image, config, verifier=False):
     env = config["environment"]
+    name = "openllms-tb-" + uuid.uuid4().hex
     # RewardKit creates scratch directories owned by its unprivileged test users.
     perms = ["--cap-add=" + cap for cap in ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER")] if verifier else []
-    cid = docker("run", "-d", "--rm", "--network=none", "--security-opt=no-new-privileges",
-                 "--cap-drop=ALL", *perms, "--pids-limit=256", "--cpus=" + str(env["cpus"]),
-                 "--memory=" + str(env["memory_mb"]) + "m", "--entrypoint=sleep", image, "infinity")
     try:
+        cid = docker("run", "-d", "--rm", "--name", name, "--network=none", "--security-opt=no-new-privileges",
+                     "--cap-drop=ALL", *perms, "--pids-limit=256", "--cpus=" + str(env["cpus"]),
+                     "--memory=" + str(env["memory_mb"]) + "m", "--entrypoint=sleep", image, "infinity")
         yield cid
     finally:
-        subprocess.run(["docker", "rm", "-f", cid], stdout=subprocess.DEVNULL)
+        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def transfer(work, verifier, path):
@@ -105,36 +107,59 @@ def transfer(work, verifier, path):
         archive = src.stdout.read(32 * 1024 * 1024 + 1)
         if len(archive) > 32 * 1024 * 1024:
             src.kill()
+            src.wait()
             return False
         if src.wait() != 0:
-            if "could not find" in src.stderr.read().decode().lower():
+            err = src.stderr.read().decode(errors="replace").lower()
+            if any(msg in err for msg in ("could not find", "not a directory", "no such file")):
                 return False
             raise RuntimeError("Artifact transfer failed")
     root = PurePosixPath(path)
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
-        for entry in tar:
-            rel = PurePosixPath(entry.name)
-            if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != root.name:
-                return False
-            if entry.isdir():
-                continue
-            if not entry.isfile() or entry.size > 32 * 1024 * 1024:
-                return False
-            dest = root.parent / rel
+    entries = []
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+            for entry in tar:
+                rel = PurePosixPath(entry.name)
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != root.name:
+                    return False
+                if entry.isdir():
+                    continue
+                if not entry.isfile() or entry.size > 32 * 1024 * 1024:
+                    return False
+                extracted = tar.extractfile(entry)
+                if extracted is None:
+                    return False
+                payload = extracted.read(32 * 1024 * 1024 + 1)
+                if len(payload) > 32 * 1024 * 1024:
+                    return False
+                entries.append((root.parent / rel, payload, bool(entry.mode & 0o111)))
+    except (tarfile.TarError, OSError):
+        return False
+    if not entries:
+        return False
+    try:
+        for dest, payload, executable in entries:
             docker("exec", verifier, "mkdir", "-p", str(dest.parent))
             subprocess.run(["docker", "exec", "-i", verifier, "tee", str(dest)],
-                           input=tar.extractfile(entry).read(), stdout=subprocess.DEVNULL, check=True)
+                           input=payload, stdout=subprocess.DEVNULL, check=True)
+            if executable:
+                docker("exec", verifier, "chmod", "+x", str(dest))
+    except (subprocess.SubprocessError, OSError):
+        return False
     return True
 
 
 SHELL_WRAPPER = (
-    'out=$(mktemp /tmp/openllms_cmd.XXXXXX); '
-    'trap \'rm -f "$out"\' EXIT; '
-    'timeout -k 2 "$1" bash -c "$2" >"$out" 2>&1; '
+    'f=$(mktemp /tmp/openllms_cmd.XXXXXX) || exit 1; '
+    'exec 3>"$f" 4<"$f"; '
+    'rm -f "$f"; '
+    'timeout -k 2 "$1" bash -c \'ulimit -f 32768; exec bash -c -- "$1"\' _ "$2" >&3 2>&1; '
     'rc=$?; '
-    'sz=$(wc -c < "$out" 2>/dev/null || echo 0); '
-    'head -c 16000 "$out"; '
-    'if [ "$sz" -gt 16000 ]; then printf "\\n[output truncated: %s bytes total]\\n" "$sz"; fi; '
+    'exec 3>&-; '
+    'head -c 16000 <&4; '
+    'rem=$(wc -c <&4 2>/dev/null | tr -d " \\t\\r\\n"); '
+    'exec 4<&-; '
+    'if [ "${rem:-0}" -gt 0 ]; then printf "\\n[output truncated: %s bytes total]\\n" "$((16000 + rem))"; fi; '
     'exit "$rc"'
 )
 
@@ -149,14 +174,28 @@ def trial(item, args, client, payload, mode, images):
             command = arguments.get("command")
             if not isinstance(command, str) or "\x00" in command:
                 return {"error": "Expected a shell command"}
-            # Capture full output to a temp file inside the container so head never triggers SIGPIPE.
             sec = max(1, min(int(remaining), item["command_s"]))
-            cmd = ["docker", "exec", work, "bash", "-c", SHELL_WRAPPER, "_", str(sec), command]
+            cmd_id = uuid.uuid4().hex
+            cmd = ["docker", "exec", "-e", "OPENLLMS_CMD=" + cmd_id,
+                   work, "bash", "-c", SHELL_WRAPPER, "_", str(sec), command]
             try:
-                result = subprocess.run(cmd, stdout=subprocess.PIPE, timeout=sec + 10)
+                result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=sec + 10)
             except subprocess.TimeoutExpired:
+                cleanup = (
+                    'for p in /proc/[0-9]*; do '
+                    'tr "\\0" "\\n" < "$p/environ" 2>/dev/null | grep -qx "OPENLLMS_CMD=$1" '
+                    '&& kill -9 "${p#/proc/}" 2>/dev/null; done; true'
+                )
+                try:
+                    subprocess.run(["docker", "exec", work, "bash", "-c", cleanup, "_", cmd_id],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                except (subprocess.SubprocessError, OSError):
+                    pass
                 return {"exit": 124, "output": "[command timed out]"}
-            return {"exit": result.returncode, "output": result.stdout.decode(errors="replace")}
+            output = result.stdout.decode(errors="replace")
+            if result.returncode in (125, 126, 127) and result.stderr:
+                output += result.stderr.decode(errors="replace")
+            return {"exit": result.returncode, "output": output}
 
         agent_start = time.perf_counter()
         if mode == "oracle":
@@ -170,24 +209,37 @@ def trial(item, args, client, payload, mode, images):
         else:
             agent_s = time.perf_counter() - agent_start
 
+        if row["status"] == "error":
+            row.update(reward=0.0, images=images, seconds=agent_s, verifier_s=0.0)
+            return row
+
         verify_start = time.perf_counter()
-        docker("exec", verifier, "mkdir", "-p", "/logs/verifier")
-        row["artifacts"] = {path: transfer(work, verifier, path) for path in config["artifacts"]}
-        test = subprocess.run(["docker", "exec", verifier, "bash", "/tests/test.sh"],
-                              timeout=config["verifier"]["timeout_sec"], stdout=subprocess.DEVNULL)
-        reward = float(docker("exec", verifier, "cat", "/logs/verifier/reward.txt"))
+        verifier_error = None
+        reward = 0.0
+        try:
+            docker("exec", verifier, "mkdir", "-p", "/logs/verifier")
+            row["artifacts"] = {path: transfer(work, verifier, path) for path in config["artifacts"]}
+            test = subprocess.run(["docker", "exec", verifier, "bash", "/tests/test.sh"],
+                                  timeout=config["verifier"]["timeout_sec"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            reward = float(docker("exec", verifier, "cat", "/logs/verifier/reward.txt"))
+            if reward not in (0, 1):
+                raise ValueError("Expected binary verifier")
+            # This upstream test.sh explicitly exits 1 after writing a negative reward.
+            if not (task.name == "rolling-shutter-oma" and test.returncode == 1 and reward == 0):
+                test.check_returncode()
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ValueError, OSError) as exc:
+            reward = 0.0
+            verifier_error = type(exc).__name__
         verifier_s = time.perf_counter() - verify_start
-        if reward not in (0, 1):
-            raise ValueError("Expected binary verifier")
-        # This upstream test.sh explicitly exits 1 after writing a negative reward.
-        if not (task.name == "rolling-shutter-oma" and test.returncode == 1 and reward == 0):
-            test.check_returncode()
         if row["status"] == "finished":
             row["status"] = "pass" if reward else "wrong"
         elif row["status"] == "turn_limit" and reward == 1:
             row["status"] = "pass"
             row["hit_turn_limit"] = True
         row.update(reward=reward, images=images, seconds=agent_s, verifier_s=verifier_s)
+        if verifier_error is not None:
+            row["verifier_error"] = verifier_error
         return row
 
 

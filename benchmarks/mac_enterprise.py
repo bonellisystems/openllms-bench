@@ -34,8 +34,11 @@ def gyms():
     try:
         for name, (domain, port, sha) in IMAGES.items():
             image = f"shivakrishnareddyma225/enterpriseops-gym-mcp-{domain}@sha256:{sha}"
-            cid = docker("run", "-d", "--rm", "--platform", "linux/amd64", "-p", f"127.0.0.1::{port}", image)
-            ids.append(cid)
+            cname = f"openllms-gym-{domain}-{uuid.uuid4().hex[:12]}"
+            ids.append(cname)
+            cid = docker("run", "-d", "--rm", "--name", cname, "--platform", "linux/amd64",
+                         "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256",
+                         "-p", f"127.0.0.1::{port}", image)
             urls[name] = "http://" + docker("port", cid, str(port)).splitlines()[0]
         with httpx.Client(trust_env=False, timeout=2) as client:
             for name, url in urls.items():
@@ -64,32 +67,67 @@ class Service:
         }, timeout=180).raise_for_status()
         self.headers = {"Accept": "application/json, text/event-stream", "x-database-id": self.db}
         for key, value in (config.get("context") or {}).items():
-            name = key if key.startswith("x-") else "x-" + key.lower().replace("_", "-")
+            name = key.lower() if key.lower().startswith("x-") else "x-" + key.lower().replace("_", "-")
             self.headers[name] = str(value)
         self.seq = 0
         self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                                 "clientInfo": {"name": "openllms", "version": "1"}})
         self.rpc("notifications/initialized", {}, notify=True)
 
-    def rpc(self, method, params, notify=False, timeout=None):
+    def _parse_rpc(self, r, expected_id):
+        content_type = r.headers.get("content-type", "").lower()
+        if "text/event-stream" in content_type:
+            data = None
+            for line in r.text.splitlines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                obj = json.loads(raw)
+                if not isinstance(obj, dict):
+                    continue
+                if "result" in obj or "error" in obj:
+                    if obj.get("id") == expected_id:
+                        data = obj
+                        break
+                    if data is None and obj.get("id") is None:
+                        data = obj
+            if data is None:
+                raise ValueError("Missing JSON-RPC response in SSE stream")
+            return data
+        return r.json()
+
+    def rpc(self, method, params, notify=False, timeout=None, _retried=False):
         self.seq += 1
+        req_id = self.seq
         payload = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notify:
-            payload["id"] = self.seq
+            payload["id"] = req_id
         kwargs = {"json": payload, "headers": self.headers}
         if timeout is not None:
             kwargs["timeout"] = timeout
-        r = self.client.post(self.url + "/mcp", **kwargs).raise_for_status()
+        r = self.client.post(self.url + "/mcp", **kwargs)
+        if r.status_code == 404 and not _retried and method != "initialize" and "mcp-session-id" in self.headers:
+            self.headers.pop("mcp-session-id", None)
+            self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                    "clientInfo": {"name": "openllms", "version": "1"}}, _retried=True)
+            self.rpc("notifications/initialized", {}, notify=True, _retried=True)
+            return self.rpc(method, params, notify=notify, timeout=timeout, _retried=True)
+        r = r.raise_for_status()
         if "mcp-session-id" in r.headers:
             self.headers["mcp-session-id"] = r.headers["mcp-session-id"]
         if notify:
             return
-        if "text/event-stream" in r.headers.get("content-type", ""):
-            data = next(json.loads(line[5:]) for line in r.text.splitlines() if line.startswith("data:"))
-        else:
-            data = r.json()
-        if "error" in data and method == "tools/call":
-            return {"isError": True, "content": data["error"]}
+        data = self._parse_rpc(r, req_id)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid JSON-RPC envelope")
+        if data.get("error") is not None:
+            if method == "tools/call":
+                return {"isError": True, "content": data["error"]}
+            raise RuntimeError(f"MCP error in {method}: {data['error']}")
+        if "result" not in data:
+            raise ValueError(f"Missing result in MCP response for {method}")
         return data["result"]
 
     def check(self, rule):
@@ -97,8 +135,10 @@ class Service:
                                     json={"query": rule["query"], "database_id": self.db})
         result = response.raise_for_status().json()
         if result.get("error") or result.get("success") is False:
-            raise RuntimeError("SQL verifier failed")
-        rows = result.get("data", result.get("rows"))
+            return False
+        rows = result.get("data")
+        if rows is None:
+            rows = result.get("rows")
         if (not isinstance(rows, list) or len(rows) != 1
                 or not isinstance(rows[0], (dict, list)) or len(rows[0]) != 1):
             raise ValueError("Unrecognized SQL verifier result")
@@ -106,6 +146,8 @@ class Service:
         if type(actual) is not int or actual < 0:
             raise ValueError("Expected one nonnegative integer from the SQL verifier")
         expected = rule["expected_value"]
+        if isinstance(expected, bool) or not isinstance(expected, (int, float)):
+            raise ValueError("Invalid expected_value in SQL verifier")
         if rule["comparison_type"] == "equals":
             return actual == expected
         if rule["comparison_type"] == "greater_than":
@@ -154,6 +196,46 @@ def valid_calls(calls):
     return True
 
 
+def _matches_schema_type(value, expected_type):
+    types = expected_type if isinstance(expected_type, list) else [expected_type]
+    for kind in types:
+        if kind == "null" and value is None:
+            return True
+        if kind == "boolean" and isinstance(value, bool):
+            return True
+        if kind == "integer" and type(value) is int:
+            return True
+        if kind == "number" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            return True
+        if kind == "string" and isinstance(value, str):
+            return True
+        if kind == "array" and isinstance(value, list):
+            return True
+        if kind == "object" and isinstance(value, dict):
+            return True
+    return False
+
+
+def _validate_args_schema(arguments, schema):
+    if not isinstance(schema, dict):
+        return True
+    required = schema.get("required") or []
+    if any(key not in arguments for key in required):
+        return False
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    if schema.get("additionalProperties") is False and any(key not in props for key in arguments):
+        return False
+    for key, val in arguments.items():
+        spec = props.get(key)
+        if not isinstance(spec, dict):
+            continue
+        if "type" in spec and not _matches_schema_type(val, spec["type"]):
+            return False
+        if "enum" in spec and not any(isinstance(val, bool) == isinstance(e, bool) and val == e for e in spec["enum"]):
+            return False
+    return True
+
+
 def parse_batch(calls, tools):
     """Reject an incoherent batch before dispatching any write."""
     def unique_fields(pairs):
@@ -162,7 +244,7 @@ def parse_batch(calls, tools):
             raise ValueError("Duplicate tool argument")
         return fields
 
-    allowed = {t["function"]["name"] for t in tools}
+    schemas = {t["function"]["name"]: t["function"].get("parameters") for t in tools}
     batch = []
     for call in calls:
         fn = call["function"]
@@ -171,7 +253,9 @@ def parse_batch(calls, tools):
             json.dumps(arguments, allow_nan=False)
         except (TypeError, ValueError, RecursionError):
             return None
-        if not isinstance(arguments, dict) or fn["name"] not in allowed:
+        if not isinstance(arguments, dict) or fn["name"] not in schemas:
+            return None
+        if not _validate_args_schema(arguments, schemas[fn["name"]]):
             return None
         batch.append((fn["name"], arguments))
     return batch
@@ -206,6 +290,14 @@ def agent(item, client, args, payload, tools, invoke):
         except httpx.HTTPError as exc:
             status = "error"
             error_detail = type(exc).__name__
+            break
+        except (ValueError, KeyError, TypeError) as exc:
+            status = "error"
+            error_detail = type(exc).__name__
+            break
+        if not isinstance(body, dict) or "choices" not in body:
+            status = "error"
+            error_detail = "MalformedBody"
             break
         served_model = check_model([{"served_model": served_model}, {"served_model": body.get("model")}])
         if body.get("error") is not None or len(body["choices"]) != 1 or body["choices"][0].get("index", 0) != 0:
@@ -252,10 +344,12 @@ def agent(item, client, args, payload, tools, invoke):
                     break
                 except httpx.HTTPError as exc:
                     result = {"isError": True, "error": f"Tool transport error: {type(exc).__name__}"}
+                except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                    result = {"isError": True, "error": f"Tool error: {type(exc).__name__}"}
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
         if timed_out:
             break
-    if status not in ("error", "timeout") and time.perf_counter() - start > args.timeout:
+    if status == "turn_limit" and turns_used < MAX_TURNS and time.perf_counter() - start > args.timeout:
         status = "timeout"
     if status in ("timeout", "error"):
         counts = dict.fromkeys(counts)
@@ -278,9 +372,10 @@ def trial(item, state, client, args, payload):
     row["checks"] = checks(services, item)
     row["verifier_s"] = time.perf_counter() - verify_start
     row["verifier_pass_rate"] = round(sum(row["checks"]) / len(row["checks"]), 4) if row["checks"] else 0.0
+    passed = bool(row["checks"]) and all(row["checks"])
     if row["status"] == "finished":
-        row["status"] = "pass" if all(row["checks"]) else "wrong"
-    elif row["status"] == "turn_limit" and all(row["checks"]):
+        row["status"] = "pass" if passed else "wrong"
+    elif row["status"] == "turn_limit" and passed:
         row["status"] = "pass"
         row["hit_turn_limit"] = True
     return row
