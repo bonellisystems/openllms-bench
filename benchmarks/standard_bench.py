@@ -853,7 +853,7 @@ def mmlu_prompt(r):
 
 def mmlu_grade(r, text):
     m = re.findall(
-        r"(?:\*\*Answer:\*\*|\*\*Answer\*\*:|Answer:)\s*(?:\*\*)?[(\[]*([A-J])(?:\*\*)?(?:[)\].:,]|\s*[-–—]|\s+\(|\s*$)",
+        r"(?:\*\*Answer:\*\*|\*\*Answer\*\*:|Answer:)\s*(?:\*\*)?[(\[]*([A-J])(?:\*\*)?(?:[)\].:,]|\s+-|\s*[–—]|\s+\(|\s*$)",
         text,
         re.M,
     )
@@ -1533,11 +1533,34 @@ def run_structured_and_tools(args, modes, sampling):
     return results
 
 
+def _parse_fenced_blocks(text):
+    blocks = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^[ \t]*(`{3,})([^`]*)$", lines[i])
+        if not m:
+            i += 1
+            continue
+        fence_len = len(m.group(1))
+        lang = m.group(2).strip()
+        body = []
+        i += 1
+        closed = False
+        while i < len(lines):
+            if re.match(rf"^[ \t]*`{{{fence_len},}}[ \t]*$", lines[i]):
+                closed = True
+                i += 1
+                break
+            body.append(lines[i])
+            i += 1
+        if closed:
+            blocks.append((lang, "\n".join(body)))
+    return blocks
+
+
 def eval_python_sandbox(code_text, test_snippet):
-    blocks = [
-        (m.group(1).strip(), m.group(2))
-        for m in re.finditer(r"```([^\r\n`]*)\r?\n(.*?)\r?\n?```", code_text, re.S)
-    ]
+    blocks = _parse_fenced_blocks(code_text)
     py_blocks = [
         blk for lang, blk in blocks
         if lang and re.fullmatch(r"(?:python[\d.]*|py)", lang.split()[0], re.I)
@@ -1713,7 +1736,7 @@ def run_spot_and_long_output(args, modes, sampling):
                 c_txt = r_long.get("content_text") or ""
                 r_txt = r_long.get("reasoning_text") or ""
                 c_deg = check_degeneration(c_txt) if c_txt.strip() else None
-                r_deg = check_degeneration(r_txt, allow_short=True) if r_txt.strip() else None
+                r_deg = check_degeneration(r_txt, allow_short=bool(c_txt.strip())) if r_txt.strip() else None
                 if c_deg and r_deg:
                     deg = dict(c_deg)
                     deg["reasoning_degenerate"] = r_deg["degenerate"]

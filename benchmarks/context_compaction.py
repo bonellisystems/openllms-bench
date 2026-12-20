@@ -109,7 +109,7 @@ class CompactionConfig:
             if name in override and override[name] is not None and not isinstance(override[name], bool):
                 try:
                     kw[name] = max(0, int(override[name]))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
         for bname in ("compact_old_reasoning", "enable_evidence_pin"):
             if bname in override and override[bname] is not None:
@@ -942,6 +942,8 @@ def assess_pre_exit_verification(
     last_edit_pos = (-1, -1)
     last_verify_pos = (-1, -1)
     last_verify_tc_ids: set[str] = set()
+    last_verify_noid_offsets: set[int] = set()
+    in_verify_tool_block = False
     last_verify_failed = False
 
     for idx, m in enumerate(messages):
@@ -949,6 +951,7 @@ def assess_pre_exit_verification(
             continue
         role = m.get("role")
         if role == "assistant":
+            in_verify_tool_block = False
             tcs = m.get("tool_calls") or []
             if not tcs:
                 continue
@@ -956,6 +959,7 @@ def assess_pre_exit_verification(
             saw_edit_since_verify = False
             turn_verify_pos = (-1, -1)
             turn_verify_ids: set[str] = set()
+            turn_verify_noid_offsets: set[int] = set()
             for tc_pos, tc in enumerate(tcs):
                 if not isinstance(tc, dict):
                     continue
@@ -970,22 +974,31 @@ def assess_pre_exit_verification(
                 elif _VERIFY_TOOL_NAME_RE.search(tname) and not _is_readonly_shell_cmd(args_str):
                     if saw_edit_since_verify:
                         turn_verify_ids = set()
+                        turn_verify_noid_offsets = set()
                         saw_edit_since_verify = False
                     turn_verify_pos = (idx, tc_pos)
                     tid = tc.get("id")
                     if isinstance(tid, str) and tid:
                         turn_verify_ids.add(tid)
+                    else:
+                        turn_verify_noid_offsets.add(tc_pos)
             if turn_verify_pos[0] >= 0:
                 last_verify_pos = turn_verify_pos
                 last_verify_tc_ids = turn_verify_ids
+                last_verify_noid_offsets = turn_verify_noid_offsets
+                in_verify_tool_block = True
                 last_verify_failed = False
         elif role == "tool" and last_verify_pos[0] >= 0:
             tid = m.get("tool_call_id")
-            if (not last_verify_tc_ids and idx == last_verify_pos[0] + 1) or (
-                isinstance(tid, str) and tid in last_verify_tc_ids
+            has_tid = isinstance(tid, str) and bool(tid)
+            tool_seq = idx - last_verify_pos[0] - 1
+            if (has_tid and tid in last_verify_tc_ids) or (
+                in_verify_tool_block and not has_tid and tool_seq in last_verify_noid_offsets
             ):
                 if _tool_output_has_failure(_content_to_text(m.get("content"))):
                     last_verify_failed = True
+        else:
+            in_verify_tool_block = False
 
     last_edit_idx = last_edit_pos[0]
     last_verify_idx = last_verify_pos[0]
@@ -1448,7 +1461,7 @@ def is_loop_guard_requested(
     return bool(default_enabled)
 
 
-_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)*\s*\|?\s*$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*(?:\|\s*)?:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)*(?:\s*\|)?\s*$")
 _BOILERPLATE_LINES = frozenset({"return", "pass", "break", "continue", "end", "}", "{", "});", "};"})
 
 

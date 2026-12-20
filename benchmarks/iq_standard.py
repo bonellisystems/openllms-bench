@@ -208,8 +208,10 @@ def _sample_score_fraction(sample: Any) -> float | None:
         return max(0.0, min(1.0, float(val)))
     if val == "C":
         return 1.0
-    if val == "I":
+    if val in ("I", "N"):
         return 0.0
+    if val == "P":
+        return 0.5
     return None
 
 

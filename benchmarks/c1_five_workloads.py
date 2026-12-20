@@ -356,8 +356,8 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
         return {
             "ok": False,
             "error": "empty stream",
-            "ttft_ms": ttft_ms,
-            "decode_tps": decode_tps,
+            "ttft_ms": None,
+            "decode_tps": None,
             "wall_s": round(t_end - t_start, 3),
             "prompt_tokens": prompt_toks,
             "cached_tokens": cached_toks,
@@ -566,7 +566,7 @@ def main() -> int:
                 wres["leaks"] += int(r["leak"])
                 wres["valid_count"] += int(valid)
                 wres["total_runs"] += 1
-                if r["ttft_ms"] is not None:
+                if r.get("ok") and r["ttft_ms"] is not None:
                     all_ttfts.append(r["ttft_ms"])
                 tps_str = f"{r['decode_tps']:6.1f}" if r["decode_tps"] is not None else "   n/a"
                 ttft_str = f"{r['ttft_ms']:6.1f}" if r["ttft_ms"] is not None else "   n/a"
@@ -576,8 +576,8 @@ def main() -> int:
                     f"cached={r['cached_tokens']:4d} | valid={valid} | leak={r['leak']}",
                     flush=True,
                 )
-            tps_vals = [x["decode_tps"] for x in runs if x["decode_tps"] is not None]
-            ttft_vals = [x["ttft_ms"] for x in runs if x["ttft_ms"] is not None]
+            tps_vals = [x["decode_tps"] for x in runs if x.get("ok") and x["decode_tps"] is not None]
+            ttft_vals = [x["ttft_ms"] for x in runs if x.get("ok") and x["ttft_ms"] is not None]
             med_tps = round(statistics.median(tps_vals), 1) if tps_vals else None
             med_ttft = round(statistics.median(ttft_vals), 1) if ttft_vals else None
             wres["modes"][mname] = {
