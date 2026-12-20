@@ -51,6 +51,7 @@ from context_compaction import (  # noqa: E402
 _EFFORT_ALIASES = {
     "extra-high": "xhigh",
 }
+MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
 
 
 def normalize_upstream(upstream: str) -> str:
@@ -369,6 +370,9 @@ def make_handler(
             if extra_headers:
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)
+            has_conn = bool(extra_headers and any(k.lower() == "connection" for k in extra_headers))
+            if self.close_connection and not has_conn:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body_bytes)
 
@@ -430,6 +434,10 @@ def make_handler(
                 self.close_connection = True
                 self._send_json(400, json.dumps({"error": "negative Content-Length"}).encode("utf-8"))
                 return
+            if clen > MAX_REQUEST_BODY_BYTES:
+                self.close_connection = True
+                self._send_json(413, json.dumps({"error": "request body too large"}).encode("utf-8"))
+                return
             raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
             try:
                 payload = json.loads(raw_body.decode("utf-8"))
@@ -485,9 +493,7 @@ def make_handler(
                 payload, self.headers, default_enabled=(loop_guard_default or anti_thrash_on)
             )
             if isinstance(compact_override, dict):
-                merged_cfg = dict(base_cfg.__dict__)
-                merged_cfg.update({k: v for k, v in compact_override.items() if k in merged_cfg and v is not None})
-                eff_compact_cfg = CompactionConfig.from_override(merged_cfg)
+                eff_compact_cfg = CompactionConfig.from_override(compact_override, base=base_cfg)
             else:
                 eff_compact_cfg = base_cfg
             payload.pop("compact_context", None)
@@ -620,11 +626,16 @@ def make_handler(
                             ch = choices[0]
                             if ch.get("finish_reason"):
                                 stream_finish = str(ch["finish_reason"])
-                            delta = ch.get("delta") or {}
+                            delta = ch.get("delta")
+                            if not isinstance(delta, dict):
+                                return
                             r_piece = delta.get("reasoning_content") or delta.get("reasoning")
                             if isinstance(r_piece, str) and r_piece:
                                 stream_rc.append(r_piece)
-                            for tc in delta.get("tool_calls") or []:
+                            tcs_raw = delta.get("tool_calls")
+                            if not isinstance(tcs_raw, list):
+                                return
+                            for tc in tcs_raw:
                                 if not isinstance(tc, dict):
                                     continue
                                 raw_idx = tc.get("index")
@@ -634,7 +645,9 @@ def make_handler(
                                 )
                                 if isinstance(tc.get("id"), str) and tc["id"]:
                                     slot["id"] = tc["id"]
-                                fn = tc.get("function") or {}
+                                fn = tc.get("function")
+                                if not isinstance(fn, dict):
+                                    continue
                                 if isinstance(fn.get("name"), str):
                                     slot["function"]["name"] += fn["name"]
                                 if isinstance(fn.get("arguments"), str):
@@ -654,9 +667,15 @@ def make_handler(
                             sse_buf += chunk
                             while b"\n" in sse_buf:
                                 raw_line, sse_buf = sse_buf.split(b"\n", 1)
-                                _consume_sse_line(raw_line)
+                                try:
+                                    _consume_sse_line(raw_line)
+                                except Exception:
+                                    pass
                         if sse_buf:
-                            _consume_sse_line(sse_buf)
+                            try:
+                                _consume_sse_line(sse_buf)
+                            except Exception:
+                                pass
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                     assembled_tcs = [stream_tcs[k] for k in sorted(stream_tcs)]

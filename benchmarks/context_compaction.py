@@ -43,18 +43,20 @@ _FALSE_POSITIVE_ZERO_RE = re.compile(r"\b0\s+(?:failed|errors?|failures?|mismatc
 _EXIT_CODE_RE = re.compile(r"(?:['\"]?exit_code['\"]?\s*[:=]\s*(-?\d+)|\brc\s*=\s*(-?\d+)|\bexit(?:ed)?(?:\s+with)?\s+(?:code\s+)?(-?\d+))", re.IGNORECASE)
 
 
-def _parse_bool_flag(val: Any) -> bool | None:
+def _parse_bool_flag(val: Any, default: bool | None = None) -> bool | None:
     if isinstance(val, bool):
         return val
-    if isinstance(val, (int, float)):
-        return bool(val)
+    if isinstance(val, int):
+        if val in (0, 1):
+            return bool(val)
+        return default
     if isinstance(val, str):
         low = val.strip().lower()
         if low in ("1", "true", "yes", "on"):
             return True
         if low in ("0", "false", "no", "off"):
             return False
-    return None
+    return default
 
 
 @dataclass(frozen=True)
@@ -80,12 +82,13 @@ class CompactionConfig:
     evidence_pin_max_chars: int = 1_600
 
     @classmethod
-    def from_override(cls, override: Any = None) -> "CompactionConfig":
+    def from_override(cls, override: Any = None, base: "CompactionConfig | None" = None) -> "CompactionConfig":
+        base_cfg = base if isinstance(base, cls) else cls()
         if isinstance(override, cls):
             return override
         if not isinstance(override, dict):
-            return cls()
-        kw: dict[str, Any] = {}
+            return base_cfg
+        kw: dict[str, Any] = dict(base_cfg.__dict__)
         for name in (
             "trigger_tokens",
             "trigger_tool_msgs",
@@ -142,7 +145,7 @@ def is_compaction_requested(
     """Check explicit opt-in body field or HTTP header for lossless context compaction."""
     body_val = payload.get("compact_context")
     if isinstance(body_val, dict):
-        enabled = bool(body_val.get("enabled", True))
+        enabled = bool(_parse_bool_flag(body_val.get("enabled", True), default=True))
         return enabled, CompactionConfig.from_override(body_val)
     if isinstance(body_val, bool):
         return body_val, CompactionConfig()
@@ -205,23 +208,21 @@ def estimate_messages_tokens(messages: list[dict[str, Any]], tools: Any = None) 
 
 
 def conversation_fingerprint(messages: list[dict[str, Any]]) -> str:
-    """Stable per-conversation key derived from system + initial user messages."""
+    """Stable per-conversation key derived from leading system/developer + first user message."""
     h = hashlib.sha256()
-    captured = 0
     for m in messages:
         if not isinstance(m, dict):
             continue
         role = str(m.get("role", ""))
+        if role in ("assistant", "tool"):
+            break
         if role in ("system", "developer", "user"):
             h.update(role.encode("utf-8"))
             h.update(b"\0")
             h.update(_content_to_text(m.get("content")).encode("utf-8", "ignore"))
             h.update(b"\0")
-            captured += 1
             if role == "user":
                 break
-        if captured >= 3:
-            break
     return h.hexdigest()[:16]
 
 
@@ -741,6 +742,10 @@ class CompactionTracker:
                 last_epoch_turns = 0
             # Persist rewound watermarks on branch/rewind so later turns stay KV-stable.
             if conv_id in self._watermarks and (raw_prev_wm > max_safe_wm or raw_prev_rc > max_safe_rc_wm):
+                if not _has_compactable_messages_before(messages, prev_wm, prev_rc_wm, c.compact_old_reasoning):
+                    prev_wm = 0
+                    prev_rc_wm = 0
+                    last_epoch_turns = 0
                 self._watermarks[conv_id] = prev_wm
                 self._rc_watermarks[conv_id] = prev_rc_wm
                 self._last_epoch_turns[conv_id] = last_epoch_turns
@@ -948,6 +953,9 @@ def assess_pre_exit_verification(
             if not tcs:
                 continue
             tool_turns += 1
+            saw_edit_since_verify = False
+            turn_verify_pos = (-1, -1)
+            turn_verify_ids: set[str] = set()
             for tc_pos, tc in enumerate(tcs):
                 if not isinstance(tc, dict):
                     continue
@@ -958,11 +966,19 @@ def assess_pre_exit_verification(
                 is_edit = bool(_EDIT_TOOL_NAME_RE.search(tname) or _SHELL_EDIT_CMD_RE.search(args_str))
                 if is_edit:
                     last_edit_pos = (idx, tc_pos)
+                    saw_edit_since_verify = True
                 elif _VERIFY_TOOL_NAME_RE.search(tname) and not _is_readonly_shell_cmd(args_str):
-                    last_verify_pos = (idx, tc_pos)
+                    if saw_edit_since_verify:
+                        turn_verify_ids = set()
+                        saw_edit_since_verify = False
+                    turn_verify_pos = (idx, tc_pos)
                     tid = tc.get("id")
-                    last_verify_tc_ids = {tid} if (isinstance(tid, str) and tid) else set()
-                    last_verify_failed = False
+                    if isinstance(tid, str) and tid:
+                        turn_verify_ids.add(tid)
+            if turn_verify_pos[0] >= 0:
+                last_verify_pos = turn_verify_pos
+                last_verify_tc_ids = turn_verify_ids
+                last_verify_failed = False
         elif role == "tool" and last_verify_pos[0] >= 0:
             tid = m.get("tool_call_id")
             if (not last_verify_tc_ids and idx == last_verify_pos[0] + 1) or (
@@ -1432,7 +1448,7 @@ def is_loop_guard_requested(
     return bool(default_enabled)
 
 
-_MD_TABLE_SEP_RE = re.compile(r"^\|?(?:\s*:?-{2,}:?\s*\|?)+\s*$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)*\s*\|?\s*$")
 _BOILERPLATE_LINES = frozenset({"return", "pass", "break", "continue", "end", "}", "{", "});", "};"})
 
 
