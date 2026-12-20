@@ -19,8 +19,8 @@ from quant_panels import VERSION, digest, grade, prepare
 
 # Freeze the complete selection, order, prompts and answer keys across machines.
 PANELS = {
-    "screen": "66cedf65d857c58f282eca003e4e7d8ba58b41b18d90f7f1431c77caaa6f611d",
-    "holdout": "6b0c2c407056acbbdafa6f376649809c2d72f98f846ee15e02638db476fea555",
+    "screen": "7bd29755da8864d90c79080da4050f1b50032d5f2857262c0d64b5a5b25f9554",
+    "holdout": "568e981a13dc42792e2ae858a0374b34cc97d5859c1928fa98a55a269ca3a989",
     "svg": "2612c9033a53e770cc665e70b5ab56bff107eb6295a8ad3358fe4403465307e6",
 }
 
@@ -162,15 +162,24 @@ def total(rows, key):
     return sum(row[key] for row in rows)
 
 
+def percentile(vals, p):
+    """Conservative nearest-rank percentile; returns None when empty."""
+    if not vals:
+        return None
+    s = sorted(vals)
+    return s[max(0, math.ceil(len(s) * (p / 100.0)) - 1)]
+
+
 def summary(result):
     rows, wall = result["rows"], result["wall_s"]
     counts = collections.Counter(row["status"] for row in rows)
     output = total(rows, "output")
-    times = sorted(row["seconds"] for row in rows)
+    times = [row["seconds"] for row in rows]
+    p95 = percentile(times, 95)
     metrics = {"pack": result["pack"], "model": result["model"], "attempts": len(rows),
                "outcomes": dict(counts), "wall_s": round(wall, 3),
                "median_s": round(statistics.median(times), 3),
-               "p95_s": round(times[math.ceil(len(rows) * 0.95) - 1], 3),
+               "p95_s": round(p95, 3) if p95 is not None else None,
                "input_tokens": total(rows, "input"), "output_tokens": output,
                "reasoning_tokens": total(rows, "reasoning"),
                "wall_output_tps": round(output / wall, 2) if output is not None else None}
@@ -181,19 +190,42 @@ def summary(result):
     return metrics
 
 
+def _binom_pmf(n, k, p):
+    if p <= 0.0:
+        return 1.0 if k == 0 else 0.0
+    if p >= 1.0:
+        return 1.0 if k == n else 0.0
+    log_c = math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+    return math.exp(log_c + k * math.log(p) + (n - k) * math.log(1.0 - p))
+
+
 def loss_upper(n, losses):
-    """One-sided 95% Clopper-Pearson upper limit for the fraction lost (iid model)."""
-    if losses == n:
+    """One-sided 95% Clopper-Pearson upper limit for the fraction lost (iid model, overflow-safe)."""
+    if losses >= n:
         return 1.0
     lo, hi = 0.0, 1.0
-    for _ in range(50):
+    for _ in range(55):
         p = (lo + hi) / 2
-        cdf = sum(math.comb(n, i) * p**i * (1 - p)**(n - i) for i in range(losses + 1))
+        cdf = math.fsum(_binom_pmf(n, i, p) for i in range(losses + 1))
         if cdf < 0.05:
             hi = p
         else:
             lo = p
     return hi
+
+
+def paired_delta_ci95_pp(n, gains, losses):
+    """Bonett-Price adjusted Wald 95% CI for paired proportion difference (candidate - reference) in pp."""
+    if n <= 0:
+        return [0.0, 0.0]
+    p10 = (losses + 1.0) / (n + 2.0)
+    p01 = (gains + 1.0) / (n + 2.0)
+    diff = p01 - p10
+    se = math.sqrt(max(0.0, (p01 + p10 - diff * diff) / (n + 2.0)))
+    z = 1.959963984540054
+    lo = max(-100.0, 100.0 * (diff - z * se))
+    hi = min(100.0, 100.0 * (diff + z * se))
+    return [round(lo, 2), round(hi, 2)]
 
 
 def paired(pairs):
@@ -205,8 +237,11 @@ def paired(pairs):
     a, b = (sum(r[i]["status"] == "pass" for r in pairs) for i in (0, 1))
     return {"n": n, "reference_pass": a, "candidate_pass": b, "both_pass": a - losses,
             "neither_pass": n - a - gains, "gains": gains, "losses": losses,
-            "delta_pp": 100 * (b - a) / n, "exact_mcnemar_p": p,
-            "loss_rate_upper95_pct_iid": 100 * loss_upper(n, losses)}
+            "delta_pp": 100 * (b - a) / n, "delta_ci95_pp": paired_delta_ci95_pp(n, gains, losses),
+            "exact_mcnemar_p": p,
+            "loss_rate_upper95_pct_iid": 100 * loss_upper(n, losses),
+            "conditional_loss_pct": round(100 * losses / a, 2) if a else None,
+            "floor_saturated": a == 0}
 
 
 def compare(ref, cand):

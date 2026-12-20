@@ -256,9 +256,9 @@ PANEL_DIGESTS = {
 # Offline reports cannot rely on access to the dataset cache. Verify the full
 # panel digest together with the expected ordered IDs and area assignments.
 LAYOUTS = {
-    "smoke-screen": "e47f29ba5961ccbd0f0209616fe58890de1a1128c4c9753b33b0fc3009ee4cd6",
-    "screen": "634233bc0202d3f3a35e1a95beac0916fb10ca890e47b5fb15eb03595f9002f6",
-    "holdout": "36b76289157a3326310d4587ea2e01702aa931fc9c68e7d07dde411efc72fe03",
+    "smoke-screen": "8f25fb7081472e72f31b3a0e80630f9c3575c7fd4ad0e3720a4040a490462292",
+    "screen": "cff55d1efba875d4306d035282980aaa9d6c0f7aaf5e9ca5b51a3cb8a39e3690",
+    "holdout": "e5fc213751010ab53b4a63d8fbf629110d5d6aceaf2fb5ae1e217db4ab09a0cb",
     "svg": "53f95b59973d76b288624c6069ea34ad7bbc0494662b9d36160ba511d72b56ce",
     "smoke-ifbench": "92dc07c55a1d1736e5e17d8b61db4a1937fdba410f2034440f506f37d69cfcc6",
     "ifbench": "f66799619d24029c2791a7bdcfd1129305658d4990bcd4d0c158a633620c00ed",

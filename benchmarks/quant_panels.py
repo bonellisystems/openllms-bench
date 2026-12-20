@@ -9,7 +9,7 @@ import urllib.request
 from xml.etree import ElementTree
 from pathlib import Path
 
-VERSION = "openllms-paired/3"
+VERSION = "openllms-paired/4"
 # Original source files only. Do not publish the generated manifests or raw answers.
 SOURCES = {
     "finqa": (
@@ -133,7 +133,13 @@ def science_selection(rows):
         return row[0] not in excluded and not re.search(r"(?i)\b(?:as shown|figure|diagram)\b", row[1])
 
     reserve = (r for r in rows[80:] if usable(r))
-    return [row if usable(row) else next(reserve) for row in rows[:80]]
+    selected = [row if usable(row) else next(reserve) for row in rows[:80]]
+    # Slot-preserving replacement for provably wrong upstream physics key:
+    # 86d96737b48b4892968a6b049b394bfc stores 7e-5 (3+4) instead of 5e-5 (sqrt(3^2+4^2))
+    # for perpendicular concentric coils. Replace with verified photoelectric item.
+    by_id = {r[0]: r for r in rows[80:]}
+    sci_replacements = {"86d96737b48b4892968a6b049b394bfc": "833a17ffc4334e8495501d678669aae8"}
+    return [by_id[sci_replacements[r[0]]] if r[0] in sci_replacements else r for r in selected]
 
 
 def prepare(panel: str, cache: Path):
@@ -148,6 +154,18 @@ def prepare(panel: str, cache: Path):
         rows = sorted(examples(name, source(name, cache)), key=lambda x: digest([name, x[0]]))
         if name == "science":
             rows = science_selection(rows)
+        elif name == "finqa":
+            # Replace two garbled/missing-year screen/holdout prompts and two tax-rate
+            # items whose upstream program divides by the after-tax figure instead of pretax.
+            reserve = {r[0]: r for r in rows[80:]}
+            fin_replacements = {
+                "AMT/2016/page_125.pdf-2": "AWK/2017/page_148.pdf-2",
+                "C/2009/page_197.pdf-1": "JKHY/2017/page_26.pdf-1",
+                "DVN/2015/page_79.pdf-3": "GIS/2019/page_68.pdf-2",
+                "DVN/2018/page_35.pdf-4": "STT/2007/page_111.pdf-3",
+                "FBHS/2017/page_83.pdf-2": "MRO/2013/page_39.pdf-3",
+            }
+            rows = [reserve[fin_replacements[r[0]]] if r[0] in fin_replacements else r for r in rows[:80]]
         elif name == "bbeh":
             # Preserve family counts and every other slot. In 118 spacing alone
             # triggers the key. In 273 and 309 the flagged letters are correct.
@@ -225,7 +243,7 @@ def svg_status(answer):
             name = key.split("}")[-1].lower()
             if name.startswith("on") or (name == "href" and not value.strip().startswith("#")):
                 return "invalid_svg"
-        css = " ".join([*node.attrib.values(), node.text or "" if tag == "style" else ""])
+        css = " ".join([*node.attrib.values(), "".join(node.itertext()) if tag == "style" else ""])
         if re.search(r"@import|@keyframes|\banimation(?:-name)?\s*:|url\((?!\s*['\"]?#)", css, re.I):
             return "invalid_svg"
     return "review" if visible_candidate(root, ns) else "invalid_svg"
@@ -240,11 +258,12 @@ def grade(item, text):
     if area == "svg":
         return svg_status(answer)
     lines = answer.splitlines()
-    if len(lines) > 1 and not lines[-1].startswith("FINAL:"):
+    last = lines[-1].strip()
+    if len(lines) > 1 and not last.startswith("FINAL:"):
         return "format"
     if sum(line.strip().startswith("FINAL:") for line in lines) > 1:
         return "format"
-    answer = lines[-1].removeprefix("FINAL:").strip()
+    answer = last.removeprefix("FINAL:").strip()
     if area == "science":
         if not re.fullmatch("[A-Ja-j]", answer):
             return "format"
