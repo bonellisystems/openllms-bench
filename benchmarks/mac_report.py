@@ -110,7 +110,9 @@ def render(batches, diffs, cross, path):
                 score = (f'<meter min="0" max="100" value="{m["pass_pct"]}"></meter>'
                          f'<b>{m["solved"]}/{n}</b> · {m["pass_pct"]:.2f}%')
                 for metric, name in (("strict_pct", "strict"), ("mean_ratio_pct", "magnitude ratio"),
-                                     ("net_pct", "net"), ("mean_improvement_pct", "mean normalized IoU")):
+                                     ("net_pct", "net"), ("hallucination_pct", "hallucination"),
+                                     ("verifier_pass_pct", "SQL checks"),
+                                     ("mean_improvement_pct", "mean normalized IoU")):
                     if metric in m:
                         score += f"<small>{m[metric]:.2f}% {name}</small>"
             grading = num(result["grade_s"] + result.get("judge_wall_s", 0))
@@ -128,10 +130,11 @@ def render(batches, diffs, cross, path):
             for i, run in enumerate(runs):
                 m = run["summary"]["load"]
                 loads.append([labels[i], m["streams"], m["peak_client_requests"], m["incomplete"],
-                              num(m["batch_output_tokens"]), num(m["p95_ttft_s"]), num(m["per_stream_wall_tps"]),
+                              num(m["batch_output_tokens"]), num(m["p95_ttft_s"]),
+                              num(m.get("mean_stream_tps")), num(m["per_stream_wall_tps"]),
                               "Pass" if m["slo_pass"] else "Fail"])
             html.append(table(["Pack", "Requested", "Peak", "Incomplete", "Batch tokens", "p95 TTFT s",
-                               "tok/s/stream", "SLO"], loads))
+                               "Stream tok/s", "Batch tok/s/stream", "SLO"], loads))
         if panel in ("svg", "svg-load"):
             for i in range(1, len(runs)):
                 html.append(f'<p><a href="blind-{i}.html">Review eight drawing pairs · 1 vs {i+1}</a></p>')
@@ -148,7 +151,13 @@ def render(batches, diffs, cross, path):
                 continue
             p, shared = d["overall"], d["both_solved"]
             delta = f'{p["delta_pp"]:+.2f} pp'
-            for field, label in (("net_delta_pp", "Net"), ("strict_delta_pp", "Strict"),
+            if "delta_ci95_pp" in p:
+                ci = p["delta_ci95_pp"]
+                delta += f'<small>95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]</small>'
+            if p.get("floor_saturated"):
+                delta += '<small class="loss">Ref floor (0 solved)</small>'
+            for field, label in (("net_delta_pp", "Net"), ("hallucination_delta_pp", "Hallucination"),
+                                 ("verifier_pass_delta_pp", "SQL checks"), ("strict_delta_pp", "Strict"),
                                  ("mean_ratio_delta_pp", "Magnitude ratio"),
                                  ("mean_improvement_delta_pp", "Normalized IoU")):
                 if field in d:
@@ -157,11 +166,13 @@ def render(batches, diffs, cross, path):
                                f'<span class="loss">{p["losses"]}</span>', p["both_pass"], f'{p["exact_mcnemar_p"]:.4g}',
                                f'{p["holm_p"]:.4g}',
                                f'{p["loss_rate_upper95_pct_iid"]:.2f}%', num(shared["reference"]["output_tokens"]),
-                               num(shared["candidate"]["output_tokens"])])
+                               num(shared["candidate"]["output_tokens"]),
+                               num(shared["reference"]["median_s"]), num(shared["candidate"]["median_s"])])
         if comparison:
             html.append(table(["Pair", "Pass delta", "Gained", "Lost", "Both", "Exact p", "Holm p", "Loss upper 95%",
-                               "Shared output 1", "Shared output other"], comparison))
-        if panel in ("screen", "holdout") or panel.startswith("omniscience") or panel == "enterprise":
+                               "Shared output 1", "Shared output other", "Shared med s 1", "Shared med s other"],
+                              comparison))
+        if len(set(runs[0]["areas"])) > 1:
             groups = []
             for group in sorted(set(runs[0]["areas"])):
                 row = [escape(group)]

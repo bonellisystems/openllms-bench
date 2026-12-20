@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import statistics
 import time
 
 import httpx
@@ -97,7 +98,11 @@ def metrics(run):
     ttft = [r["ttft_s"] for r in rows if r.get("ttft_s") is not None]
     p95 = percentile(ttft, 95) if len(ttft) == n else None
     tokens = qc.total(rows, "output")
-    per_stream = tokens / run["wall_s"] / n if tokens is not None else None
+    per_stream_wall = tokens / run["wall_s"] / n if tokens is not None else None
+    stream_rates = [r["output"] / r["seconds"] for r in rows if r.get("output") and r.get("seconds", 0) > 0]
+    mean_stream = sum(stream_rates) / n if len(stream_rates) == n else None
+    median_stream = statistics.median(stream_rates) if len(stream_rates) == n else None
+    min_stream = min(stream_rates) if len(stream_rates) == n else None
     incomplete = sum(r["status"] != "review" or not r.get("output") for r in rows)
     events = [(r["offset_s"], 1) for r in rows] + [(r["offset_s"] + r["seconds"], -1) for r in rows]
     active = peak = 0
@@ -106,6 +111,9 @@ def metrics(run):
         peak = max(active, peak)
     return {"streams": n, "peak_client_requests": peak, "incomplete": incomplete, "batch_output_tokens": tokens,
             "p95_ttft_s": round(p95, 4) if p95 is not None else None,
-            "per_stream_wall_tps": round(per_stream, 2) if per_stream is not None else None,
+            "mean_stream_tps": round(mean_stream, 2) if mean_stream is not None else None,
+            "median_stream_tps": round(median_stream, 2) if median_stream is not None else None,
+            "min_stream_tps": round(min_stream, 2) if min_stream is not None else None,
+            "per_stream_wall_tps": round(per_stream_wall, 2) if per_stream_wall is not None else None,
             "slo_pass": peak == n and incomplete == 0 and p95 is not None and p95 < 2
-                        and per_stream is not None and per_stream >= 15}
+                        and mean_stream is not None and mean_stream >= 15}

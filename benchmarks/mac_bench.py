@@ -22,7 +22,7 @@ import mac_panels as panels
 import quant_compare as qc
 from quant_panels import digest
 
-VERSION = "openllms-mac/3"
+VERSION = "openllms-mac/4"
 CORE = ("screen", "ifbench", "benchcad", "omniscience")
 TERMINAL = ("terminal", "science", "science-one")
 AGENTS = (*TERMINAL, "enterprise")
@@ -79,7 +79,7 @@ def options(args, panel):
     opts.panel = panel
     key = panel.removesuffix("-all")
     default = {"livecode": 4096, "svg": 8192, "svg-load": 8192, "codeedit": 8192,
-               "ifbench": 2048, "omniscience": 256}.get(key, 1024)
+               "ifbench": 2048, "omniscience": 512}.get(key, 1024)
     opts.max_tokens = args.max_tokens or (default if args.effort == "off" else max(4096, default))
     opts.timeout = args.timeout or (900 if panel in AGENTS else max(120, opts.max_tokens // 10))
     if panel in AGENTS:
@@ -108,13 +108,13 @@ def overview(run):
     summary = qc.summary(dict(run, rows=rows))
     counts = summary["outcomes"]
     summary["budget_misses"] = sum(counts.get(k, 0) for k in qc.BUDGET_FAILURES)
+    failed = any(k in counts for k in ("error", "pending")) or counts.get("timeout") == len(rows)
     if name == "svg-load":
         import mac_load
         for key in ("solved", "solved_per_hour", "output_per_solve", "wall_output_tps"):
             summary.pop(key, None)
-        summary.update(state="review", load=mac_load.metrics(run))
+        summary.update(state="invalid" if failed else "review", load=mac_load.metrics(run))
         return summary
-    failed = any(k in counts for k in ("error", "pending")) or counts.get("timeout") == len(rows)
     if failed or name == "svg" or "review" in counts or (name.startswith("omniscience") and "judge" not in run):
         for key in ("solved", "solved_per_hour", "output_per_solve"):
             summary.pop(key, None)
@@ -123,7 +123,17 @@ def overview(run):
         summary["state"] = "scored"
         summary["pass_pct"] = round(100 * summary["solved"] / len(rows), 2)
         if name.startswith("omniscience") and set(counts) <= set(LABELS.values()):
-            summary["net_pct"] = round(100 * (summary["solved"] - counts.get("wrong", 0)) / len(rows), 2)
+            wrong = counts.get("wrong", 0)
+            non_correct = len(rows) - summary["solved"]
+            halluc = 100 * wrong / non_correct if non_correct else 0.0
+            summary["net_pct"] = round(100 * (summary["solved"] - wrong) / len(rows), 2)
+            summary["hallucination_pct"] = round(halluc, 2)
+            summary["non_hallucination_pct"] = round(100.0 - halluc, 2)
+        if name == "enterprise":
+            total_checks = sum(len(r.get("checks", [])) for r in rows)
+            passed_checks = sum(sum(r.get("checks", [])) for r in rows)
+            if total_checks:
+                summary["verifier_pass_pct"] = round(100 * passed_checks / total_checks, 2)
         if name.startswith("ifbench"):
             summary["strict_pct"] = round(100 * sum(r.get("strict", False) for r in rows) / len(rows), 2)
         if name.startswith("benchcad"):
@@ -189,7 +199,7 @@ def score(run, items, cache):
             row.update(result)
         else:
             grades.grade(panel, item, row)
-    run["grade_s"] = time.perf_counter() - start
+    run["grade_s"] = (time.perf_counter() - start) + sum(r.get("verifier_s", 0.0) for r in run["rows"])
 
 
 def replay(path, cache):
@@ -257,6 +267,8 @@ def verify_grade(panel, row, judged):
             and any(row.get(field) for field in ("ratio", "improvement", "strict", "loose", "match"))):
         raise ValueError("Incomplete generation carries a score")
     if panel in AGENTS:
+        if status == "error":
+            return
         if panel == "enterprise":
             checks = row.get("checks")
             if not checks or any(type(value) is not bool for value in checks):
@@ -280,8 +292,13 @@ def verify_grade(panel, row, judged):
             raise ValueError("Missing IFBench scores")
         expected = "pass" if row["loose"] else "wrong"
     elif panel.startswith("benchcad"):
-        if not 0 <= row.get("ratio", -1) <= 1 or status not in {"pass", "wrong", "format"}:
+        ratio = row.get("ratio", -1)
+        if not 0 <= ratio <= 1 or status not in {"pass", "wrong", "format"}:
             raise ValueError("Invalid CAD score")
+        if status == "format" and ratio != 0:
+            raise ValueError("Format failure cannot carry a CAD ratio")
+        if status == "pass" and ratio < 0.99:
+            raise ValueError("Passing CAD grade contradicts recorded magnitude ratio")
         return
     elif panel == "codeedit":
         score = row.get("improvement")
@@ -292,9 +309,19 @@ def verify_grade(panel, row, judged):
         if status == "invalid_shape" and iou == 0:
             return
         expected = "pass" if score >= 0.95 else "wrong"
-    elif panel == "livecode" and status == "pass":
-        if not row.get("cases"):
+    elif panel == "livecode":
+        if status not in {"pass", "wrong", "compile_error", "runtime_error", "case_timeout"}:
+            raise ValueError(f"Invalid LiveCodeBench status for {row['id']}")
+        if status == "pass" and not row.get("cases"):
             raise ValueError("Missing passing test count")
+        return
+    elif panel in {"svg", "svg-load"}:
+        if status not in {"review", "invalid_svg"}:
+            raise ValueError(f"Invalid SVG status for {row['id']}")
+        return
+    elif panel in {"screen", "holdout"}:
+        if status not in {"pass", "wrong", "format"}:
+            raise ValueError(f"Invalid deterministic panel status for {row['id']}")
         return
     else:
         return
@@ -307,12 +334,12 @@ def validate(run):
         raise ValueError("Run schema, order or row count changed")
     if len(run["areas"]) != len(run["ids"]) or not math.isfinite(run["wall_s"]) or run["wall_s"] <= 0:
         raise ValueError("Invalid area count or duration")
-    if any(not 0 <= row["seconds"] <= run["wall_s"] for row in run["rows"]):
+    rows = run["rows"] + run.get("background", [])
+    if any(not 0 <= row["seconds"] <= run["wall_s"] + 1e-6 for row in rows):
         raise ValueError("Invalid task duration")
     verify_layout(run["panel"], run["config"]["smoke"], run["panel_sha256"], run["ids"], run["areas"])
     if run.get("run_sha256") != qc.checksum(run):
         raise ValueError("Saved run checksum mismatch")
-    rows = run["rows"] + run.get("background", [])
     qc.check_model(rows)
     if "judge" in run:
         verify_controls(run)
@@ -368,6 +395,10 @@ def compare(a, b, cross=False, sweep=False):
         credit = {"pass": 1, "wrong": -1, "abstain": 0, "partial": 0}
         delta = sum(credit[y["status"]] - credit[x["status"]] for x, y in pairs)
         result["net_delta_pp"] = 100 * delta / len(pairs)
+        if "hallucination_pct" in a["summary"] and "hallucination_pct" in b["summary"]:
+            result["hallucination_delta_pp"] = round(b["summary"]["hallucination_pct"] - a["summary"]["hallucination_pct"], 2)
+    if "verifier_pass_pct" in a["summary"] and "verifier_pass_pct" in b["summary"]:
+        result["verifier_pass_delta_pp"] = round(b["summary"]["verifier_pass_pct"] - a["summary"]["verifier_pass_pct"], 2)
     return result
 
 
@@ -408,7 +439,8 @@ def judge(args):
     args.url, args.model = connect(args.url, args.model)
     if args.model == original["model"]:
         raise ValueError("Use a separate fixed judge model")
-    args.effort, args.temperature, args.top_p = "off", 0, 1
+    args.effort = getattr(args, "judge_effort", "default")
+    args.temperature, args.top_p = 0, 1
     args.timeout, args.max_tokens, args.panel = 60, 32, panel
     args.settings = args.engine = args.base_revision = args.pack = args.machine = "matcher"
     result = asyncio.run(qc.run(questions, args, classify=grades.pending))
@@ -427,7 +459,6 @@ def judge(args):
             label = judge_label(match, row["id"])
             row.update(status=LABELS[label], match=match)
     original["judge_wall_s"] = result["wall_s"]
-    original["expected_panels"] = [panel]
     save(args.out, original)
 
 
@@ -453,9 +484,15 @@ def report(args):
                 batch[run["panel"]] = run
         if not batch:
             raise ValueError(f"No runs in {folder}")
-        for r in batch.values():
-            if set(r["expected_panels"]) != batch.keys():
-                raise ValueError(f"Missing or unexpected panels in {folder}")
+        standalone_judged = (
+            len(batch) == 1
+            and next(iter(batch)).startswith("omniscience")
+            and "judge" in next(iter(batch.values()))
+        )
+        if not standalone_judged:
+            for r in batch.values():
+                if set(r["expected_panels"]) != batch.keys():
+                    raise ValueError(f"Missing or unexpected panels in {folder}")
         if len({r["batch_id"] for r in batch.values()}) != 1:
             raise ValueError(f"Mixed generations from different runs in {folder}")
         batch_id = next(iter(batch.values()))["batch_id"]
@@ -512,6 +549,8 @@ def main():
             cmd.add_argument("run", type=Path)
             cmd.add_argument("--judge-model", required=True)
             cmd.add_argument("--judge-revision", required=True)
+            cmd.add_argument("--judge-effort", default="default",
+                             help="default omits reasoning_effort and chat_template_kwargs; pass off to request none")
         if name == "report":
             cmd.add_argument("runs", type=Path, nargs="+")
             cmd.add_argument("--cross-model", action="store_true")

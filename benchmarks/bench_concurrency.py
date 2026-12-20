@@ -24,14 +24,12 @@ from pathlib import Path
 from typing import Any
 
 
-def percentile(vals: list[float], p: float) -> float:
+def percentile(vals: list[float], p: float) -> float | None:
+    """Conservative nearest-rank percentile; returns None when empty."""
     if not vals:
-        return 0.0
+        return None
     s = sorted(vals)
-    k = (len(s) - 1) * (p / 100.0)
-    f = math.floor(k)
-    c = min(f + 1, len(s) - 1)
-    return s[f] + (s[c] - s[f]) * (k - f)
+    return s[max(0, math.ceil(len(s) * (p / 100.0)) - 1)]
 
 
 class StreamState:
@@ -225,7 +223,7 @@ def main() -> int:
         p50 = percentile(ttfts, 50)
         p95 = percentile(ttfts, 95)
         models = sorted({r["served_model"] for r in ok_res if r.get("served_model")})
-        slo_ok = (errs == 0 and len(models) <= 1 and peak == c and p95 < args.slo_ttft_s
+        slo_ok = (errs == 0 and len(models) <= 1 and peak == c and p95 is not None and p95 < args.slo_ttft_s
                   and per_stream_wall >= args.slo_min_per_stream)
         row = {
             "concurrency": c,
@@ -239,15 +237,17 @@ def main() -> int:
             "agg_tok_s": round(agg, 1),
             "per_stream_wall_tok_s": round(per_stream_wall, 2),
             "per_stream_dec_tok_s": round(per_stream_dec, 2) if per_stream_dec is not None else None,
-            "p50_ttft_s": round(p50, 3),
-            "p95_ttft_s": round(p95, 3),
+            "p50_ttft_s": round(p50, 3) if p50 is not None else None,
+            "p95_ttft_s": round(p95, 3) if p95 is not None else None,
             "slo_pass": slo_ok,
         }
         rows.append(row)
+        p50_s = f"{p50:5.2f}s" if p50 is not None else "  n/a "
+        p95_s = f"{p95:5.2f}s" if p95 is not None else "  n/a "
         print(
             f"c={c:3d} | ok={len(ok_res):3d}/{c:3d} err={errs} stop={end_stop} | "
             f"peak={peak} agg={agg:7.1f} tok/s | per_str={per_stream_wall:5.2f} tok/s | "
-            f"p50={p50:5.2f}s p95={p95:5.2f}s | SLO={'PASS' if slo_ok else 'CLIFF/FAIL'}",
+            f"p50={p50_s} p95={p95_s} | SLO={'PASS' if slo_ok else 'CLIFF/FAIL'}",
             flush=True,
         )
 
@@ -270,7 +270,7 @@ def main() -> int:
     out_path.write_text(
         json.dumps(
             {
-                "schema": "openllms-concurrency-slo/2.2",
+                "schema": "openllms-concurrency-slo/2.3",
                 "backends": backends,
                 "model": args.model,
                 "max_tokens": args.max_tokens,
