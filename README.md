@@ -251,4 +251,4 @@ python3 thermal/macos_apple_silicon/report.py --jsonl results/thermal.jsonl --su
 
 ## License
 
-Apache License 2.0 — see [`LICENSE`](LICENSE).
+MIT + No Claude (MITNC-1.0). See [`LICENSE`](LICENSE).
