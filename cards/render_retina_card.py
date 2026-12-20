@@ -294,8 +294,8 @@ def render_html(data: dict[str, Any]) -> str:
     for row in spd["slo_ladder"][:7]:
         status = str(row.get("status", "PASS"))
         su = status.upper()
-        st_cls = "st-max" if "MAX" in su else ("st-cliff" if ("CLIFF" in su or "FAIL" in su) else ("st-peak" if "PEAK" in su else "st-pass"))
-        hi_cls = " row-max" if "MAX" in su else (" row-cliff" if ("CLIFF" in su or "FAIL" in su) else "")
+        st_cls = "st-cliff" if ("CLIFF" in su or "FAIL" in su) else ("st-max" if "MAX" in su else ("st-peak" if "PEAK" in su else "st-pass"))
+        hi_cls = " row-cliff" if ("CLIFF" in su or "FAIL" in su) else (" row-max" if "MAX" in su else "")
         slo_rows_html.append(
             f'<tr class="{hi_cls}">'
             f'<td class="c-conc">{_e(row.get("conc", ""))}</td>'
@@ -737,7 +737,7 @@ def render_html(data: dict[str, Any]) -> str:
 
     <div class="panel">
       <div class="phdr">
-        <div class="ptitle"><span class="dot dot-cyan"></span>{_e(intel.get("title", "INTELLIGENCE CEILINGS (1,638 FRONTIER IQ v2)" if is_v3 else "INTELLIGENCE CEILINGS (1,108 IQ + 23 V4)"))}</div>
+        <div class="ptitle"><span class="dot dot-cyan"></span>{_e(intel.get("title", "INTELLIGENCE CEILINGS (FRONTIER IQ v3)" if is_v3_1 else ("INTELLIGENCE CEILINGS (1,638 FRONTIER IQ v2)" if is_v3 else "INTELLIGENCE CEILINGS (1,108 IQ + 23 V4)")))}</div>
         <div class="psub">{_e(intel.get("subtitle", "0 Leaks · $0 Local Grading"))}</div>
       </div>
       <div class="pbars">{"".join(bars_html)}</div>
@@ -803,11 +803,13 @@ def render_png_from_html(html_str: str, out_png: Path, *, max_bytes: int = 980_0
         except Exception:
             browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
         ctx = browser.new_context(viewport={"width": 1200, "height": 600}, device_scale_factor=2)
-        page = ctx.new_page()
-        page.set_content(html_str, wait_until="load")
-        page.screenshot(path=str(out_png), type="png")
-        ctx.close()
-        browser.close()
+        try:
+            page = ctx.new_page()
+            page.set_content(html_str, wait_until="load")
+            page.screenshot(path=str(out_png), type="png")
+        finally:
+            ctx.close()
+            browser.close()
     final_sz = optimize_png_under_1mb(out_png, max_bytes=max_bytes)
     print(f"Rendered 2400x1200 Retina card: {out_png} ({final_sz / 1024:.1f} KiB)", flush=True)
     return out_png

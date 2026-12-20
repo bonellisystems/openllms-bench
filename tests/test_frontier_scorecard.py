@@ -10,7 +10,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from benchmarks.frontier_scorecard import aggregate_artifacts, compute_aa_omniscience_index
-from cards.render_retina_card import validate_card_data
+from cards.render_retina_card import render_html, validate_card_data
 
 
 def _sample_iq_v2(complete: bool = True) -> dict:
@@ -41,14 +41,14 @@ def _sample_iq_v2(complete: bool = True) -> dict:
     }
 
 
-def _sample_holdout(pack: str, statuses: list[str]) -> dict:
+def _sample_holdout(pack: str, statuses: list[str], *, panel: str = "holdout") -> dict:
     ids = [f"q{i}" for i in range(len(statuses))]
     areas = ["finqa" if i % 2 == 0 else "bbeh" for i in range(len(statuses))]
     rows = [{"id": ids[i], "status": statuses[i], "seconds": 1.0, "output": 20} for i in range(len(statuses))]
     solved = sum(1 for s in statuses if s == "pass")
     return {
         "schema": "openllms-mac/5",
-        "panel": "holdout",
+        "panel": panel,
         "model": "test-model",
         "pack": pack,
         "ids": ids,
@@ -72,7 +72,7 @@ class TestFrontierScorecard(unittest.TestCase):
             "panel": "ifbench-all",
             "summary": {"state": "scored", "attempts": 300, "pass_pct": 80.0, "strict_pct": 72.0},
         }
-        holdout = _sample_holdout("Q8_0", ["pass", "pass", "wrong", "wrong"])  # 50%
+        holdout = _sample_holdout("Q8_0", ["pass", "wrong"] * 128)  # 256 items, 50%
         omni_unjudged = {"schema": "openllms-mac/5", "panel": "omniscience-all", "summary": {"state": "review", "attempts": 300}}
 
         sc_no_judge = aggregate_artifacts(
@@ -87,13 +87,29 @@ class TestFrontierScorecard(unittest.TestCase):
         self.assertEqual(sc_no_judge["summary"]["continuity_v2_composite"], 72.5)
         self.assertEqual(sc_no_judge["pillars"]["ifbench_all"]["strict_pct"], 72.0)
 
+        # Partial n=32 or screen panel MUST NOT unlock headroom_v3_*
+        sc_partial = aggregate_artifacts(
+            iq_doc=_sample_iq_v2(True),
+            ifbench_doc=ifb,
+            holdout_doc=_sample_holdout("Q8_0", ["pass", "wrong"] * 16),
+        )
+        self.assertIsNone(sc_partial["summary"]["headroom_v3_deterministic_composite"])
+        sc_screen = aggregate_artifacts(
+            iq_doc=_sample_iq_v2(True),
+            ifbench_doc=ifb,
+            holdout_doc=_sample_holdout("Q8_0", ["pass", "wrong"] * 128, panel="screen"),
+        )
+        self.assertIsNone(sc_screen["summary"]["headroom_v3_deterministic_composite"])
+
         omni_judged = {
             "schema": "openllms-mac/5",
             "panel": "omniscience-all",
             "judge": {"model": "fixed-judge"},
             "summary": {"state": "scored", "attempts": 300, "pass_pct": 60.0, "hallucination_pct": 10.0, "non_hallucination_pct": 90.0, "net_pct": 50.0},
         }
-        ref_holdout = _sample_holdout("BF16", ["pass", "pass", "pass", "wrong"])  # 75%
+        # 256 items: 192 pass, 64 wrong (75%); vs holdout (128 pass, 128 wrong -> 64 losses, 0 gains)
+        ref_statuses = (["pass", "pass", "pass", "wrong"] * 64)
+        ref_holdout = _sample_holdout("BF16", ref_statuses)
         sc_full = aggregate_artifacts(
             iq_doc=_sample_iq_v2(True),
             ifbench_doc=ifb,
@@ -105,9 +121,30 @@ class TestFrontierScorecard(unittest.TestCase):
         self.assertEqual(sc_full["summary"]["headroom_v3_composite"], 63.33)
         self.assertEqual(sc_full["pillars"]["omniscience_all"]["score_pct"], 70.0)
         self.assertIsNotNone(sc_full["paired_holdout_diff"])
-        self.assertEqual(sc_full["paired_holdout_diff"]["overall"]["losses"], 1)
+        self.assertEqual(sc_full["paired_holdout_diff"]["overall"]["losses"], 64)
         self.assertEqual(sc_full["paired_holdout_diff"]["overall"]["gains"], 0)
         self.assertEqual(sc_full["paired_holdout_diff"]["overall"]["conditional_loss_pct"], 33.33)
+
+    def test_merge_multiple_iq_docs_prefers_larger_n(self) -> None:
+        doc_small = {
+            "schema": "openllms-iq-standard/2.0",
+            "pillars": {
+                "bbeh_extra_hard": {"pillar": "Extra-Hard Reasoning", "score_pct": 40.0, "n": 115},
+                "gpqa_diamond": {"pillar": "Graduate STEM", "score_pct": 70.0, "n": 198},
+            },
+            "summary": {"dsml_leaks": 0, "sample_errors": 0},
+        }
+        doc_large = {
+            "schema": "openllms-iq-standard/2.0",
+            "pillars": {
+                "bbeh_extra_hard": {"pillar": "Extra-Hard Reasoning", "score_pct": 52.0, "n": 230},
+            },
+            "summary": {"dsml_leaks": 0, "sample_errors": 0},
+        }
+        sc = aggregate_artifacts(iq_docs=[doc_small, doc_large])
+        self.assertEqual(sc["pillars"]["bbeh_extra_hard"]["score_pct"], 52.0)
+        self.assertEqual(sc["pillars"]["bbeh_extra_hard"]["n"], 230)
+        self.assertEqual(sc["pillars"]["gpqa_diamond"]["score_pct"], 70.0)
 
     def test_incomplete_iq_withholds_composites(self) -> None:
         sc = aggregate_artifacts(iq_doc=_sample_iq_v2(False))
@@ -150,6 +187,10 @@ class TestFrontierScorecard(unittest.TestCase):
         self.assertEqual(res["validation_errors"], [])
         self.assertEqual(res["opsec_hit_count"], 0)
         self.assertEqual(validate_card_data(res["card"]), [])
+        html = render_html(res["card"])
+        self.assertIn("FRONTIER IQ v3", html)
+        self.assertNotIn(">None<", html)
+        self.assertNotIn(" None ", html)
 
 
 if __name__ == "__main__":

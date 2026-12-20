@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified zero-Docker Full Gambit runner covering 28 additional upstream & clean-room AA-mapped suites.
+"""Unified zero-Docker Full Gambit runner covering 8 verified upstream & visual coding suites.
 
 Usage:
   python benchmarks/full_gambit.py --list
@@ -24,7 +24,7 @@ if str(_BENCH_DIR) not in sys.path:
 
 from benchmarks.cli_provider_bridge import BridgeHandle
 from benchmarks.progress_bus import ProgressEmitter
-from benchmarks.provider_router import resolve_openai_compat_target
+from benchmarks.provider_router import redact_secrets, resolve_openai_compat_target
 from benchmarks.suites import GAMBIT_CATALOG, get_self_checks, get_stage_runner, list_stages
 from benchmarks.suites.runtime import OpenAICompatClient
 
@@ -32,12 +32,12 @@ from benchmarks.suites.runtime import OpenAICompatClient
 def run_self_checks() -> int:
     checks = get_self_checks()
     failed = 0
-    print(f"=== Full Gambit Oracle & Negative-Control Self-Check ({len(checks)} suites) ===")
+    print(f"=== Full Gambit Oracle & Negative-Control Self-Check ({len(checks)} checks) ===")
     for sid, fn in sorted(checks.items()):
         pos, neg = fn()
         ok = bool(pos and neg)
         status = "PASS" if ok else "FAIL"
-        print(f"  {sid:24s} | oracle={pos} | neg_ctrl={neg} | {status}")
+        print(f"  {sid:26s} | oracle={pos} | neg_ctrl={neg} | {status}")
         if not ok:
             failed += 1
     return 0 if failed == 0 else 1
@@ -51,10 +51,11 @@ def main() -> int:
     ap.add_argument("--url", default="")
     ap.add_argument("--model", default="")
     ap.add_argument("--provider", default="local")
-    ap.add_argument("--auth-mode", default="none")
+    ap.add_argument("--auth-mode", default="", help="Auth mode (empty = provider default)")
     ap.add_argument("--api-key-env", default="")
     ap.add_argument("--token-cmd", default="")
-    ap.add_argument("--effort", default="off")
+    ap.add_argument("--cli-path", default="")
+    ap.add_argument("--effort", default="default")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--concurrency", type=int, default=4, help="Parallel item concurrency for supported suites")
@@ -65,6 +66,7 @@ def main() -> int:
     ap.add_argument("--cache-dir", default="results/quant-cache")
     ap.add_argument("--judge-url", default="")
     ap.add_argument("--judge-model", default="")
+    ap.add_argument("--judge-provider", default="", help="Provider for judge endpoint (default: openai-compat)")
     ap.add_argument("--judge-api-key-env", default="")
     ap.add_argument("--progress-file", default="")
     ap.add_argument("--out", default="")
@@ -87,6 +89,8 @@ def main() -> int:
         ap.error(f"Unknown suite(s): {unknown}")
     if len(stage_ids) == 1 and not args.out and not args.out_dir:
         ap.error("--out (or --out-dir) is required")
+    if len(stage_ids) > 1 and args.out:
+        ap.error("Use --out-dir instead of --out when running multiple suites")
 
     tgt = resolve_openai_compat_target(
         args.provider,
@@ -100,6 +104,8 @@ def main() -> int:
     cache_dir = Path(args.cache_dir)
 
     bridge_ctx = None
+    judge_client = None
+    any_failed = False
     try:
         eff_concurrency = max(1, int(args.concurrency or 1))
         if tgt["needs_bridge"]:
@@ -111,18 +117,28 @@ def main() -> int:
                 default_model=args.model,
                 max_concurrency=bridge_max_c,
                 timeout_s=args.timeout,
+                cli_path=args.cli_path,
                 api_key_env=args.api_key_env,
-                auth_mode=args.auth_mode,
+                auth_mode=args.auth_mode or "api_key",
                 token_cmd=args.token_cmd,
+                upstream_url=args.url if tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.url else "",
             )
             base_url, api_key = bridge_ctx.start()
         else:
             base_url, api_key = tgt["base_url"], tgt["api_key"]
 
-        judge_client = None
         if args.judge_url and args.judge_model:
-            jkey = os.environ.get(args.judge_api_key_env, "local") if args.judge_api_key_env else "local"
-            judge_client = OpenAICompatClient(args.judge_url, args.judge_model, api_key=jkey, timeout_s=60.0, max_tokens=32)
+            j_prov = args.judge_provider or "openai-compat"
+            j_key = os.environ.get(args.judge_api_key_env, "local") if args.judge_api_key_env else (os.environ.get("OPENLLMS_API_KEY", "local") if j_prov == "local" else "local")
+            judge_client = OpenAICompatClient(
+                args.judge_url,
+                args.judge_model,
+                api_key=j_key,
+                provider=j_prov,
+                timeout_s=60.0,
+                max_tokens=64,
+                no_template_kwargs=(j_prov != "local"),
+            )
 
         with OpenAICompatClient(
             base_url,
@@ -157,40 +173,49 @@ def main() -> int:
                         errors=int(ev.get("errors") or 0),
                     )
 
-                result = runner(
-                    client,
-                    fast=args.fast,
-                    cache_dir=cache_dir,
-                    judge_client=judge_client,
-                    concurrency=eff_concurrency,
-                    visuals_dir=vis_dir,
-                    on_progress=_cb,
-                )
-                result["model"] = args.model
-                result["provider"] = args.provider
-                result["transport"] = tgt["transport"]
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-                s = result["summary"]
-                emitter.emit(
-                    sid,
-                    status="done" if s["state"] == "scored" else "failed",
-                    pillar=sid,
-                    completed=s["n"],
-                    total=s["n"],
-                    score_pct=s["score_pct"],
-                    tps=s["tps"],
-                    leaks=s["leaks"],
-                    errors=s["errors"],
-                    message=f"{s['passed']}/{s['n']} ({s['score_pct']}%)",
-                )
-                print(f"[{sid}] state={s['state']} score={s['score_pct']}% ({s['passed']}/{s['n']}) -> {dest}", flush=True)
+                try:
+                    result = runner(
+                        client,
+                        fast=args.fast,
+                        cache_dir=cache_dir,
+                        judge_client=judge_client,
+                        concurrency=eff_concurrency,
+                        visuals_dir=vis_dir,
+                        on_progress=_cb,
+                    )
+                    result["model"] = args.model
+                    result["provider"] = args.provider
+                    result["transport"] = tgt["transport"]
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+                    s = result["summary"]
+                    ok_suite = s["state"] == "scored"
+                    if not ok_suite:
+                        any_failed = True
+                    emitter.emit(
+                        sid,
+                        status="done" if ok_suite else "failed",
+                        pillar=sid,
+                        completed=s["n"],
+                        total=s["n"],
+                        score_pct=s["score_pct"],
+                        tps=s["tps"],
+                        leaks=s["leaks"],
+                        errors=s["errors"],
+                        message=f"{s['passed']}/{s['n']} ({s['score_pct']}%)" if ok_suite else f"invalid ({s['errors']} errors)",
+                    )
+                    print(f"[{sid}] state={s['state']} score={s['score_pct']}% ({s['passed']}/{s['n']}, errors={s['errors']}) -> {dest}", flush=True)
+                except Exception as exc:
+                    any_failed = True
+                    msg = redact_secrets(str(exc))
+                    emitter.emit(sid, status="failed", pillar=sid, completed=0, total=total_hint, errors=1, message=msg[:240])
+                    print(f"[{sid}] FAILED: {msg}", file=sys.stderr, flush=True)
+    finally:
         if judge_client is not None:
             judge_client.close()
-    finally:
         if bridge_ctx is not None:
             bridge_ctx.stop()
-    return 0
+    return 1 if any_failed else 0
 
 
 if __name__ == "__main__":

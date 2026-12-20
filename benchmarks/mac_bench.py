@@ -87,12 +87,15 @@ def options(args, panel):
     return opts
 
 
-def connect(url, model):
-    base = url.rstrip("/")
-    if not base.endswith("/v1"):
-        base += "/v1"
+def connect(url, model, api_key_env=""):
+    try:
+        from provider_router import normalize_v1_url
+    except ImportError:
+        from benchmarks.provider_router import normalize_v1_url
+    base = normalize_v1_url(url)
     if model == "auto":
-        headers = {"Authorization": "Bearer " + os.getenv("OPENLLMS_API_KEY", "local")}
+        tok = (os.getenv(api_key_env) if api_key_env else "") or os.getenv("OPENLLMS_API_KEY", "local")
+        headers = {"Authorization": "Bearer " + tok}
         with httpx.Client(trust_env=False, timeout=15) as client:
             ids = [m["id"] for m in client.get(base + "/models", headers=headers).raise_for_status().json()["data"]]
         if len(ids) != 1:
@@ -640,6 +643,7 @@ def main():
             cmd.add_argument("--auth-mode", default="api_key", help="api_key, oauth_adc, bearer_oauth, cli_headless, none")
             cmd.add_argument("--api-key-env", default="", help="Optional env var name for API key / bearer token")
             cmd.add_argument("--token-cmd", default="", help="Optional token helper command for OAuth bearer tokens")
+            cmd.add_argument("--cli-path", default="", help="Optional CLI executable override for cli-* providers")
             cmd.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI/cloud APIs")
             cmd.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
         if name == "replay":
@@ -691,7 +695,9 @@ def main():
                 with BridgeHandle(
                     tgt["bridge_mode"], default_model=args.judge_model,
                     max_concurrency=min(args.concurrency, 4),
+                    cli_path=args.cli_path,
                     api_key_env=args.api_key_env, auth_mode=args.auth_mode, token_cmd=args.token_cmd,
+                    upstream_url=args.url if tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.url else "",
                 ) as (b_url, b_tok):
                     args.url, args.api_key = b_url, b_tok
                     return judge(args)
@@ -732,9 +738,11 @@ def main():
                     default_model=args.model,
                     max_concurrency=min(args.concurrency, 2 if tgt["bridge_mode"].startswith("cli-") else args.concurrency),
                     timeout_s=args.timeout or 600,
+                    cli_path=args.cli_path,
                     api_key_env=args.api_key_env,
                     auth_mode=args.auth_mode,
                     token_cmd=args.token_cmd,
+                    upstream_url=args.url if tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.url else "",
                 )
                 b_url, b_tok = bridge_ctx.start()
                 args.url, args.api_key = b_url, b_tok
@@ -743,7 +751,7 @@ def main():
             if tgt["bridge_mode"].startswith("cli-"):
                 args.concurrency = min(args.concurrency, 2)
         else:
-            args.url, args.model = connect(args.url, args.model)
+            args.url, args.model = connect(args.url, args.model, api_key_env=args.api_key_env)
         args.out.mkdir(parents=True, exist_ok=False)
         print(f"Serving {args.model} | transport={args.transport} | {platform.system()} {platform.machine()} client")
     try:

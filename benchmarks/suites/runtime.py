@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import signal
 import subprocess
@@ -40,7 +41,7 @@ def detect_dsml_leak(text: str) -> int:
 
 
 def extract_boxed(text: str) -> str:
-    """Extract the last balanced \\boxed{...} expression, falling back to last non-empty line."""
+    """Extract the last balanced \\boxed{...} expression, falling back to last answer line."""
     raw = str(text or "")
     idx = raw.rfind("\\boxed{")
     if idx != -1:
@@ -61,9 +62,12 @@ def extract_boxed(text: str) -> str:
             pos += 1
         if depth == 0:
             return "".join(out).strip()
-    m = re.search(r"(?:final\s+answer|answer)\s*[:=]\s*([^\n]+)", raw, re.IGNORECASE)
-    if m:
-        return m.group(1).strip().rstrip(".")
+    unbraced = re.findall(r"\\boxed\s+([^\s$.,;]+)", raw)
+    if unbraced:
+        return unbraced[-1].strip()
+    matches = re.findall(r"(?:final\s+answer|answer)\s*(?:is\s+|[:=]\s*)([^\n]+)", raw, re.IGNORECASE)
+    if matches:
+        return matches[-1].strip().rstrip(".")
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     return lines[-1].strip().rstrip(".") if lines else ""
 
@@ -71,23 +75,90 @@ def extract_boxed(text: str) -> str:
 def _normalize_math(expr: str) -> str:
     s = str(expr or "").strip()
     s = s.replace("$", "").replace("\\left", "").replace("\\right", "")
-    s = s.replace("\\,", "").replace("\\!", "").replace(" ", "")
+    s = s.replace("\\,", "").replace("\\!", "").replace("\\;", "").replace(" ", "")
     s = s.replace("\u2212", "-").replace("\\cdot", "*").replace("\\times", "*")
+    s = re.sub(r"\^\{?\\circ\}?|°", "", s)
     s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
-    s = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+    for _ in range(3):
+        nxt = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+        if nxt == s:
+            break
+        s = nxt
     s = s.rstrip(".,;")
     return s
 
 
+def _strip_matching_parens(s: str) -> str:
+    t = s.strip()
+    while len(t) >= 2 and t[0] == "(" and t[-1] == ")":
+        depth = 0
+        matched = True
+        for i, ch in enumerate(t):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(t) - 1:
+                    matched = False
+                    break
+        if matched and depth == 0:
+            t = t[1:-1].strip()
+        else:
+            break
+    return t
+
+
+def _split_top_level_commas(s: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in s:
+        if ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
 def _try_parse_number(s: str) -> float | None:
-    ns = _normalize_math(s).replace(",", "").strip("()")
+    ns = _normalize_math(s)
+    # Strip thousands-separator commas ONLY on non-tuple numbers (never "(1, 234)" or "3, 5, 7")!
+    if not (ns.startswith("(") and ns.endswith(")")):
+        ns = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", ns)
+    if "," in ns:
+        return None
+    ns = _strip_matching_parens(ns)
     if not ns:
         return None
     if re.fullmatch(r"-?\d+(?:\.\d+)?%", ns):
         return float(ns[:-1]) / 100.0
-    m_frac = re.fullmatch(r"\(?(-?\d+)\)?/\(?(-?\d+)\)?", ns)
-    if m_frac and int(m_frac.group(2)) != 0:
-        return float(Fraction(int(m_frac.group(1)), int(m_frac.group(2))))
+    m_sqrt = re.fullmatch(r"([+-]?(?:\d+(?:\.\d+)?)?)\\sqrt\{(\d+(?:\.\d+)?)\}", ns)
+    if m_sqrt:
+        coeff_s, rad_s = m_sqrt.groups()
+        coeff = -1.0 if coeff_s == "-" else (1.0 if coeff_s in ("", "+") else float(coeff_s))
+        return coeff * math.sqrt(float(rad_s))
+    m_pi = re.fullmatch(r"(-?)\(?\\pi\)?(?:/\(?(-?\d+(?:\.\d+)?)\)?)?", ns)
+    if m_pi:
+        sign = -1.0 if m_pi.group(1) == "-" else 1.0
+        denom = float(m_pi.group(2)) if m_pi.group(2) else 1.0
+        return (sign * math.pi / denom) if denom != 0 else None
+    m_pi_mult = re.fullmatch(r"\(?(-?\d+(?:\.\d+)?)\*?\\pi\)?(?:/\(?(-?\d+(?:\.\d+)?)\)?)?", ns)
+    if m_pi_mult:
+        num = float(m_pi_mult.group(1))
+        denom = float(m_pi_mult.group(2)) if m_pi_mult.group(2) else 1.0
+        return (num * math.pi / denom) if denom != 0 else None
+    m_frac = re.fullmatch(r"(-?)\(?(-?\d+)\)?/\(?(-?\d+)\)?", ns)
+    if m_frac and int(m_frac.group(3)) != 0:
+        sign = -1 if m_frac.group(1) == "-" else 1
+        return float(sign * Fraction(int(m_frac.group(2)), int(m_frac.group(3))))
     if re.fullmatch(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", ns):
         val = float(ns)
         return val if math.isfinite(val) else None
@@ -105,6 +176,14 @@ def math_answers_match(pred: str, target: str, *, rel_tol: float = 1e-4, abs_tol
     t_num = _try_parse_number(target)
     if p_num is not None and t_num is not None:
         return math.isclose(p_num, t_num, rel_tol=rel_tol, abs_tol=abs_tol)
+    p_inner = _strip_matching_parens(p_norm)
+    t_inner = _strip_matching_parens(t_norm)
+    if "," in p_inner or "," in t_inner:
+        p_parts = _split_top_level_commas(p_inner)
+        t_parts = _split_top_level_commas(t_inner)
+        if len(p_parts) >= 2 and len(p_parts) == len(t_parts):
+            return all(math_answers_match(a, b, rel_tol=rel_tol, abs_tol=abs_tol) for a, b in zip(p_parts, t_parts))
+        return False
     return False
 
 
@@ -126,25 +205,26 @@ def extract_mcq(text: str, letters: str = "ABCDEFGHIJ") -> str | None:
     if not raw:
         return None
     allowed = re.escape(letters)
-    # Exact single letter
-    if re.fullmatch(rf"\(?([{allowed}])\)?\.?", raw, re.IGNORECASE):
+    if re.fullmatch(rf"\**\(?([{allowed}])\)?[\.\)]?\**", raw, re.IGNORECASE):
         return re.sub(r"[^A-Za-z]", "", raw).upper()
-    # Explicit Answer: X pattern
+    boxed = extract_boxed(raw)
+    if re.fullmatch(rf"[{allowed}]", boxed, re.IGNORECASE):
+        return boxed.upper()
     matches = re.findall(
-        rf"(?:final\s+answer|answer|choice)\s*(?:is)?\s*[:=\-]\s*\**\(?([{allowed}])\)?\**(?![A-Za-z0-9])",
+        rf"(?:final\s+answer|correct\s+(?:answer|option)|answer|choice|option|respuesta|r[eé]ponse|antwort|答案|答え|정답)"
+        rf"\s*(?:(?:is|es|est|ist)\s+|[:=\-：]\s*)\**\(?([{allowed}])\)?\.?\**(?![A-Za-z0-9])",
         raw,
         re.IGNORECASE,
     )
     if matches:
         return matches[-1].upper()
-    boxed = extract_boxed(raw)
-    if re.fullmatch(rf"[{allowed}]", boxed, re.IGNORECASE):
-        return boxed.upper()
-    # Fallback last standalone letter on last line
     last_line = next((ln.strip() for ln in reversed(raw.splitlines()) if ln.strip()), "")
-    m_end = re.fullmatch(rf"\**\(?([{allowed}])\)?[\.\)]?\**", last_line, re.IGNORECASE)
+    m_end = re.fullmatch(rf"\**\(?([{allowed}])\)?[\.\):]?\**", last_line, re.IGNORECASE)
     if m_end:
         return m_end.group(1).upper()
+    m_lead = re.match(rf"^\**([{allowed}])\.\s+\S", last_line, re.IGNORECASE)
+    if m_lead:
+        return m_lead.group(1).upper()
     return None
 
 
@@ -189,6 +269,7 @@ def extract_code_block(text: str, lang: str = "python") -> str:
 
 
 def extract_json_block(text: str) -> Any:
+    """Extract the last valid JSON object/array from raw text or markdown code blocks."""
     raw = str(text or "").strip()
     if not raw:
         return None
@@ -202,32 +283,46 @@ def extract_json_block(text: str) -> Any:
             return json.loads(cand)
         except ValueError:
             pass
-    # Scan for outermost JSON object or array
-    for open_ch, close_ch in (("{", "}"), ("[", "]")):
-        start = raw.find(open_ch)
-        end = raw.rfind(close_ch)
-        if start != -1 and end > start:
-            try:
-                return json.loads(raw[start : end + 1])
-            except ValueError:
-                continue
-    return None
+    dec = json.JSONDecoder()
+    last_obj: Any = None
+    found = False
+    for m in re.finditer(r"[\{\[]", raw):
+        try:
+            obj, _ = dec.raw_decode(raw[m.start() :])
+            if isinstance(obj, (dict, list)):
+                last_obj = obj
+                found = True
+        except ValueError:
+            continue
+    return last_obj if found else None
 
 
 def extract_html_document(text: str) -> str:
-    """Extract a standalone HTML document from fenced markdown or raw model output."""
+    """Extract a standalone HTML document from fenced (even unclosed) markdown or raw output."""
     raw = str(text or "")
     cand = extract_code_block(raw, lang="html")
-    if "<html" in cand.casefold():
-        return cand.strip()
-    low = raw.casefold()
+    # Strip any unclosed opening/closing markdown fence lines left behind
+    cleaned_lines = [ln for ln in cand.splitlines() if not re.match(r"^[ \t]*`{3,}[A-Za-z0-9_-]*[ \t]*$", ln)]
+    cleaned = "\n".join(cleaned_lines).strip()
+    low_c = cleaned.casefold()
+    if "<html" in low_c:
+        start = low_c.find("<!doctype html")
+        if start == -1:
+            start = low_c.find("<html")
+        end = low_c.rfind("</html>")
+        if start != -1 and end > start:
+            return cleaned[start : end + len("</html>")].strip()
+        return cleaned
+    raw_lines = [ln for ln in raw.splitlines() if not re.match(r"^[ \t]*`{3,}[A-Za-z0-9_-]*[ \t]*$", ln)]
+    raw_clean = "\n".join(raw_lines)
+    low = raw_clean.casefold()
     start = low.find("<!doctype html")
     if start == -1:
         start = low.find("<html")
     end = low.rfind("</html>")
     if start != -1 and end > start:
-        return raw[start : end + len("</html>")].strip()
-    return raw.strip()
+        return raw_clean[start : end + len("</html>")].strip()
+    return raw_clean.strip()
 
 
 def run_parallel(
@@ -307,12 +402,15 @@ def run_isolated_python(
         except subprocess.TimeoutExpired:
             try:
                 if os.name == "nt":
-                    proc.kill()
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5, check=False)
                 else:
                     os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
-            proc.communicate()
+            try:
+                proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
             return {"ok": False, "status": "timeout", "rc": -9, "stdout": "", "stderr": f"Timed out after {timeout_s}s"}
         return {
             "ok": proc.returncode == 0,
@@ -326,118 +424,8 @@ def run_isolated_python(
             tmp_ctx.cleanup()
 
 
-class SafeWorkspace:
-    """Path-jailed temporary directory exposing safe file & Python tools to agent benchmarks."""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root.resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
-
-    def resolve(self, rel_path: str) -> Path:
-        raw = str(rel_path or "").strip()
-        if not raw:
-            raise ValueError("Empty path")
-        p = Path(raw)
-        if p.is_absolute():
-            raise ValueError(f"Absolute paths are forbidden: {raw!r}")
-        full = (self.root / p).resolve()
-        if not full.is_relative_to(self.root):
-            raise ValueError(f"Path traversal blocked: {raw!r}")
-        return full
-
-    def write_file(self, rel_path: str, content: str) -> str:
-        target = self.resolve(rel_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return f"wrote {rel_path} ({len(content)} chars)"
-
-    def read_file(self, rel_path: str, max_chars: int = 32768) -> str:
-        target = self.resolve(rel_path)
-        if not target.is_file():
-            raise FileNotFoundError(f"File not found: {rel_path}")
-        return target.read_text(encoding="utf-8", errors="replace")[:max_chars]
-
-    def list_files(self, subdir: str = ".") -> list[str]:
-        base = self.root if subdir in ("", ".") else self.resolve(subdir)
-        if not base.exists():
-            return []
-        return sorted(
-            str(p.relative_to(self.root)).replace("\\", "/")
-            for p in base.rglob("*")
-            if p.is_file()
-        )
-
-    def run_python(self, code: str, *, stdin: str = "", timeout_s: float = 8.0) -> dict[str, Any]:
-        # Python -I excludes cwd from sys.path; explicitly expose only this jailed workspace directory.
-        wrapped = "import sys as _sys\n_sys.path.insert(0, " + repr(str(self.root)) + ")\n" + code
-        return run_isolated_python(wrapped, stdin=stdin, cwd=self.root, timeout_s=timeout_s)
-
-    def openai_tools(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "list_files",
-                    "description": "List all relative file paths inside the task workspace.",
-                    "parameters": {"type": "object", "properties": {"subdir": {"type": "string"}}},
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "read_file",
-                    "description": "Read a UTF-8 text file inside the task workspace.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"path": {"type": "string"}},
-                        "required": ["path"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "write_file",
-                    "description": "Write a UTF-8 text file inside the task workspace.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-                        "required": ["path", "content"],
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "run_python",
-                    "description": "Execute a Python script inside the isolated workspace directory.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"code": {"type": "string"}, "stdin": {"type": "string"}},
-                        "required": ["code"],
-                    },
-                },
-            },
-        ]
-
-    def dispatch_tool(self, name: str, args: dict[str, Any]) -> str:
-        try:
-            if name == "list_files":
-                return json.dumps(self.list_files(str(args.get("subdir") or ".")))
-            if name == "read_file":
-                return self.read_file(str(args.get("path") or ""))
-            if name == "write_file":
-                return self.write_file(str(args.get("path") or ""), str(args.get("content") or ""))
-            if name == "run_python":
-                res = self.run_python(str(args.get("code") or ""), stdin=str(args.get("stdin") or ""))
-                return json.dumps(res)
-            return json.dumps({"error": f"Unknown tool: {name}"})
-        except Exception as exc:
-            return json.dumps({"error": str(exc)})
-
-
 def download_cached(url: str, cache_dir: Path, *, filename: str = "", bearer_token: str = "", timeout_s: int = 120) -> Path:
-    """Download a public or token-gated URL into cache_dir safely."""
+    """Download a public or token-gated URL into cache_dir safely with PID/TID temp files."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     name = filename or re.sub(r"[^A-Za-z0-9._-]+", "_", url.split("?")[0].rsplit("/", 1)[-1]) or "asset"
     dest = cache_dir / name
@@ -447,7 +435,7 @@ def download_cached(url: str, cache_dir: Path, *, filename: str = "", bearer_tok
     if bearer_token:
         headers["Authorization"] = f"Bearer {bearer_token}"
     req = urllib.request.Request(url, headers=headers)
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp = dest.with_name(f"{dest.name}.part.{os.getpid()}.{threading.get_ident()}")
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp, tmp.open("wb") as out:
             while chunk := resp.read(1024 * 1024):
@@ -464,8 +452,11 @@ def download_cached(url: str, cache_dir: Path, *, filename: str = "", bearer_tok
     return dest
 
 
+_OPENAI_REASONING_RE = re.compile(r"^(?:o1|o3|o4|gpt-5|gpt-6)", re.IGNORECASE)
+
+
 class OpenAICompatClient:
-    """Simple HTTP /v1 chat-completions client usable across local, cloud API, and CLI bridge endpoints."""
+    """HTTP /v1 chat-completions client usable across local, cloud API, and CLI bridge endpoints."""
 
     def __init__(
         self,
@@ -482,16 +473,16 @@ class OpenAICompatClient:
         no_template_kwargs: bool = False,
     ) -> None:
         base = base_url.rstrip("/")
-        if not base.endswith("/v1") and not base.endswith("/v1beta/openai"):
+        if not (base.endswith("/v1") or base.endswith("/v1beta/openai") or base.endswith("/endpoints/openapi")):
             base += "/v1"
         self.base_url = base
         self.model = model
         self.api_key = api_key or "local"
         self.provider = provider or "local"
         self.timeout_s = float(timeout_s)
-        self.effort = effort
+        self.effort = effort or "default"
         self.temperature = temperature
-        self.max_tokens = max_tokens
+        self.max_tokens = int(max_tokens)
         self.send_template_kwargs = (not no_template_kwargs) and (not is_cloud_or_strict_openai(self.provider))
         mc = max(32, int(max_connections or 64))
         self._client = httpx.Client(
@@ -500,6 +491,12 @@ class OpenAICompatClient:
             limits=httpx.Limits(max_connections=mc, max_keepalive_connections=max(20, mc)),
             trust_env=False,
         )
+
+    def effective_max_tokens(self, floor: int) -> int:
+        base = max(self.max_tokens, int(floor))
+        if (self.effort or "").lower() not in ("", "default", "off", "none"):
+            base += 2048
+        return base
 
     def close(self) -> None:
         self._client.close()
@@ -520,13 +517,24 @@ class OpenAICompatClient:
         max_tokens: int | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
+        eff_tok = self.max_tokens if max_tokens is None else int(max_tokens)
+        eff_temp = self.temperature if temperature is None else temperature
+        is_oai_reasoning = (
+            self.provider == "openai"
+            and bool(_OPENAI_REASONING_RE.match(self.model))
+            and (self.effort or "").lower() not in ("off", "none")
+        )
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": self.temperature if temperature is None else temperature,
-            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
             "stream": False,
         }
+        if is_oai_reasoning:
+            payload["max_completion_tokens"] = eff_tok
+        else:
+            payload["max_tokens"] = eff_tok
+            if eff_temp is not None:
+                payload["temperature"] = eff_temp
         if tools:
             payload["tools"] = tools
             if tool_choice is not None:
@@ -540,18 +548,28 @@ class OpenAICompatClient:
 
         t0 = time.perf_counter()
         resp = None
+        last_exc: Exception | None = None
         for attempt in range(4):
-            resp = self._client.post(f"{self.base_url}/chat/completions", json=payload, timeout=timeout_s or self.timeout_s)
-            if resp.status_code not in (429, 503) or attempt == 3:
+            try:
+                resp = self._client.post(f"{self.base_url}/chat/completions", json=payload, timeout=timeout_s or self.timeout_s)
+                last_exc = None
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt == 3:
+                    raise RuntimeError(f"Transport error after retries: {redact_secrets(str(exc))}") from exc
+                time.sleep(min(60.0, (2 ** attempt) + random.uniform(0.1, 0.9)))
+                continue
+            if resp.status_code not in (429, 500, 502, 503, 504, 529) or attempt == 3:
                 break
             ra = resp.headers.get("Retry-After", "").strip()
             try:
-                wait_s = min(10.0, max(0.5, float(ra))) if ra else 1.5 * (attempt + 1)
+                wait_s = min(60.0, max(0.5, float(ra))) if ra else min(60.0, (2 ** attempt) + random.uniform(0.1, 0.9))
             except ValueError:
-                wait_s = 1.5 * (attempt + 1)
+                wait_s = min(60.0, (2 ** attempt) + random.uniform(0.1, 0.9))
             time.sleep(wait_s)
         dt = time.perf_counter() - t0
-        assert resp is not None
+        if last_exc is not None or resp is None:
+            raise RuntimeError(f"Request failed: {last_exc}")
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code}: {redact_secrets(resp.text[:300])}")
         data = resp.json()
@@ -615,24 +633,42 @@ class OpenAICompatClient:
                     "leaks": leaks,
                     "turn_limit": False,
                 }
-            assistant_msg: dict[str, Any] = {"role": "assistant", "content": reply["content"] or None, "tool_calls": tcs}
-            if reply.get("reasoning_content"):
+            # Normalize every tool_call ID before appending assistant_msg so tool replies always match.
+            norm_tcs: list[dict[str, Any]] = []
+            for idx_tc, tc in enumerate(tcs, start=1):
+                tc_copy = dict(tc)
+                if not tc_copy.get("id"):
+                    tc_copy["id"] = f"call_{len(calls_log) + idx_tc}"
+                norm_tcs.append(tc_copy)
+
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": reply["content"] or None, "tool_calls": norm_tcs}
+            if self.send_template_kwargs and reply.get("reasoning_content"):
                 assistant_msg["reasoning_content"] = reply["reasoning_content"]
             messages.append(assistant_msg)
-            for tc in tcs:
+
+            for tc in norm_tcs:
                 fn = tc.get("function") or {}
                 fname = str(fn.get("name") or "")
-                raw_args = fn.get("arguments") or "{}"
-                try:
-                    parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                except ValueError:
-                    parsed = {}
-                result_str = dispatch_fn(fname, parsed if isinstance(parsed, dict) else {})
-                calls_log.append({"name": fname, "args": parsed, "result_preview": result_str[:240]})
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, dict):
+                    parsed: dict[str, Any] | None = raw_args
+                elif isinstance(raw_args, str):
+                    try:
+                        cand = json.loads(raw_args)
+                        parsed = cand if isinstance(cand, dict) else None
+                    except ValueError:
+                        parsed = None
+                else:
+                    parsed = None
+                if parsed is None:
+                    result_str = json.dumps({"error": "Invalid JSON object in tool arguments"})
+                else:
+                    result_str = dispatch_fn(fname, parsed)
+                calls_log.append({"name": fname, "args": parsed or {}, "result_preview": result_str[:240]})
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": str(tc.get("id") or f"call_{len(calls_log)}"),
+                        "tool_call_id": str(tc["id"]),
                         "content": str(result_str),
                     }
                 )
@@ -653,16 +689,24 @@ def judge_answer(
     target: str,
     predicted: str,
     judge_client: OpenAICompatClient,
+    *,
+    system_prompt: str = "",
 ) -> bool:
     """Use a fixed separate matcher LLM to decide equivalence (pass/fail)."""
-    prompt = (
-        "Decide whether the candidate answer is mathematically or factually equivalent to the reference answer. "
-        "Reply ONLY with YES or NO.\n\n"
-        f"Question: {question}\n"
-        f"Reference Answer: {target}\n"
-        f"Candidate Answer: {predicted}\n"
-    )
-    res = judge_client.chat([{"role": "user", "content": prompt}], temperature=0.0, max_tokens=16)
+    messages: list[dict[str, Any]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({
+        "role": "user",
+        "content": (
+            "Decide whether the candidate answer is mathematically or factually equivalent to the reference answer. "
+            "Reply ONLY with YES or NO.\n\n"
+            f"Question: {question}\n"
+            f"Reference Answer: {target}\n"
+            f"Candidate Answer: {predicted}\n"
+        ),
+    })
+    res = judge_client.chat(messages, temperature=0.0, max_tokens=32)
     ans = res["content"].strip().upper()
     return ans.startswith("YES")
 
@@ -678,9 +722,11 @@ def summarize_rows(
     n = len(rows)
     passed = sum(1 for r in rows if r.get("status") == "pass")
     errors = sum(1 for r in rows if r.get("status") == "error")
+    scored_n = n - errors
     leaks = sum(int(r.get("leaks") or 0) for r in rows)
     out_tok = sum(int(r.get("completion_tokens") or 0) for r in rows)
-    score_pct = round(100.0 * passed / n, 2) if (n > 0 and errors < n) else None
+    is_valid = n > 0 and errors == 0
+    score_pct = round(100.0 * passed / n, 2) if is_valid else None
     tps = round(out_tok / wall_s, 2) if (out_tok > 0 and wall_s > 0) else None
     return {
         "schema": "openllms-gambit/1.0",
@@ -692,16 +738,17 @@ def summarize_rows(
         "aa_counterpart": meta.get("aa_counterpart", ""),
         "diagnostic_trait": bool(meta.get("diagnostic_trait", False)),
         "disclaimer": (
-            "Clean-room zero-Docker open reconstruction modeled on published methodology; NOT an official private benchmark score."
+            "Clean-room zero-Docker visual coding suite with deterministic JS syntax verification."
             if meta["provenance"] == "open_reconstructed"
             else (
-                "Upstream public tasks graded in an isolated local Python/SQLite sandbox (zero Docker)."
+                "Upstream public tasks graded in an isolated local Python subprocess (zero Docker)."
                 if meta["provenance"] == "local_sandbox_public"
                 else "Upstream public dataset graded deterministically (zero Docker)."
             )
         ),
         "summary": {
             "n": n,
+            "scored_n": scored_n,
             "passed": passed,
             "errors": errors,
             "leaks": leaks,
@@ -709,7 +756,7 @@ def summarize_rows(
             "wall_s": round(wall_s, 2),
             "completion_tokens": out_tok,
             "tps": tps,
-            "state": "invalid" if (n == 0 or errors == n) else "scored",
+            "state": "scored" if is_valid else "invalid",
         },
         "extra": extra or {},
         "rows": rows,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OpenLLMs Frontier IQ v3 Unified Scorecard Aggregator & Runner.
 
-Schema: `openllms-frontier-scorecard/3.0`
+Schema: `openllms-frontier-scorecard/3.1`
 
 Promotes the high-headroom, anti-saturation evaluations already in `openllms-bench`:
   - `IFBench (300)`            from `mac_bench.py` (`ifbench-all.json`, loose + strict)
@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import statistics
 import subprocess
 import sys
 from collections import defaultdict
@@ -186,9 +187,14 @@ def aggregate_artifacts(
     transport: str = "",
     is_frontier_baseline: bool = False,
     iq_doc: dict[str, Any] | None = None,
+    iq_docs: list[dict[str, Any]] | None = None,
     ifbench_doc: dict[str, Any] | None = None,
     omniscience_doc: dict[str, Any] | None = None,
     holdout_doc: dict[str, Any] | None = None,
+    screen_doc: dict[str, Any] | None = None,
+    benchcad_doc: dict[str, Any] | None = None,
+    svg_doc: dict[str, Any] | None = None,
+    prefill_doc: dict[str, Any] | None = None,
     reference_holdout_doc: dict[str, Any] | None = None,
     c1_doc: dict[str, Any] | None = None,
     concurrency_doc: dict[str, Any] | None = None,
@@ -202,15 +208,26 @@ def aggregate_artifacts(
     incomplete_full: list[str] = []
     incomplete_v2: list[str] = []
 
+    all_iq_docs: list[dict[str, Any]] = []
+    if iq_doc is not None:
+        all_iq_docs.append(iq_doc)
+    for d in (iq_docs or []):
+        if isinstance(d, dict) and d not in all_iq_docs:
+            all_iq_docs.append(d)
+
     pillars: dict[str, dict[str, Any]] = {}
     continuity_v2_composite: float | None = None
     iq_summary: dict[str, Any] = {}
     started_at: str | None = None
     finished_at: str | None = now_iso
+    total_dsml_leaks = 0
+    total_sample_errors = 0
+    saw_leaks = False
+    saw_errors = False
 
-    # Infer provenance from primary receipts when omitted
-    for src in (iq_doc, ifbench_doc, holdout_doc, omniscience_doc):
-        if not src:
+    # Infer provenance from primary receipts and Full Gambit receipts when omitted
+    for src in (*all_iq_docs, ifbench_doc, holdout_doc, omniscience_doc, screen_doc, benchcad_doc, svg_doc, *(gambit_docs or {}).values()):
+        if not isinstance(src, dict):
             continue
         if not model and src.get("model"):
             model = str(src["model"])
@@ -219,71 +236,87 @@ def aggregate_artifacts(
         if not machine:
             machine = str(src.get("machine_id") or (src.get("config") or {}).get("machine") or "")
         sc = src.get("serving_config") or src.get("config") or {}
-        if not provider and sc.get("provider"):
-            provider = str(sc["provider"])
+        if not provider and (sc.get("provider") or src.get("provider")):
+            provider = str(sc.get("provider") or src.get("provider"))
         if not auth_mode and sc.get("auth_mode"):
             auth_mode = str(sc["auth_mode"])
-        if not transport and sc.get("transport"):
-            transport = str(sc["transport"])
+        if not transport and (sc.get("transport") or src.get("transport")):
+            transport = str(sc.get("transport") or src.get("transport"))
         if not started_at and (src.get("started_at") or src.get("started")):
             started_at = str(src.get("started_at") or src.get("started"))
         if src.get("finished_at"):
             finished_at = str(src["finished_at"])
 
-    # 1. Continuity IQ v2 (and BBEH, LiveBench, MuSR, GPQA, MMLU-Pro, BFCL, IFEval, AIME, HE, APPS)
-    if iq_doc is None:
+    # 1. Continuity IQ v2 + merged individual iq_* receipts
+    if not all_iq_docs:
         incomplete_v2.append("iq_v2 receipt missing")
-        for pid in ("bbeh_extra_hard", "livebench", "musr_deductive"):
-            incomplete_det.append(f"{pid}: iq receipt missing")
-            incomplete_full.append(f"{pid}: iq receipt missing")
     else:
-        iq_summary = dict(iq_doc.get("summary") or {})
-        tier = iq_doc.get("tier")
-        st = str(iq_summary.get("suite_status") or "")
-        if str(tier) == "2" and st == "complete":
-            continuity_v2_composite = _finite_num(iq_summary.get("composite_index"))
-            if continuity_v2_composite is None:
-                incomplete_v2.append("iq_v2 composite_index missing")
-        else:
-            incomplete_v2.append(f"iq_v2 not complete Tier 2 (tier={tier}, status={st})")
-
-        iq_pillars = iq_doc.get("pillars") or {}
-        iq_benches = {str(b.get("id")): b for b in (iq_doc.get("benchmarks") or []) if isinstance(b, dict)}
-        for pid in ("bbeh_extra_hard", "livebench", "musr_deductive"):
-            pdata = iq_pillars.get(pid)
-            score = _finite_num(pdata.get("score_pct")) if isinstance(pdata, dict) else None
-            n_items = int(pdata.get("n") or 0) if isinstance(pdata, dict) else 0
-            if score is not None and n_items > 0:
-                pillars[pid] = {
-                    "pillar": pdata.get("pillar", pid),
-                    "score_pct": score,
-                    "n": n_items,
-                    "source": "iq_standard",
-                    "state": "scored",
-                }
+        for doc in all_iq_docs:
+            ds = dict(doc.get("summary") or {})
+            if isinstance(ds.get("dsml_leaks"), int):
+                total_dsml_leaks += ds["dsml_leaks"]
+                saw_leaks = True
+            if isinstance(ds.get("sample_errors"), int):
+                total_sample_errors += ds["sample_errors"]
+                saw_errors = True
+            if not iq_summary:
+                iq_summary = ds
             else:
-                reason = f"{pid}: missing or unscored in iq receipt"
-                incomplete_det.append(reason)
-                incomplete_full.append(reason)
+                for k in ("humaneval_rush_tps", "overall_comp_tps"):
+                    if iq_summary.get(k) is None and ds.get(k) is not None:
+                        iq_summary[k] = ds[k]
 
-        # Retain continuity/diagnostic pillars for the unified leaderboard matrix
-        for pid, pdata in iq_pillars.items():
-            if pid in pillars or not isinstance(pdata, dict):
-                continue
-            sc_val = _finite_num(pdata.get("score_pct"))
-            if sc_val is not None:
+            tier = doc.get("tier")
+            st = str(ds.get("suite_status") or "")
+            is_full_t2 = str(tier) == "2" and st == "complete"
+            if is_full_t2 and continuity_v2_composite is None:
+                cval = _finite_num(ds.get("composite_index"))
+                if cval is not None:
+                    continuity_v2_composite = cval
+
+            iq_pillars = doc.get("pillars") or {}
+            iq_benches = {str(b.get("id")): b for b in (doc.get("benchmarks") or []) if isinstance(b, dict)}
+            is_fast_tier = str(tier) == "fast"
+            for pid, pdata in iq_pillars.items():
+                if not isinstance(pdata, dict):
+                    continue
+                sc_val = _finite_num(pdata.get("score_pct"))
+                n_items = int(pdata.get("n") or 0)
+                if sc_val is None or n_items <= 0:
+                    continue
+                existing = pillars.get(pid)
+                # Prefer larger/full-tier sample count over fast subset
+                if existing and existing.get("n", 0) > n_items:
+                    continue
                 row_meta: dict[str, Any] = {
                     "pillar": pdata.get("pillar", pid),
                     "score_pct": sc_val,
-                    "n": int(pdata.get("n") or 0),
+                    "n": n_items,
                     "source": "iq_standard",
                     "state": "scored",
+                    "is_fast": is_fast_tier,
                 }
                 if pid == "bfcl_v3" and "bfcl_v3" in iq_benches:
                     row_meta["dsml_leaks"] = int(iq_benches["bfcl_v3"].get("dsml_leaks") or 0)
                 elif pid == "bfcl_smoke" and "bfcl_smoke" in iq_benches:
                     row_meta["dsml_leaks"] = int(iq_benches["bfcl_smoke"].get("dsml_leaks") or 0)
                 pillars[pid] = row_meta
+
+        if continuity_v2_composite is None:
+            incomplete_v2.append("iq_v2 not complete Tier 2")
+
+    # Enforce full Tier-2 item counts for headroom_v3_* pillars
+    _headroom_iq_min = {"bbeh_extra_hard": 230, "livebench": 150, "musr_deductive": 150}
+    for pid, min_n in _headroom_iq_min.items():
+        pd = pillars.get(pid)
+        if not pd:
+            reason = f"{pid}: missing or unscored in iq receipt"
+            incomplete_det.append(reason)
+            incomplete_full.append(reason)
+        elif pd.get("is_fast") or int(pd.get("n") or 0) < min_n:
+            reason = f"{pid}: insufficient items ({pd.get('n')}/{min_n})"
+            incomplete_det.append(reason)
+            incomplete_full.append(reason)
 
     # 2. IFBench (300)
     if ifbench_doc is None:
@@ -296,6 +329,10 @@ def aggregate_artifacts(
         loose_pct = _finite_num(summ.get("pass_pct"))
         strict_pct = _finite_num(summ.get("strict_pct"))
         n_att = int(summ.get("attempts") or len(ifbench_doc.get("rows") or []))
+        errs = int((summ.get("outcomes") or {}).get("error") or 0)
+        if errs:
+            total_sample_errors += errs
+            saw_errors = True
         if state == "scored" and loose_pct is not None and n_att > 0:
             pillars["ifbench_all"] = {
                 "pillar": "IFBench (300)",
@@ -306,6 +343,10 @@ def aggregate_artifacts(
                 "source": "mac_bench",
                 "state": "scored",
             }
+            if n_att < 300:
+                reason = f"ifbench_all: partial ({n_att}/300)"
+                incomplete_det.append(reason)
+                incomplete_full.append(reason)
         else:
             reason = f"ifbench_all: state={state}"
             incomplete_det.append(reason)
@@ -324,6 +365,10 @@ def aggregate_artifacts(
             non_halluc = round(100.0 - halluc_pct, 2)
         net_pct = _finite_num(summ.get("net_pct"))
         n_att = int(summ.get("attempts") or len(omniscience_doc.get("rows") or []))
+        errs = int((summ.get("outcomes") or {}).get("error") or 0)
+        if errs:
+            total_sample_errors += errs
+            saw_errors = True
         if state == "scored" and acc_pct is not None and non_halluc is not None and n_att > 0:
             aa_idx = compute_aa_omniscience_index(acc_pct, non_halluc)
             pillars["omniscience_all"] = {
@@ -338,6 +383,8 @@ def aggregate_artifacts(
                 "source": "mac_bench",
                 "state": "scored",
             }
+            if n_att < 300:
+                incomplete_full.append(f"omniscience_all: partial ({n_att}/300)")
         else:
             incomplete_full.append(f"omniscience_all: state={state} (requires separate fixed judge)")
 
@@ -349,6 +396,8 @@ def aggregate_artifacts(
         incomplete_full.append(reason)
     else:
         hm = _extract_holdout_metrics(holdout_doc)
+        panel_name = str(holdout_doc.get("panel") or "holdout")
+        is_smoke = bool((holdout_doc.get("config") or {}).get("smoke"))
         if hm["state"] == "scored" and hm["score_pct"] is not None and hm["n"] > 0:
             pillars["quant_holdout"] = {
                 "pillar": "Paired Holdout (256)",
@@ -359,12 +408,53 @@ def aggregate_artifacts(
                 "source": hm["source_schema"],
                 "state": "scored",
             }
+            if hm["n"] != 256 or panel_name == "screen" or is_smoke:
+                reason = f"quant_holdout: requires 256 holdout items (got panel={panel_name}, n={hm['n']}, smoke={is_smoke})"
+                incomplete_det.append(reason)
+                incomplete_full.append(reason)
             if reference_holdout_doc is not None:
-                paired_diff = _paired_holdout_diff(reference_holdout_doc, holdout_doc)
+                ref_hm = _extract_holdout_metrics(reference_holdout_doc)
+                if ref_hm["state"] == "scored":
+                    paired_diff = _paired_holdout_diff(reference_holdout_doc, holdout_doc)
         else:
             reason = f"quant_holdout: state={hm['state']}"
             incomplete_det.append(reason)
             incomplete_full.append(reason)
+
+    # Optional additional Mac panels: screen (64), benchcad, svg_visual
+    if screen_doc is not None:
+        sm = _extract_holdout_metrics(screen_doc)
+        if sm["state"] == "scored" and sm["score_pct"] is not None and sm["n"] > 0:
+            pillars["quant_screen"] = {
+                "pillar": "Paired Screen (64)",
+                "score_pct": sm["score_pct"],
+                "n": sm["n"],
+                "source": sm["source_schema"],
+                "state": "scored",
+            }
+    if benchcad_doc is not None:
+        bs = benchcad_doc.get("summary") or {}
+        bp = _finite_num(bs.get("pass_pct"))
+        if bs.get("state") == "scored" and bp is not None:
+            pillars["benchcad"] = {
+                "pillar": "BenchCAD QA",
+                "score_pct": bp,
+                "n": int(bs.get("attempts") or len(benchcad_doc.get("rows") or [])),
+                "source": "mac_bench",
+                "state": "scored",
+            }
+    if svg_doc is not None:
+        srows = svg_doc.get("rows") or []
+        valid_svg = sum(1 for r in srows if isinstance(r, dict) and r.get("status") == "review")
+        if srows:
+            pillars["svg_visual"] = {
+                "pillar": "Pelican & SVG Visual (8)",
+                "score_pct": round(100.0 * valid_svg / len(srows), 2),
+                "n": len(srows),
+                "valid_svg": valid_svg,
+                "source": "mac_bench",
+                "state": "review",
+            }
 
     det_composite: float | None = None
     if not incomplete_det and all(pid in pillars for pid in DETERMINISTIC_HEADROOM_PILLARS):
@@ -390,7 +480,7 @@ def aggregate_artifacts(
         valid_off = [float(x) for x in off_tps.values() if isinstance(x, (int, float))]
         speed_summary["c1_off_tps"] = off_tps
         speed_summary["c1_low_tps"] = low_tps
-        speed_summary["c1_off_median_tps"] = round(sorted(valid_off)[len(valid_off) // 2], 1) if valid_off else None
+        speed_summary["c1_off_median_tps"] = round(float(statistics.median(valid_off)), 1) if valid_off else None
     if concurrency_doc:
         cs = concurrency_doc.get("summary") or {}
         speed_summary["max_slo_concurrency"] = cs.get("max_slo_concurrency")
@@ -399,15 +489,24 @@ def aggregate_artifacts(
         speed_summary["cliff_concurrency"] = cs.get("cliff_concurrency")
     if tool_audit_doc:
         speed_summary["tool_audit"] = tool_audit_doc.get("summary")
+    if prefill_doc and isinstance(prefill_doc.get("section2_speed"), dict):
+        speed_summary["prefill_depths"] = prefill_doc["section2_speed"].get("depths")
 
-    # 5. Full Gambit zero-Docker receipts (upstream_public, local_sandbox_public, open_reconstructed)
+    # 5. Full Gambit zero-Docker receipts (upstream_public, local_sandbox_public, visual coding)
     upstream_vals: list[float] = []
     recon_vals: list[float] = []
-    family_buckets: dict[str, list[float]] = defaultdict(list)
+    family_upstream: dict[str, list[float]] = defaultdict(list)
+    family_recon: dict[str, list[float]] = defaultdict(list)
     for sid, gdoc in (gambit_docs or {}).items():
         if not isinstance(gdoc, dict):
             continue
         gs = gdoc.get("summary") or {}
+        if isinstance(gs.get("leaks"), int):
+            total_dsml_leaks += gs["leaks"]
+            saw_leaks = True
+        if isinstance(gs.get("errors"), int):
+            total_sample_errors += gs["errors"]
+            saw_errors = True
         sc_pct = _finite_num(gs.get("score_pct"))
         if gs.get("state") != "scored" or sc_pct is None:
             continue
@@ -428,13 +527,15 @@ def aggregate_artifacts(
         if not is_trait:
             if prov in ("upstream_public", "local_sandbox_public"):
                 upstream_vals.append(sc_pct)
+                family_upstream[fam].append(sc_pct)
             else:
                 recon_vals.append(sc_pct)
-            family_buckets[fam].append(sc_pct)
+                family_recon[fam].append(sc_pct)
 
     gambit_upstream_composite = round(sum(upstream_vals) / len(upstream_vals), 2) if upstream_vals else None
     gambit_recon_composite = round(sum(recon_vals) / len(recon_vals), 2) if recon_vals else None
-    family_scores = {k: round(sum(v) / len(v), 2) for k, v in sorted(family_buckets.items()) if v}
+    family_scores = {k: round(sum(v) / len(v), 2) for k, v in sorted(family_upstream.items()) if v}
+    family_scores_recon = {k: round(sum(v) / len(v), 2) for k, v in sorted(family_recon.items()) if v}
 
     return {
         "schema": SCHEMA_VERSION,
@@ -457,10 +558,11 @@ def aggregate_artifacts(
             "gambit_upstream_count": len(upstream_vals),
             "gambit_reconstructed_count": len(recon_vals),
             "family_scores": family_scores,
+            "family_scores_reconstructed": family_scores_recon,
             "headroom_deterministic_pillars_scored": sum(1 for p in DETERMINISTIC_HEADROOM_PILLARS if p in pillars),
             "headroom_full_pillars_scored": sum(1 for p in FULL_HEADROOM_PILLARS if p in pillars),
-            "dsml_leaks": iq_summary.get("dsml_leaks"),
-            "sample_errors": iq_summary.get("sample_errors"),
+            "dsml_leaks": total_dsml_leaks if saw_leaks else iq_summary.get("dsml_leaks"),
+            "sample_errors": total_sample_errors if saw_errors else iq_summary.get("sample_errors"),
             "humaneval_rush_tps": iq_summary.get("humaneval_rush_tps"),
             "overall_comp_tps": iq_summary.get("overall_comp_tps"),
             "incomplete_v2_reasons": incomplete_v2,
@@ -502,6 +604,7 @@ def main() -> int:
     agg.add_argument("--c1-json", default="")
     agg.add_argument("--concurrency-json", default="")
     agg.add_argument("--tool-audit-json", default="")
+    agg.add_argument("--gambit-dir", default="", help="Optional directory containing openllms-gambit/1.0 JSON receipts")
     agg.add_argument("--out", required=True)
 
     run_p = sub.add_parser("run", help="Run selected Frontier IQ v3 stages and emit unified scorecard")
@@ -514,7 +617,7 @@ def main() -> int:
     run_p.add_argument("--base-revision", default="local")
     run_p.add_argument("--settings", default="default")
     run_p.add_argument("--provider", default="local")
-    run_p.add_argument("--auth-mode", default="api_key")
+    run_p.add_argument("--auth-mode", default="")
     run_p.add_argument("--api-key-env", default="")
     run_p.add_argument("--token-cmd", default="")
     run_p.add_argument("--effort", default="off")
@@ -544,6 +647,17 @@ def main() -> int:
             "concurrency_json": args.concurrency_json,
             "tool_audit_json": args.tool_audit_json,
         }
+        gambit_docs: dict[str, dict[str, Any]] = {}
+        if args.gambit_dir:
+            gdir = Path(args.gambit_dir)
+            if not gdir.is_dir():
+                raise FileNotFoundError(f"gambit-dir not found: {gdir}")
+            for jf in sorted(gdir.glob("*.json")):
+                doc = _read_json(jf)
+                if doc and str(doc.get("schema") or "") == "openllms-gambit/1.0":
+                    sid = str(doc.get("suite") or jf.stem)
+                    gambit_docs[sid] = doc
+                    receipts[sid] = str(jf)
         sc = aggregate_artifacts(
             model=args.model,
             pack=args.pack,
@@ -561,6 +675,7 @@ def main() -> int:
             c1_doc=_read_json(args.c1_json),
             concurrency_doc=_read_json(args.concurrency_json),
             tool_audit_doc=_read_json(args.tool_audit_json),
+            gambit_docs=gambit_docs or None,
             receipt_paths=receipts,
         )
         out_path = Path(args.out)
@@ -592,6 +707,7 @@ def main() -> int:
     ifbench_json = ""
     omniscience_json = ""
     holdout_json = ""
+    screen_json = ""
 
     for st in stages:
         if st in ("iq_v2", "iq_fast", "iq_headroom"):
@@ -652,6 +768,8 @@ def main() -> int:
                     omniscience_json = str(raw_omni)
             elif st == "holdout":
                 holdout_json = str(mb_out / "holdout.json")
+            elif st == "screen":
+                screen_json = str(mb_out / "screen.json")
         else:
             raise ValueError(f"Unknown stage {st!r}")
 
@@ -667,12 +785,14 @@ def main() -> int:
         ifbench_doc=_read_json(ifbench_json),
         omniscience_doc=_read_json(omniscience_json),
         holdout_doc=_read_json(holdout_json),
+        screen_doc=_read_json(screen_json),
         reference_holdout_doc=_read_json(args.reference_holdout_json),
         receipt_paths={
             "iq_json": iq_json,
             "ifbench_json": ifbench_json,
             "omniscience_json": omniscience_json,
             "holdout_json": holdout_json,
+            "screen_json": screen_json,
             "reference_holdout_json": args.reference_holdout_json,
         },
     )

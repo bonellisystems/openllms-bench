@@ -1,9 +1,10 @@
-"""Multi-rig parallel job orchestrator with automatic cluster locking and live progress ingestion."""
+"""Multi-rig parallel job orchestrator with automatic cluster locking, IQ coalescing, and live progress ingestion."""
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -18,7 +19,6 @@ from benchmarks.frontier_scorecard import (
     FULL_HEADROOM_PILLARS,
     aggregate_artifacts,
 )
-from benchmarks.suites import GAMBIT_CATALOG
 from benchmarks.provider_router import (
     default_auth_mode_for,
     is_cli_provider,
@@ -26,12 +26,22 @@ from benchmarks.provider_router import (
     redact_secrets,
     transport_for,
 )
+from benchmarks.suites import GAMBIT_CATALOG
 from dashboard.config import RigRegistry
 from dashboard.state import DashboardStore, utc_now
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = REPO_ROOT / "benchmarks"
 DEFAULT_RUNS_ROOT = REPO_ROOT / "results" / "dashboard" / "runs"
+
+_CLOUD_SECRET_ENV_VARS = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "XAI_API_KEY",
+    "OPENROUTER_API_KEY",
+)
 
 _IQ_INDIVIDUAL: dict[str, tuple[str, str, str, int, str]] = {
     "iq_humaneval": ("HumanEval-164 Rush", "Coding & Terminal", "humaneval_rush", 164, "2"),
@@ -45,26 +55,31 @@ _IQ_INDIVIDUAL: dict[str, tuple[str, str, str, int, str]] = {
     "iq_livebench": ("LiveBench (150)", "General Reasoning", "livebench", 150, "2"),
     "iq_musr": ("MuSR Deductive (150)", "General Reasoning", "musr_murder_mysteries,musr_object_placements,musr_team_allocation", 150, "2"),
 }
+_ALL_IQ_KEYS = list(_IQ_INDIVIDUAL.keys())
+_LEGACY_STAGE_EXPANSION: dict[str, list[str]] = {
+    "iq_v2": _ALL_IQ_KEYS,
+    "iq_fast": ["iq_humaneval", "iq_bfcl", "iq_bbeh", "iq_livebench"],
+    "iq_headroom": ["iq_bbeh", "iq_livebench", "iq_musr"],
+    "benchcad_all": ["benchcad"],
+}
 
+# Strictly 28 atomic, zero-overlap, zero-Docker stages.
 STAGES: dict[str, dict[str, Any]] = {
-    "iq_fast": {"label": "IQ Fast Gate (443)", "script": "iq_standard.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": True, "default_total": 443},
-    "iq_v2": {"label": "Continuity IQ v2 (1,638)", "script": "iq_standard.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": True, "default_total": 1638},
-    "iq_headroom": {"label": "IQ Headroom Slice (530)", "script": "iq_standard.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": True, "default_total": 530},
     **{
         k: {
             "label": lbl, "script": "iq_standard.py", "category": "intel",
             "family": fam, "provenance": "upstream_public", "modality": "text",
             "needs_inspect": True, "default_total": tot, "iq_only": only_arg, "iq_tier": tier_arg,
+            "local_only": False,
         }
         for k, (lbl, fam, only_arg, tot, tier_arg) in _IQ_INDIVIDUAL.items()
     },
-    "quant_screen": {"label": "Paired Screen (64)", "script": "mac_bench.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 64},
-    "quant_holdout": {"label": "Paired Holdout (256)", "script": "mac_bench.py", "category": "intel", "family": "Suites & Quant", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 256},
-    "ifbench_all": {"label": "IFBench (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300},
-    "omniscience_all": {"label": "AA-Omniscience (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300},
-    "benchcad": {"label": "BenchCAD QA (24)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 24},
-    "benchcad_all": {"label": "BenchCAD QA Full (2,400)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 2400},
-    "svg_visual": {"label": "Pelican & SVG Visual Coding (8)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "open_reconstructed", "modality": "text", "needs_inspect": False, "default_total": 8},
+    "quant_screen": {"label": "Paired Screen (64)", "script": "mac_bench.py", "category": "intel", "family": "Quant & General", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 64, "local_only": False},
+    "quant_holdout": {"label": "Paired Holdout (256)", "script": "mac_bench.py", "category": "intel", "family": "Quant & General", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 256, "local_only": False},
+    "ifbench_all": {"label": "IFBench (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300, "local_only": False},
+    "omniscience_all": {"label": "AA-Omniscience (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300, "local_only": False},
+    "benchcad": {"label": "BenchCAD QA (24)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 24, "local_only": False},
+    "svg_visual": {"label": "Pelican & SVG Visual Coding (8)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "open_reconstructed", "modality": "text", "needs_inspect": False, "default_total": 8, "local_only": False},
     **{
         sid: {
             "label": meta["name"],
@@ -79,13 +94,14 @@ STAGES: dict[str, dict[str, Any]] = {
             "aa_counterpart": meta.get("aa_counterpart", ""),
             "requires_hf_token": bool(meta.get("requires_hf_token")),
             "diagnostic_trait": bool(meta.get("diagnostic_trait")),
+            "local_only": False,
         }
         for sid, meta in GAMBIT_CATALOG.items()
     },
-    "c1_5w": {"label": "Solo c=1 5-Workloads", "script": "c1_five_workloads.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 45},
-    "concurrency_slo": {"label": "Concurrency SLO Ladder", "script": "bench_concurrency.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 8},
-    "tool_audit": {"label": "Tool-Calling Audit", "script": "tool_audit.py", "category": "audit", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 7},
-    "standard_prefill": {"label": "Prefill & Quality Bench", "script": "standard_bench.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 9},
+    "c1_5w": {"label": "Solo c=1 5-Workloads", "script": "c1_five_workloads.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 45, "local_only": True},
+    "concurrency_slo": {"label": "Concurrency SLO Ladder", "script": "bench_concurrency.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 8, "local_only": True},
+    "tool_audit": {"label": "Tool-Calling Audit", "script": "tool_audit.py", "category": "audit", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 6, "local_only": True},
+    "standard_prefill": {"label": "Prefill & Quality Bench", "script": "standard_bench.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 9, "local_only": True},
 }
 
 _ALL_GAMBIT_TEXT = [sid for sid, m in GAMBIT_CATALOG.items() if m["modality"] == "text" and not m.get("requires_hf_token")]
@@ -93,52 +109,47 @@ _ALL_GAMBIT_ALL = [sid for sid, m in GAMBIT_CATALOG.items() if not m.get("requir
 
 PRESETS: dict[str, dict[str, Any]] = {
     "full_gambit_all": {
-        "label": "Full Gambit · ALL Zero-Docker (40+)",
-        "description": "Every non-gated zero-Docker benchmark: IQ v2 + Holdout + IFBench + Omniscience + BenchCAD + SVG + all Upstream/Local-Sandbox/Open-RE suites + Speed & Audit",
-        "stages": ["iq_v2", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_ALL, "c1_5w", "concurrency_slo", "tool_audit"],
+        "label": "Full Gambit · ALL Verified Zero-Docker",
+        "description": "All 10 IQ v2 pillars + Holdout + Screen + IFBench + Omniscience + BenchCAD + Pelican SVG + verified upstream/Voxel suites + Speed & Audit",
+        "stages": [*_ALL_IQ_KEYS, "quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_ALL, "c1_5w", "concurrency_slo", "tool_audit"],
     },
     "full_gambit_text": {
-        "label": "Full Gambit · Text Only (Zero-Docker)",
-        "description": "Full Gambit excluding Vision-only MMMU-Pro & VIALS-AA",
-        "stages": ["iq_v2", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_TEXT, "c1_5w", "concurrency_slo", "tool_audit"],
-    },
-    "full_gambit_fast": {
-        "label": "Full Gambit · Fast Sweep (All Families)",
-        "description": "Rapid screening sweep across every single capability family (pair with Fast Mode)",
-        "stages": ["iq_fast", "quant_screen", "ifbench_all", *_ALL_GAMBIT_TEXT, "tool_audit"],
-    },
-    "aa_full_coverage": {
-        "label": "AA Full Taxonomy Coverage (Zero-Docker)",
-        "description": "All Artificial Analysis-mapped Upstream Public + Local-Sandbox + Open-Reconstructed suites",
-        "stages": ["iq_gpqa", "iq_mmlu_pro", "iq_aime", "ifbench_all", "omniscience_all", *_ALL_GAMBIT_ALL],
+        "label": "Full Gambit · Text Only (Cloud & Local)",
+        "description": "All non-vision verified benchmarks (excludes MMMU-Pro, VIALS, and local serving scripts)",
+        "stages": [*_ALL_IQ_KEYS, "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_TEXT],
     },
     "tier1_fast_quant": {
         "label": "Tier 1 · Fast Quant Gate",
-        "description": "IQ Fast (443) + Paired Screen (64) + IFBench (300) + Tool Audit (zero Docker)",
-        "stages": ["iq_fast", "quant_screen", "ifbench_all", "tool_audit"],
+        "description": "IQ Fast (HE, BFCL, BBEH, LiveBench) + Paired Screen (64) + IFBench (300) + Tool Audit",
+        "stages": ["iq_humaneval", "iq_bfcl", "iq_bbeh", "iq_livebench", "quant_screen", "ifbench_all", "tool_audit"],
     },
     "tier2_iq_v2": {
-        "label": "Tier 2 · Continuity IQ v2",
-        "description": "Full 10-pillar IQ v2 (1,638 items) via inspect_ai",
-        "stages": ["iq_v2"],
+        "label": "Tier 2 · Continuity IQ v2 (10 Pillars)",
+        "description": "Full 10-pillar IQ v2 (1,638 items) coalesced into one pipelined inspect_ai run",
+        "stages": list(_ALL_IQ_KEYS),
     },
     "tier3_frontier_v3": {
         "label": "Tier 3 · Full Frontier IQ v3",
-        "description": "IQ v2 (1,638) + Paired Holdout (256) + IFBench (300) + AA-Omniscience (300)",
-        "stages": ["iq_v2", "quant_holdout", "ifbench_all", "omniscience_all"],
+        "description": "All 10 IQ v2 pillars + Paired Holdout (256) + IFBench (300) + AA-Omniscience (300)",
+        "stages": [*_ALL_IQ_KEYS, "quant_holdout", "ifbench_all", "omniscience_all"],
     },
     "headroom_only": {
         "label": "Headroom Anti-Saturation Suite",
         "description": "BBEH + LiveBench + MuSR + Holdout (256) + IFBench (300) + AA-Omniscience (300)",
-        "stages": ["iq_headroom", "quant_holdout", "ifbench_all", "omniscience_all"],
+        "stages": ["iq_bbeh", "iq_livebench", "iq_musr", "quant_holdout", "ifbench_all", "omniscience_all"],
     },
     "quant_paired": {
         "label": "Paired Quant Comparison",
         "description": "Screen (64) + Holdout (256) + IFBench (300) for McNemar A/B pack checks",
         "stages": ["quant_screen", "quant_holdout", "ifbench_all"],
     },
+    "visual_coding": {
+        "label": "Visual Coding Showcase (Pelican + 8 Voxel Worlds)",
+        "description": "Pelican & SVG Visual Coding (8) + Voxel Worlds 3D Showcase (8)",
+        "stages": ["svg_visual", "voxel_worlds_re"],
+    },
     "speed_wave": {
-        "label": "Speed, SLO & Tool Audit",
+        "label": "Speed, SLO & Tool Audit (Local Only)",
         "description": "Solo c=1 5-Workloads + Concurrency SLO Ladder + Tool-Calling Audit",
         "stages": ["c1_5w", "concurrency_slo", "tool_audit"],
     },
@@ -146,11 +157,11 @@ PRESETS: dict[str, dict[str, Any]] = {
 
 
 def resolve_python_for(stage: str) -> str:
-    """Prefer current interpreter; fall back to repo venv if inspect_ai is missing."""
+    """Prefer current interpreter; fall back to repo venv when needed."""
     needs_inspect = bool(STAGES.get(stage, {}).get("needs_inspect"))
-    if not needs_inspect:
+    if needs_inspect and importlib.util.find_spec("inspect_ai") is not None:
         return sys.executable
-    if importlib.util.find_spec("inspect_ai") is not None:
+    if not needs_inspect and importlib.util.find_spec("httpx") is not None and importlib.util.find_spec("pyarrow") is not None:
         return sys.executable
     candidates = (
         REPO_ROOT / ".venv" / "Scripts" / "python.exe",
@@ -165,7 +176,7 @@ def resolve_python_for(stage: str) -> str:
 
 
 class RigLockManager:
-    """Tracks physical node locks (clusters lock all member nodes) and cloud/CLI concurrency caps."""
+    """Tracks physical node locks (clusters lock all member nodes recursively) and cloud/CLI concurrency caps."""
 
     def __init__(self, registry: RigRegistry) -> None:
         self.registry = registry
@@ -174,9 +185,26 @@ class RigLockManager:
         self._target_runs: dict[str, set[str]] = {}
 
     def _required_nodes(self, rig: dict[str, Any]) -> list[str]:
+        by_id = {str(r.get("id")): r for r in self.registry.list_rigs()}
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def _visit(node_id: str) -> None:
+            if node_id in seen:
+                return
+            seen.add(node_id)
+            node = by_id.get(node_id)
+            if node and node.get("kind") == "local_cluster":
+                for m in node.get("members") or []:
+                    _visit(str(m))
+            else:
+                out.append(node_id)
+
         kind = rig.get("kind", "local_rig")
         if kind == "local_cluster":
-            return list(rig.get("members") or [rig["id"]])
+            for m in rig.get("members") or [rig["id"]]:
+                _visit(str(m))
+            return out
         if kind == "local_rig":
             return [rig["id"]]
         return []
@@ -220,6 +248,100 @@ class RigLockManager:
             }
 
 
+def _normalize_stages_and_options(raw_stages: list[str], opts: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    expanded: list[str] = []
+    clean_opts = dict(opts)
+    seen: set[str] = set()
+    for raw in raw_stages:
+        s = str(raw).strip()
+        if not s:
+            continue
+        if s == "iq_fast":
+            clean_opts["_iq_fast_tier"] = True
+        if s == "benchcad_all":
+            clean_opts["_benchcad_all"] = True
+        targets = _LEGACY_STAGE_EXPANSION.get(s, [s])
+        for t in targets:
+            if t not in seen:
+                seen.add(t)
+                expanded.append(t)
+    # If full Tier-2 requested alongside legacy iq_fast, run full Tier 2
+    if all(k in seen for k in _ALL_IQ_KEYS):
+        clean_opts.pop("_iq_fast_tier", None)
+    return expanded, clean_opts
+
+
+def _build_iq_command(
+    stage_key: str,
+    iq_stages: list[str],
+    run_rec: dict[str, Any],
+    rig: dict[str, Any],
+    run_dir: Path,
+    progress_file: Path,
+) -> tuple[list[str], str]:
+    opts = run_rec.get("options") or {}
+    py = resolve_python_for(iq_stages[0])
+    provider = run_rec["provider"]
+    auth_mode = run_rec["auth_mode"]
+    url = str(opts.get("url") or rig.get("base_url") or "")
+    model = run_rec["model"]
+    pack = run_rec["pack"]
+    wave = run_rec.get("wave") or "wave"
+    effort = str(opts.get("effort") or "default")
+    temperature = opts.get("temperature")
+    concurrency = int(opts.get("concurrency") or (2 if is_cli_provider(provider) else 16))
+    api_key_env = str(opts.get("api_key_env") or rig.get("api_key_env") or "")
+    token_cmd = str(opts.get("token_cmd") or rig.get("token_cmd") or "")
+    cli_path = str(opts.get("cli_path") or rig.get("cli_path") or "")
+
+    is_full_t2 = set(_ALL_IQ_KEYS).issubset(set(iq_stages)) and not opts.get("_iq_fast_tier")
+    tier = "fast" if opts.get("_iq_fast_tier") else "2"
+    only_tokens: list[str] = []
+    if not is_full_t2 and not (opts.get("_iq_fast_tier") and set(iq_stages) == {"iq_humaneval", "iq_bfcl", "iq_bbeh", "iq_livebench"}):
+        for st in iq_stages:
+            for tok in _IQ_INDIVIDUAL[st][2].split(","):
+                if tok and tok not in only_tokens:
+                    only_tokens.append(tok)
+
+    out_path = run_dir / f"{stage_key}.json"
+    cmd = [
+        py, str(BENCH_DIR / "iq_standard.py"),
+        "--model", model,
+        "--machine", rig["id"],
+        "--label", f"{wave}-{stage_key}",
+        "--pack", pack,
+        "--engine", str(opts.get("engine") or f"{provider}:{rig['id']}"),
+        "--effort", effort,
+        "--concurrency", str(concurrency),
+        "--tier", tier,
+        "--provider", provider,
+        "--auth-mode", auth_mode,
+        "--log-dir", str(run_dir / f"{stage_key}-logs"),
+        "--progress-file", str(progress_file),
+        "--out", str(out_path),
+    ]
+    can_send_effort = effort not in ("", "default") and (
+        provider == "local"
+        or (provider == "cli-claude" and effort in ("minimal", "low", "medium", "high", "xhigh", "max"))
+        or (not is_cli_provider(provider) and effort not in ("off", "none"))
+    )
+    if can_send_effort:
+        cmd.append("--send-effort")
+    if temperature is not None and temperature != "":
+        cmd.extend(["--temperature", str(temperature)])
+    if url:
+        cmd.extend(["--url", url])
+    if api_key_env:
+        cmd.extend(["--api-key-env", api_key_env])
+    if token_cmd:
+        cmd.extend(["--token-cmd", token_cmd])
+    if cli_path:
+        cmd.extend(["--cli-path", cli_path])
+    if only_tokens:
+        cmd.extend(["--only", ",".join(only_tokens)])
+    return cmd, str(out_path)
+
+
 def build_stage_command(
     stage: str,
     run_rec: dict[str, Any],
@@ -236,62 +358,33 @@ def build_stage_command(
     model = run_rec["model"]
     pack = run_rec["pack"]
     wave = run_rec.get("wave") or "wave"
-    effort = str(opts.get("effort") or ("off" if provider == "local" else "default"))
-    temperature = opts.get("temperature", 0.0)
+    effort = str(opts.get("effort") or "default")
+    temperature = opts.get("temperature")
     concurrency = int(opts.get("concurrency") or (2 if is_cli_provider(provider) else 16))
     api_key_env = str(opts.get("api_key_env") or rig.get("api_key_env") or "")
     token_cmd = str(opts.get("token_cmd") or rig.get("token_cmd") or "")
+    cli_path = str(opts.get("cli_path") or rig.get("cli_path") or "")
 
-    if stage in ("iq_fast", "iq_v2", "iq_headroom") or stage in _IQ_INDIVIDUAL:
-        if stage in _IQ_INDIVIDUAL:
-            tier = _IQ_INDIVIDUAL[stage][4]
-            only_arg = _IQ_INDIVIDUAL[stage][2]
-        else:
-            tier = "fast" if stage == "iq_fast" else "2"
-            only_arg = "bbeh_extra_hard,livebench,musr_murder_mysteries,musr_object_placements,musr_team_allocation" if stage == "iq_headroom" else ""
-        out_path = run_dir / f"{stage}.json"
-        cmd = [
-            py, str(BENCH_DIR / "iq_standard.py"),
-            "--model", model,
-            "--machine", rig["id"],
-            "--label", f"{wave}-{stage}",
-            "--pack", pack,
-            "--engine", str(opts.get("engine") or f"{provider}:{rig['id']}"),
-            "--effort", effort,
-            "--concurrency", str(concurrency),
-            "--tier", tier,
-            "--provider", provider,
-            "--auth-mode", auth_mode,
-            "--log-dir", str(run_dir / f"{stage}-logs"),
-            "--progress-file", str(progress_file),
-            "--out", str(out_path),
-        ]
-        if effort not in ("", "default") and not is_cli_provider(provider):
-            cmd.append("--send-effort")
-        if temperature is not None:
-            cmd.extend(["--temperature", str(temperature)])
-        if url:
-            cmd.extend(["--url", url])
-        if api_key_env:
-            cmd.extend(["--api-key-env", api_key_env])
-        if token_cmd:
-            cmd.extend(["--token-cmd", token_cmd])
-        if only_arg:
-            cmd.extend(["--only", only_arg])
-        return cmd, str(out_path)
+    if stage in _IQ_INDIVIDUAL or stage in ("iq_fast", "iq_v2", "iq_headroom"):
+        iq_list = _LEGACY_STAGE_EXPANSION.get(stage, [stage])
+        return _build_iq_command(stage, iq_list, run_rec, rig, run_dir, progress_file)
 
     if stage in ("quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "benchcad_all", "svg_visual"):
-        suite_map = {
-            "quant_screen": ("screen", "screen.json"),
-            "quant_holdout": ("holdout", "holdout.json"),
-            "ifbench_all": ("ifbench-all", "ifbench-all.json"),
-            "omniscience_all": ("omniscience-all", "omniscience-all.json"),
-            "benchcad": ("benchcad", "benchcad.json"),
-            "benchcad_all": ("benchcad-all", "benchcad-all.json"),
-            "svg_visual": ("svg", "svg.json"),
-        }
-        suite_name, json_name = suite_map[stage]
+        if stage == "benchcad" and opts.get("_benchcad_all"):
+            suite_name, json_name = "benchcad-all", "benchcad-all.json"
+        else:
+            suite_map = {
+                "quant_screen": ("screen", "screen.json"),
+                "quant_holdout": ("holdout", "holdout.json"),
+                "ifbench_all": ("ifbench-all", "ifbench-all.json"),
+                "omniscience_all": ("omniscience-all", "omniscience-all.json"),
+                "benchcad": ("benchcad", "benchcad.json"),
+                "benchcad_all": ("benchcad-all", "benchcad-all.json"),
+                "svg_visual": ("svg", "svg.json"),
+            }
+            suite_name, json_name = suite_map[stage]
         out_dir = run_dir / f"mac_{stage}"
+        temp_val = 0.0 if (temperature is None or temperature == "") else temperature
         cmd = [
             py, str(BENCH_DIR / "mac_bench.py"), "run",
             "--suite", suite_name,
@@ -300,9 +393,9 @@ def build_stage_command(
             "--machine", rig["id"],
             "--engine", str(opts.get("engine") or f"{provider}:{rig['id']}"),
             "--base-revision", str(opts.get("base_revision") or wave),
-            "--settings", str(opts.get("settings") or f"effort={effort},t={temperature}"),
+            "--settings", str(opts.get("settings") or f"effort={effort},t={temp_val}"),
             "--effort", effort,
-            "--temperature", str(temperature if temperature is not None else 0.0),
+            "--temperature", str(temp_val),
             "--concurrency", str(concurrency),
             "--provider", provider,
             "--auth-mode", auth_mode,
@@ -315,6 +408,8 @@ def build_stage_command(
             cmd.extend(["--api-key-env", api_key_env])
         if token_cmd:
             cmd.extend(["--token-cmd", token_cmd])
+        if cli_path:
+            cmd.extend(["--cli-path", cli_path])
         if is_cloud_or_strict_openai(provider):
             cmd.append("--no-template-kwargs")
         return cmd, str(out_dir / json_name)
@@ -329,6 +424,7 @@ def build_stage_command(
             gambit_c = 1
         else:
             gambit_c = min(max(1, concurrency), 16)
+        temp_val = 0.0 if (temperature is None or temperature == "") else temperature
         cmd = [
             py, str(BENCH_DIR / "full_gambit.py"),
             "--suite", stage,
@@ -336,7 +432,7 @@ def build_stage_command(
             "--provider", provider,
             "--auth-mode", auth_mode,
             "--effort", effort,
-            "--temperature", str(temperature if temperature is not None else 0.0),
+            "--temperature", str(temp_val),
             "--concurrency", str(gambit_c),
             "--visuals-dir", str(run_dir / "visuals"),
             "--progress-file", str(progress_file),
@@ -348,10 +444,16 @@ def build_stage_command(
             cmd.extend(["--api-key-env", api_key_env])
         if token_cmd:
             cmd.extend(["--token-cmd", token_cmd])
+        if cli_path:
+            cmd.extend(["--cli-path", cli_path])
         if opts.get("fast_mode"):
             cmd.append("--fast")
         if opts.get("judge_url") and opts.get("judge_model"):
             cmd.extend(["--judge-url", str(opts["judge_url"]), "--judge-model", str(opts["judge_model"])])
+            if opts.get("judge_provider"):
+                cmd.extend(["--judge-provider", str(opts["judge_provider"])])
+            if opts.get("judge_api_key_env"):
+                cmd.extend(["--judge-api-key-env", str(opts["judge_api_key_env"])])
         if is_cloud_or_strict_openai(provider):
             cmd.append("--no-template-kwargs")
         return cmd, str(out_path)
@@ -373,17 +475,19 @@ def build_stage_command(
     if stage == "concurrency_slo":
         out_path = run_dir / "concurrency_slo.json"
         levels = str(opts.get("levels") or "1,2,4,8,16,32,64,128")
+        eff_low = effort.lower()
+        thinking_arg = "off" if eff_low in ("", "default", "off", "none") else eff_low
         cmd = [
             py, str(BENCH_DIR / "bench_concurrency.py"),
             "--backends", url,
             "--model", model,
             "--levels", levels,
-            "--thinking", "off" if effort in ("", "default", "off") else effort,
+            "--thinking", thinking_arg,
             "--progress-file", str(progress_file),
             "--out", str(out_path),
         ]
         if is_cloud_or_strict_openai(provider):
-            cmd.append("--no-template-kwargs")
+            cmd.extend(["--no-template-kwargs", "--no-reasoning-effort"])
         return cmd, str(out_path)
 
     if stage == "tool_audit":
@@ -403,6 +507,8 @@ def build_stage_command(
             cmd.extend(["--no-template-kwargs", "--skip-anthropic"])
         else:
             cmd.append("--thinking-both")
+            if not opts.get("enable_anthropic_audit"):
+                cmd.append("--skip-anthropic")
         return cmd, str(out_path)
 
     if stage == "standard_prefill":
@@ -411,6 +517,7 @@ def build_stage_command(
             py, str(BENCH_DIR / "standard_bench.py"),
             "--url", url,
             "--model", model,
+            "--label", f"{pack}-{wave}",
             "--sections", "2,3,5",
             "--code-sandbox", "local",
             "--no-dashboard",
@@ -435,11 +542,24 @@ def _read_json_safe(path: str | Path) -> dict[str, Any] | None:
 
 
 def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, str]) -> dict[str, Any]:
-    """Aggregate all completed artifacts of a run into a unified Frontier IQ v3 scorecard summary."""
-    iq_path = stage_artifacts.get("iq_v2") or stage_artifacts.get("iq_headroom") or stage_artifacts.get("iq_fast")
+    """Aggregate all completed artifacts (including coalesced & individual iq_* stages) into Frontier IQ v3."""
+    iq_docs: list[dict[str, Any]] = []
+    seen_iq_paths: set[str] = set()
+    for k in ("iq_v2", "iq_subset", "iq_headroom", "iq_fast", *_ALL_IQ_KEYS):
+        p = stage_artifacts.get(k)
+        if p and p not in seen_iq_paths:
+            seen_iq_paths.add(p)
+            doc = _read_json_safe(p)
+            if doc is not None:
+                iq_docs.append(doc)
+
     ifbench_path = stage_artifacts.get("ifbench_all")
     omni_path = stage_artifacts.get("omniscience_judged") or stage_artifacts.get("omniscience_all")
     holdout_path = stage_artifacts.get("quant_holdout")
+    screen_path = stage_artifacts.get("quant_screen")
+    benchcad_path = stage_artifacts.get("benchcad") or stage_artifacts.get("benchcad_all")
+    svg_path = stage_artifacts.get("svg_visual")
+    prefill_path = stage_artifacts.get("standard_prefill")
     c1_path = stage_artifacts.get("c1_5w")
     conc_path = stage_artifacts.get("concurrency_slo")
     ta_path = stage_artifacts.get("tool_audit")
@@ -458,10 +578,14 @@ def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, 
         auth_mode=run_rec["auth_mode"],
         transport=run_rec["transport"],
         is_frontier_baseline=bool(run_rec.get("is_frontier_baseline")),
-        iq_doc=_read_json_safe(iq_path) if iq_path else None,
+        iq_docs=iq_docs or None,
         ifbench_doc=_read_json_safe(ifbench_path) if ifbench_path else None,
         omniscience_doc=_read_json_safe(omni_path) if omni_path else None,
         holdout_doc=_read_json_safe(holdout_path) if holdout_path else None,
+        screen_doc=_read_json_safe(screen_path) if screen_path else None,
+        benchcad_doc=_read_json_safe(benchcad_path) if benchcad_path else None,
+        svg_doc=_read_json_safe(svg_path) if svg_path else None,
+        prefill_doc=_read_json_safe(prefill_path) if prefill_path else None,
         c1_doc=_read_json_safe(c1_path) if c1_path else None,
         concurrency_doc=_read_json_safe(conc_path) if conc_path else None,
         tool_audit_doc=_read_json_safe(ta_path) if ta_path else None,
@@ -482,7 +606,10 @@ def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, 
 def _terminate_proc(proc: subprocess.Popen[str]) -> None:
     try:
         if os.name == "nt":
-            proc.terminate()
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5, check=False)
+            except Exception:
+                proc.terminate()
             try:
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
@@ -529,6 +656,7 @@ class Orchestrator:
         self._workers: dict[str, threading.Thread] = {}
         self._subscribers: list[Callable[[dict[str, Any]], None]] = []
         self.store.reconcile_orphaned_runs()
+        self.dispatch_pending()
 
     def subscribe(self, cb: Callable[[dict[str, Any]], None]) -> None:
         with self._state_lock:
@@ -550,35 +678,37 @@ class Orchestrator:
             except Exception:
                 pass
 
-    def submit_run(self, spec: dict[str, Any]) -> dict[str, Any]:
+    def _validate_run_spec(self, spec: dict[str, Any]) -> tuple[dict[str, Any], list[str], dict[str, Any], str, str, str]:
         rig_id = str(spec.get("rig_id") or "").strip()
         rig = self.registry.get_rig(rig_id)
         if not rig:
             raise ValueError(f"Unknown rig_id {rig_id!r}")
         model = str(spec.get("model") or rig.get("default_model") or "").strip()
         if not model:
-            raise ValueError("model is required")
+            raise ValueError(f"model is required for rig {rig_id!r}")
         preset = str(spec.get("preset") or "")
         raw_stages = spec.get("stages")
         if raw_stages:
-            stages = [str(s) for s in raw_stages]
+            stages_in = [str(s) for s in raw_stages]
         elif preset in PRESETS:
-            stages = list(PRESETS[preset]["stages"])
+            stages_in = list(PRESETS[preset]["stages"])
         else:
             raise ValueError("Provide either a valid 'preset' or non-empty 'stages' list")
+        opts = dict(spec.get("options") or {})
+        stages, opts = _normalize_stages_and_options(stages_in, opts)
+        if not stages:
+            raise ValueError("No stages selected")
         unknown = [s for s in stages if s not in STAGES]
         if unknown:
             raise ValueError(f"Unknown stage(s): {unknown}")
 
         provider = str(spec.get("provider") or rig.get("provider") or "local")
+        if is_cli_provider(provider) or (rig.get("kind") == "cloud_api" and not (opts.get("url") or rig.get("base_url"))):
+            bad_local = [s for s in stages if STAGES[s].get("local_only")]
+            if bad_local:
+                raise ValueError(f"Stage(s) {bad_local} require a local HTTP /v1 server and cannot run on {rig_id!r} ({provider})")
+
         auth_mode = str(spec.get("auth_mode") or rig.get("auth_mode") or default_auth_mode_for(provider))
-        transport = transport_for(provider, auth_mode)
-        run_id = f"run-{uuid.uuid4().hex[:10]}"
-        run_dir = self.runs_root / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        pack = str(spec.get("pack") or model).strip()
-        wave = str(spec.get("wave") or "").strip()
-        opts = dict(spec.get("options") or {})
         if rig.get("base_url") and not opts.get("url"):
             opts["url"] = rig["base_url"]
         if rig.get("api_key_env") and not opts.get("api_key_env"):
@@ -587,18 +717,35 @@ class Orchestrator:
             opts["token_cmd"] = rig["token_cmd"]
         if rig.get("cli_path") and not opts.get("cli_path"):
             opts["cli_path"] = rig["cli_path"]
+        return rig, stages, opts, model, provider, auth_mode
 
+    def _create_run_record(
+        self,
+        spec: dict[str, Any],
+        rig: dict[str, Any],
+        stages: list[str],
+        opts: dict[str, Any],
+        model: str,
+        provider: str,
+        auth_mode: str,
+    ) -> dict[str, Any]:
+        transport = transport_for(provider, auth_mode)
+        run_id = f"run-{uuid.uuid4().hex[:10]}"
+        run_dir = self.runs_root / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        pack = str(spec.get("pack") or model).strip()
+        wave = str(spec.get("wave") or "").strip()
         rec = self.store.create_run(
             {
                 "id": run_id,
-                "rig_id": rig_id,
+                "rig_id": rig["id"],
                 "provider": provider,
                 "auth_mode": auth_mode,
                 "transport": transport,
                 "model": model,
                 "pack": pack,
                 "wave": wave,
-                "preset": preset,
+                "preset": str(spec.get("preset") or ""),
                 "stages": stages,
                 "status": "queued",
                 "is_frontier_baseline": bool(spec.get("is_frontier_baseline")),
@@ -606,15 +753,21 @@ class Orchestrator:
                 "run_dir": str(run_dir),
             }
         )
-        self._broadcast("run_queued", {"rig_id": rig_id, "model": model, "pack": pack, "stages": stages}, run_id=run_id)
+        self._broadcast("run_queued", {"rig_id": rig["id"], "model": model, "pack": pack, "stages": stages}, run_id=run_id)
+        return rec
+
+    def submit_run(self, spec: dict[str, Any]) -> dict[str, Any]:
+        rig, stages, opts, model, provider, auth_mode = self._validate_run_spec(spec)
+        rec = self._create_run_record(spec, rig, stages, opts, model, provider, auth_mode)
         self.dispatch_pending()
-        return self.store.get_run(run_id) or rec
+        return self.store.get_run(rec["id"]) or rec
 
     def submit_batch(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         rig_ids = spec.get("rig_ids")
         if not rig_ids:
             return [self.submit_run(spec)]
-        created: list[dict[str, Any]] = []
+        # Validate ALL rig specs atomically before creating or dispatching ANY run!
+        validated: list[tuple[dict[str, Any], dict[str, Any], list[str], dict[str, Any], str, str, str]] = []
         for rid in rig_ids:
             sub = dict(spec)
             sub.pop("rig_ids", None)
@@ -622,13 +775,15 @@ class Orchestrator:
             models_map = spec.get("models_by_rig") or {}
             if isinstance(models_map, dict) and models_map.get(rid):
                 sub["model"] = models_map[rid]
-            created.append(self.submit_run(sub))
-        return created
+            rig, stages, opts, model, provider, auth_mode = self._validate_run_spec(sub)
+            validated.append((sub, rig, stages, opts, model, provider, auth_mode))
+        created = [self._create_run_record(*item) for item in validated]
+        self.dispatch_pending()
+        return [self.store.get_run(r["id"]) or r for r in created]
 
     def dispatch_pending(self) -> list[str]:
         dispatched: list[str] = []
         queued = self.store.list_runs(status="queued", limit=100)
-        # FIFO order (list_runs returns newest first)
         for rec in reversed(queued):
             rid = rec["rig_id"]
             rig = self.registry.get_rig(rid)
@@ -668,19 +823,36 @@ class Orchestrator:
             return self.store.get_run(run_id)
         return rec
 
-    def _run_subprocess_stage(
+    def _build_child_env(self, rec: dict[str, Any], rig: dict[str, Any], *, override_env_name: str = "") -> dict[str, str]:
+        child_env = os.environ.copy()
+        provider = rec["provider"]
+        if provider in ("local", "openai-compat"):
+            # Scrub unrelated cloud provider keys so local LAN rigs never inherit real API secrets!
+            for secret_var in _CLOUD_SECRET_ENV_VARS:
+                if secret_var != override_env_name:
+                    child_env.pop(secret_var, None)
+            env_name = override_env_name or str((rec.get("options") or {}).get("api_key_env") or rig.get("api_key_env") or "")
+            tok = os.environ.get(env_name, "") if env_name else ""
+            if tok:
+                child_env["OPENLLMS_API_KEY"] = tok
+            else:
+                child_env.pop("OPENLLMS_API_KEY", None)
+        return child_env
+
+    def _run_subprocess_cmd(
         self,
-        stage: str,
+        cmd: list[str],
+        artifact_path: str,
         rec: dict[str, Any],
         rig: dict[str, Any],
-        run_dir: Path,
+        log_path: Path,
         progress_file: Path,
         cancel_ev: threading.Event,
         on_event: Callable[[dict[str, Any]], None],
+        *,
+        stage_label: str,
+        override_env_name: str = "",
     ) -> tuple[int, str, str]:
-        cmd, artifact_path = build_stage_command(stage, rec, rig, run_dir, progress_file)
-        log_path = run_dir / f"{stage}.log"
-        # Record sanitized command header in log
         with log_path.open("a", encoding="utf-8") as log_fh:
             log_fh.write(f"$ {redact_secrets(' '.join(cmd))}\n")
             log_fh.flush()
@@ -689,15 +861,8 @@ class Orchestrator:
                 "stdout": log_fh,
                 "stderr": subprocess.STDOUT,
                 "text": True,
+                "env": self._build_child_env(rec, rig, override_env_name=override_env_name),
             }
-            if rec["provider"] in ("local", "openai-compat"):
-                env_name = str((rec.get("options") or {}).get("api_key_env") or rig.get("api_key_env") or "")
-                tok = os.environ.get(env_name, "") if env_name else ""
-                if tok:
-                    child_env = os.environ.copy()
-                    child_env["OPENLLMS_API_KEY"] = tok
-                    child_env["OPENAI_API_KEY"] = tok
-                    popen_kwargs["env"] = child_env
             if os.name != "nt":
                 popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(cmd, **popen_kwargs)
@@ -714,54 +879,95 @@ class Orchestrator:
                     time.sleep(0.4)
                 offset = self._drain_progress_file(progress_file, offset, on_event)
                 rc = proc.returncode or 0
-                if rc == 0 and stage == "omniscience_all":
-                    opts = rec.get("options") or {}
-                    if opts.get("judge_model") and (opts.get("judge_url") or opts.get("judge_provider", "local") != "local"):
-                        judged_dir = run_dir / "mac_omniscience_judged"
-                        jcmd = [
-                            resolve_python_for(stage),
-                            str(BENCH_DIR / "mac_bench.py"),
-                            "judge",
-                            artifact_path,
-                            "--judge-model", str(opts["judge_model"]),
-                            "--judge-revision", str(opts.get("judge_revision") or "v1"),
-                            "--provider", str(opts.get("judge_provider") or "local"),
-                            "--out", str(judged_dir),
-                        ]
-                        if opts.get("judge_url"):
-                            jcmd.extend(["--url", str(opts["judge_url"])])
-                        if opts.get("judge_api_key_env"):
-                            jcmd.extend(["--api-key-env", str(opts["judge_api_key_env"])])
-                        jproc = subprocess.Popen(jcmd, cwd=str(REPO_ROOT), stdout=log_fh, stderr=subprocess.STDOUT, text=True)
-                        jrc = jproc.wait()
-                        if jrc == 0 and (judged_dir / "omniscience-all.json").is_file():
-                            artifact_path = str(judged_dir / "omniscience-all.json")
-                err_msg = "" if rc == 0 else f"Stage {stage} exited with code {rc}"
-                return rc, artifact_path, err_msg
+                return rc, artifact_path, ("" if rc == 0 else f"Stage {stage_label} exited with code {rc}")
             finally:
                 with self._state_lock:
                     self._active_procs.pop(rec["id"], None)
+
+    def _run_subprocess_stage(
+        self,
+        stage: str,
+        rec: dict[str, Any],
+        rig: dict[str, Any],
+        run_dir: Path,
+        progress_file: Path,
+        cancel_ev: threading.Event,
+        on_event: Callable[[dict[str, Any]], None],
+    ) -> tuple[int, str, str]:
+        cmd, artifact_path = build_stage_command(stage, rec, rig, run_dir, progress_file)
+        rc, art_path, err_msg = self._run_subprocess_cmd(
+            cmd, artifact_path, rec, rig, run_dir / f"{stage}.log", progress_file, cancel_ev, on_event, stage_label=stage
+        )
+        if rc == 0 and stage == "omniscience_all":
+            opts = rec.get("options") or {}
+            if opts.get("judge_model") and (opts.get("judge_url") or opts.get("judge_provider", "local") != "local"):
+                judged_dir = run_dir / "mac_omniscience_judged"
+                j_env = str(opts.get("judge_api_key_env") or "")
+                jcmd = [
+                    resolve_python_for(stage),
+                    str(BENCH_DIR / "mac_bench.py"),
+                    "judge",
+                    art_path,
+                    "--judge-model", str(opts["judge_model"]),
+                    "--judge-revision", str(opts.get("judge_revision") or "v1"),
+                    "--provider", str(opts.get("judge_provider") or "local"),
+                    "--out", str(judged_dir),
+                ]
+                if opts.get("judge_url"):
+                    jcmd.extend(["--url", str(opts["judge_url"])])
+                if j_env:
+                    jcmd.extend(["--api-key-env", j_env])
+                jrc, _, jerr = self._run_subprocess_cmd(
+                    jcmd,
+                    str(judged_dir / "omniscience-all.json"),
+                    rec,
+                    rig,
+                    run_dir / "omniscience_judge.log",
+                    progress_file,
+                    cancel_ev,
+                    on_event,
+                    stage_label="omniscience_judge",
+                    override_env_name=j_env,
+                )
+                if jrc != 0:
+                    return jrc, art_path, jerr or f"Judge exited {jrc}"
+                if (judged_dir / "omniscience-all.json").is_file():
+                    art_path = str(judged_dir / "omniscience-all.json")
+        return rc, art_path, err_msg
 
     @staticmethod
     def _drain_progress_file(path: Path, offset: int, on_event: Callable[[dict[str, Any]], None]) -> int:
         if not path.is_file():
             return offset
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
+            with path.open("rb") as fh:
                 fh.seek(offset)
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                        if isinstance(ev, dict):
-                            on_event(ev)
-                    except ValueError:
-                        pass
-                return fh.tell()
+                data = fh.read()
+            if not data:
+                return offset
+            last_nl = data.rfind(b"\n")
+            if last_nl == -1:
+                return offset
+            complete = data[: last_nl + 1].decode("utf-8", errors="replace")
+            for line in complete.splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    ev = json.loads(s)
+                    if isinstance(ev, dict):
+                        on_event(ev)
+                except ValueError:
+                    pass
+            return offset + last_nl + 1
         except OSError:
             return offset
+
+    def _stage_expected_total(self, stage: str, opts: dict[str, Any]) -> int:
+        meta = STAGES.get(stage) or {}
+        if opts.get("fast_mode") and meta.get("fast_total"):
+            return int(meta["fast_total"])
+        return int(meta.get("default_total") or 0)
 
     def _run_worker(self, run_id: str, rig: dict[str, Any], cancel_ev: threading.Event) -> None:
         stage_artifacts: dict[str, str] = {}
@@ -771,29 +977,70 @@ class Orchestrator:
             rec = self.store.get_run(run_id)
             if not rec:
                 return
+            opts = rec.get("options") or {}
             run_dir = Path(rec["run_dir"])
             run_dir.mkdir(parents=True, exist_ok=True)
             progress_file = run_dir / "progress.jsonl"
             executor = self._stage_executor or self._run_subprocess_stage
             self._broadcast("run_started", {"rig_id": rig["id"], "model": rec["model"]}, run_id=run_id)
 
+            iq_stages_in_run = [s for s in rec["stages"] if s in _IQ_INDIVIDUAL]
+            iq_coalesced_done = False
+
             for stage in rec["stages"]:
                 if cancel_ev.is_set():
                     final_status = "cancelled"
                     final_error = "Cancelled by user"
                     break
-                default_total = int(STAGES.get(stage, {}).get("default_total") or 0)
+
+                # Coalesce 2+ individual iq_* stages into ONE pipelined iq_standard.py call.
+                if self._stage_executor is None and stage in _IQ_INDIVIDUAL and len(iq_stages_in_run) >= 2:
+                    if iq_coalesced_done:
+                        continue
+                    iq_coalesced_done = True
+                    group_key = "iq_v2" if set(_ALL_IQ_KEYS).issubset(set(iq_stages_in_run)) else "iq_subset"
+                    total_group = sum(self._stage_expected_total(s, opts) for s in iq_stages_in_run)
+                    for st in iq_stages_in_run:
+                        self.store.upsert_stage(run_id, st, status="running", total=self._stage_expected_total(st, opts), message=f"Running in coalesced {group_key}")
+                    cmd, art_path = _build_iq_command(group_key, iq_stages_in_run, rec, rig, run_dir, progress_file)
+
+                    def _on_iq_ev(ev: dict[str, Any], _gk: str = group_key) -> None:
+                        self._broadcast("stage_progress", {**ev, "stage": _gk}, run_id=run_id, stage=_gk)
+
+                    rc, art_path, err = self._run_subprocess_cmd(
+                        cmd, art_path, rec, rig, run_dir / f"{group_key}.log", progress_file, cancel_ev, _on_iq_ev, stage_label=group_key
+                    )
+                    if cancel_ev.is_set() or rc == -1:
+                        for st in iq_stages_in_run:
+                            self.store.upsert_stage(run_id, st, status="cancelled", message="Cancelled")
+                        final_status = "cancelled"
+                        final_error = "Cancelled by user"
+                        break
+                    if rc != 0:
+                        for st in iq_stages_in_run:
+                            self.store.upsert_stage(run_id, st, status="failed", errors=1, message=redact_secrets(err), artifact_path=art_path)
+                        final_status = "failed"
+                        final_error = redact_secrets(err)
+                        break
+                    stage_artifacts[group_key] = art_path
+                    for st in iq_stages_in_run:
+                        tot_st = self._stage_expected_total(st, opts)
+                        self.store.upsert_stage(run_id, st, status="done", completed=tot_st, total=tot_st, artifact_path=art_path, message="Completed")
+                        self._broadcast("stage_done", {"stage": st, "status": "done", "artifact_path": art_path, "total": tot_st, "completed": tot_st}, run_id=run_id, stage=st)
+                    continue
+
+                default_total = self._stage_expected_total(stage, opts)
                 self.store.upsert_stage(run_id, stage, status="running", total=default_total, message="Starting")
                 self._broadcast("stage_progress", {"stage": stage, "status": "running", "completed": 0, "total": default_total}, run_id=run_id, stage=stage)
 
-                def _on_ev(ev: dict[str, Any], st: str = stage) -> None:
+                def _on_ev(ev: dict[str, Any], st: str = stage, dtot: int = default_total) -> None:
                     self.store.upsert_stage(
                         run_id,
                         st,
                         status=str(ev.get("status") or "running"),
                         pillar=str(ev.get("pillar") or ""),
                         completed=int(ev.get("completed") or 0),
-                        total=int(ev.get("total") or default_total),
+                        total=int(ev.get("total") or dtot),
                         score_pct=ev.get("score_pct"),
                         tps=ev.get("tps"),
                         leaks=int(ev.get("leaks") or 0),
@@ -815,7 +1062,7 @@ class Orchestrator:
                     break
                 stage_artifacts[stage] = art_path
                 cur_row = next((s for s in (self.store.get_run(run_id) or {}).get("stage_progress", []) if s["stage"] == stage), {})
-                tot = max(int(cur_row.get("total") or 0), default_total)
+                tot = int(cur_row.get("total") or default_total)
                 self.store.upsert_stage(
                     run_id,
                     stage,
@@ -825,9 +1072,8 @@ class Orchestrator:
                     artifact_path=art_path,
                     message="Completed",
                 )
-                self._broadcast("stage_done", {"stage": stage, "status": "done", "artifact_path": art_path}, run_id=run_id, stage=stage)
+                self._broadcast("stage_done", {"stage": stage, "status": "done", "artifact_path": art_path, "completed": tot, "total": tot}, run_id=run_id, stage=stage)
 
-            # Aggregate whatever verified artifacts exist
             rec_now = self.store.get_run(run_id)
             if rec_now and stage_artifacts:
                 summary = summarize_run_artifacts(rec_now, stage_artifacts)
@@ -940,9 +1186,13 @@ class Orchestrator:
         rec = self.store.get_run(run_id)
         if not rec:
             raise FileNotFoundError(f"Unknown run {run_id!r}")
-        run_dir = Path(rec["run_dir"])
+        run_dir = Path(rec["run_dir"]).resolve()
         if stage:
-            log_file = run_dir / f"{stage}.log"
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", stage) or ".." in stage:
+                raise ValueError(f"Invalid log stage name: {stage!r}")
+            log_file = (run_dir / f"{stage}.log").resolve()
+            if not log_file.is_relative_to(run_dir):
+                raise ValueError(f"Log path outside run directory: {stage!r}")
             files = [log_file] if log_file.is_file() else []
         else:
             files = sorted(run_dir.glob("*.log"))
@@ -1010,6 +1260,7 @@ def build_leaderboard(store: DashboardStore) -> list[dict[str, Any]]:
             x["headroom_v3"] if x["headroom_v3"] is not None else -1.0,
             x["headroom_det_5p"] if x["headroom_det_5p"] is not None else -1.0,
             x["continuity_v2"] if x["continuity_v2"] is not None else -1.0,
+            x["gambit_upstream"] if x["gambit_upstream"] is not None else -1.0,
         ),
         reverse=True,
     )

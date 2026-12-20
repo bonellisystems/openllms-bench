@@ -94,16 +94,21 @@ def request_options(args):
     payload = {"temperature": args.temperature, "top_p": args.top_p,
                "max_tokens": args.max_tokens, "stream": False}
     if args.effort != "default":
-        payload["reasoning_effort"] = "none" if args.effort == "off" else args.effort
-        if not getattr(args, "no_template_kwargs", False):
+        no_tk = bool(getattr(args, "no_template_kwargs", False))
+        if not (no_tk and args.effort == "off"):
+            payload["reasoning_effort"] = "none" if args.effort == "off" else args.effort
+        if not no_tk:
             payload["chat_template_kwargs"] = {"enable_thinking": args.effort != "off"}
     return payload
 
 
 async def run(items, args, *, classify=outcome, on_progress=None):
     payload = request_options(args)
-    base = args.url.rstrip("/")
-    url = base + ("" if base.endswith("/v1") else "/v1") + "/chat/completions"
+    try:
+        from provider_router import normalize_v1_url
+    except ImportError:
+        from benchmarks.provider_router import normalize_v1_url
+    url = normalize_v1_url(args.url) + "/chat/completions"
     config = {"base_revision": args.base_revision, "engine": args.engine, "machine": args.machine,
               "settings": args.settings, "concurrency": args.concurrency, "timeout_s": args.timeout,
               "request": payload}

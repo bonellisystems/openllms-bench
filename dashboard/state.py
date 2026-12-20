@@ -1,6 +1,7 @@
 """Thread-safe SQLite WAL state store for OpenLLMs Dashboard runs, stages, and live events."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import sqlite3
@@ -17,6 +18,21 @@ def utc_now() -> str:
 def pid_is_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(int(pid), 0)
         return True
@@ -280,14 +296,26 @@ class DashboardStore:
                     "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
-            out: list[dict[str, Any]] = []
-            for row in rows:
-                st_rows = self._conn.execute(
-                    "SELECT * FROM stage_runs WHERE run_id = ? ORDER BY rowid ASC",
-                    (row["id"],),
-                ).fetchall()
-                out.append(self._row_to_run(row, [dict(s) for s in st_rows]))
-            return out
+            if not rows:
+                return []
+            ids = [row["id"] for row in rows]
+            placeholders = ",".join("?" for _ in ids)
+            st_all = self._conn.execute(
+                f"SELECT * FROM stage_runs WHERE run_id IN ({placeholders}) ORDER BY rowid ASC",
+                ids,
+            ).fetchall()
+            by_run: dict[str, list[dict[str, Any]]] = {rid: [] for rid in ids}
+            for s in st_all:
+                by_run.setdefault(s["run_id"], []).append(dict(s))
+            return [self._row_to_run(row, by_run.get(row["id"], [])) for row in rows]
+
+    def list_frontier_runs(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs WHERE is_frontier_baseline = 1 ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._row_to_run(row, []) for row in rows]
 
     def append_event(self, kind: str, payload: dict[str, Any], *, run_id: str | None = None, stage: str = "") -> int:
         now = utc_now()
@@ -296,8 +324,14 @@ class DashboardStore:
                 "INSERT INTO events (run_id, stage, kind, payload_json, ts) VALUES (?, ?, ?, ?, ?)",
                 (run_id, stage, kind, json.dumps(payload), now),
             )
+            rowid = int(cur.lastrowid or 0)
+            if rowid % 500 == 0:
+                self._conn.execute(
+                    "DELETE FROM events WHERE id <= ?",
+                    (max(0, rowid - 5000),),
+                )
             self._conn.commit()
-            return int(cur.lastrowid or 0)
+            return rowid
 
     def list_events_since(self, last_id: int = 0, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
@@ -318,24 +352,23 @@ class DashboardStore:
             ]
 
     def reconcile_orphaned_runs(self) -> list[str]:
-        """Mark running/scoring runs whose PID is gone as failed after a controller restart."""
+        """Mark all prior running/scoring rows as failed on controller restart (no lockless ghost runs)."""
         now = utc_now()
         recovered: list[str] = []
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, pid FROM runs WHERE status IN ('running', 'scoring')"
+                "SELECT id FROM runs WHERE status IN ('running', 'scoring')"
             ).fetchall()
             for r in rows:
-                if not pid_is_alive(r["pid"]):
-                    self._conn.execute(
-                        "UPDATE runs SET status = 'failed', pid = NULL, error = 'Controller restarted while process was not alive', finished_at = ?, updated_at = ? WHERE id = ?",
-                        (now, now, r["id"]),
-                    )
-                    self._conn.execute(
-                        "UPDATE stage_runs SET status = 'failed', message = 'Orphaned after restart', updated_at = ? WHERE run_id = ? AND status IN ('running', 'scoring')",
-                        (now, r["id"]),
-                    )
-                    recovered.append(str(r["id"]))
+                self._conn.execute(
+                    "UPDATE runs SET status = 'failed', pid = NULL, error = 'Controller restarted while job was in flight', finished_at = ?, updated_at = ? WHERE id = ?",
+                    (now, now, r["id"]),
+                )
+                self._conn.execute(
+                    "UPDATE stage_runs SET status = 'failed', message = 'Orphaned after restart', updated_at = ? WHERE run_id = ? AND status IN ('running', 'scoring')",
+                    (now, r["id"]),
+                )
+                recovered.append(str(r["id"]))
             if recovered:
                 self._conn.commit()
         return recovered

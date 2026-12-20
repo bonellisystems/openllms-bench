@@ -58,7 +58,7 @@ DEFAULT_API_KEY_ENVS: dict[str, tuple[str, ...]] = {
     "xai": ("XAI_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
     "openai-compat": ("OPENLLMS_API_KEY", "OPENAI_API_KEY"),
-    "local": ("OPENLLMS_API_KEY", "OPENAI_API_KEY"),
+    "local": ("OPENLLMS_API_KEY",),
 }
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -69,6 +69,10 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bxai-[A-Za-z0-9_\-]{12,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
     re.compile(r"\bya29\.[0-9A-Za-z_\-.]{16,}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bghp_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
 )
 
 
@@ -124,13 +128,15 @@ def normalize_v1_url(url: str) -> str:
             break
     if not u:
         return ""
-    if u.endswith("/v1") or u.endswith("/v1beta/openai"):
+    if u.endswith("/v1") or u.endswith("/v1beta/openai") or u.endswith("/endpoints/openapi"):
         return u
     return u + "/v1"
 
 
 def _fetch_token_via_cmd(token_cmd: str, timeout_s: int = 20) -> str:
     argv = shlex.split(token_cmd, posix=(os.name != "nt"))
+    if os.name == "nt":
+        argv = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t for t in argv]
     if not argv:
         raise ValueError("Empty --token-cmd")
     proc = subprocess.run(
@@ -263,7 +269,13 @@ def resolve_api_key(
     if is_cli_provider(p):
         return api_key or "cli-bridge"
     if am == "none":
-        return api_key or os.environ.get(api_key_env, "") if api_key_env else (api_key or "local")
+        if api_key_env:
+            env_val = os.environ.get(api_key_env, "").strip()
+            if env_val:
+                return env_val
+        if api_key and api_key != "local":
+            return api_key
+        return os.environ.get("OPENLLMS_API_KEY", "").strip() or "local"
     if api_key and api_key not in ("", "local"):
         return api_key
     if am == "oauth_adc":
@@ -457,7 +469,7 @@ def resolve_inspect_target(
         if token_cmd:
             key = _fetch_token_via_cmd(token_cmd)
         return {
-            "model_spec": f"vertexai/{model}",
+            "model_spec": f"google/vertex/{model}",
             "base_url": normalize_v1_url(url) if url else "",
             "api_key": key,
             "transport": "oauth-adc",
@@ -518,7 +530,7 @@ def apply_inspect_env(provider: str, target: dict[str, Any]) -> None:
         os.environ["OPENAI_API_KEY"] = key
     elif provider == "anthropic" and key:
         os.environ["ANTHROPIC_API_KEY"] = key
-    elif provider == "google" and key and not spec.startswith("vertexai/"):
+    elif provider == "google" and key and not spec.startswith("google/vertex/"):
         os.environ["GEMINI_API_KEY"] = key
         os.environ["GOOGLE_API_KEY"] = key
     elif provider == "openrouter" and key:

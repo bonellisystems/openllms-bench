@@ -685,7 +685,7 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--label", default="")
     ap.add_argument("--thinking-both", action="store_true", help="Run A+D with both enable_thinking=false and enable_thinking=true")
-    ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""), help="Optional Bearer API key")
+    ap.add_argument("--api-key", default=os.environ.get("OPENLLMS_API_KEY", ""), help="Optional Bearer API key")
     ap.add_argument("--skip-anthropic", action="store_true", help="Skip Anthropic /v1/messages test on OpenAI-only servers")
     ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
     ap.add_argument("--think-max-tokens", type=int, default=2048, help="Minimum max_tokens when enable_thinking=true (default: 2048)")

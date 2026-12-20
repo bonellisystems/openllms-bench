@@ -231,6 +231,73 @@ class TestDashboardAndOrchestrator(unittest.TestCase):
                     self.assertEqual(health_map["spark-2"]["status"], "cluster_member")
                     self.assertIn("spark-4x", health_map["spark-2"]["detail"])
 
+    def test_security_csrf_content_type_logs_pid_batch_and_coalescing(self) -> None:
+        import os
+        from dashboard.orchestrator import _build_iq_command, build_stage_command
+        from dashboard.state import pid_is_alive
+
+        self.assertTrue(pid_is_alive(os.getpid()))
+        self.assertFalse(pid_is_alive(99999999))
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            with DashboardServerHandle(
+                rigs_path=tmp / "rigs.json",
+                dotenv_path=tmp / ".env",
+                db_path=tmp / "state.db",
+                runs_root=tmp / "runs",
+                stage_executor=lambda *a: (0, "", ""),
+            ) as base_url, httpx.Client(base_url=base_url, trust_env=False, timeout=10.0) as client:
+                # CSRF cross-origin rejected (403)
+                r_csrf = client.post(
+                    "/api/rigs",
+                    headers={"Origin": "https://evil.example", "Content-Type": "application/json"},
+                    json={"id": "x"},
+                )
+                self.assertEqual(r_csrf.status_code, 403)
+
+                # Non-JSON Content-Type rejected (415)
+                r_ct = client.post(
+                    "/api/rigs",
+                    headers={"Content-Type": "text/plain"},
+                    content='{"id":"x"}',
+                )
+                self.assertEqual(r_ct.status_code, 415)
+
+                # Local-only stage rejected on cli-claude
+                r_cli_bad = client.post("/api/runs", json={
+                    "rig_id": "cli-claude", "model": "opus", "pack": "p", "stages": ["c1_5w"],
+                })
+                self.assertEqual(r_cli_bad.status_code, 400)
+
+                # Atomic submit_batch rejects entire batch if one rig is incompatible
+                r_batch_bad = client.post("/api/runs", json={
+                    "rig_ids": ["spark-1", "cli-claude"], "model": "m", "pack": "p", "stages": ["concurrency_slo"],
+                })
+                self.assertEqual(r_batch_bad.status_code, 400)
+                self.assertEqual(client.get("/api/runs").json()["runs"], [])
+
+                # Create a valid run and verify read_logs path traversal -> 400
+                r_ok = client.post("/api/runs", json={
+                    "rig_id": "spark-1", "model": "m", "pack": "p", "stages": ["ifbench_all"],
+                })
+                self.assertEqual(r_ok.status_code, 200)
+                run_id = r_ok.json()["run"]["id"]
+                self.assertEqual(client.get(f"/api/runs/{run_id}/logs?stage=..%2Fsecret").status_code, 400)
+
+            # Verify IQ coalescing command & standard_prefill --label
+            rd = tmp / "cmd"
+            rd.mkdir()
+            pf = rd / "progress.jsonl"
+            rig = {"id": "spark-1", "base_url": "http://127.0.0.1:8888/v1"}
+            rec = {"model": "m", "pack": "Q8", "wave": "w9", "provider": "local", "auth_mode": "none", "options": {"effort": "low", "temperature": 0.0}}
+            iq_cmd, _ = _build_iq_command("iq_subset", ["iq_bbeh", "iq_livebench"], rec, rig, rd, pf)
+            self.assertIn("--only", iq_cmd)
+            self.assertEqual(iq_cmd[iq_cmd.index("--only") + 1], "bbeh_extra_hard,livebench")
+            pf_cmd, _ = build_stage_command("standard_prefill", rec, rig, rd, pf)
+            self.assertIn("--label", pf_cmd)
+            self.assertEqual(pf_cmd[pf_cmd.index("--label") + 1], "Q8-w9")
+
 
 if __name__ == "__main__":
     unittest.main()

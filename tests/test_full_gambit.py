@@ -1,9 +1,8 @@
-"""Offline tests for the zero-Docker Full Gambit 28-suite expansion, scorecard v3.1, and Dashboard registry."""
+"""Offline tests for the clean 8-suite zero-Docker Full Gambit, graders, scorecard v3.1, and 28-stage Dashboard."""
 from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import sys
 import tempfile
 import time
@@ -20,51 +19,66 @@ if str(ROOT) not in sys.path:
 from benchmarks.cli_provider_bridge import build_cli_command
 from benchmarks.frontier_scorecard import aggregate_artifacts
 from benchmarks.suites import GAMBIT_CATALOG, get_self_checks
-from benchmarks.suites.open_reconstructed_domains import (
-    VOXEL_WORLD_TASKS,
-    run_aa_3d_code2video_re,
-    run_voxel_worlds_re,
-)
 from benchmarks.suites.runtime import (
-    SafeWorkspace,
     extract_boxed,
     extract_html_document,
+    extract_json_block,
     extract_mcq,
     math_answers_match,
     run_isolated_python,
     run_parallel,
+    summarize_rows,
 )
 from benchmarks.suites.upstream_public import (
-    _build_vision_message,
+    _build_vision_messages,
     _eval_math_500_row,
-    evaluate_sql_verifiers,
     grade_livecode_local,
     run_hle_diamond,
 )
-from dashboard.orchestrator import build_stage_command
+from benchmarks.suites.visual_coding import VOXEL_WORLD_TASKS, run_voxel_worlds_re
+from dashboard.orchestrator import STAGES, build_stage_command
 from dashboard.server import DashboardServerHandle
 
 
 class TestFullGambitRuntimeAndSuites(unittest.TestCase):
-    def test_all_20_reconstructed_self_checks_pass_oracle_and_negative_control(self) -> None:
+    def test_all_4_self_checks_pass_oracle_and_negative_control(self) -> None:
         checks = get_self_checks()
-        self.assertEqual(len(checks), 20)
-        self.assertIn("voxel_worlds_re", checks)
+        self.assertEqual(
+            sorted(checks.keys()),
+            ["livecode_local", "math_grader", "mcq_json_vision_parsers", "voxel_worlds_re"],
+        )
         for sid, fn in sorted(checks.items()):
             pos, neg = fn()
             self.assertTrue(pos, f"Oracle failed for {sid}")
             self.assertTrue(neg, f"Negative control falsely passed for {sid}")
 
-    def test_safe_workspace_blocks_traversal_and_absolute_paths(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = SafeWorkspace(Path(td))
-            ws.write_file("sub/ok.txt", "hello")
-            self.assertEqual(ws.read_file("sub/ok.txt"), "hello")
-            for bad in ("../escape.txt", "sub/../../escape.txt", str(Path(td).resolve())):
-                with self.assertRaises(ValueError):
-                    ws.resolve(bad)
+    def test_math_mcq_json_and_summarize_fixes(self) -> None:
+        self.assertEqual(extract_boxed("First \\boxed{1}, final \\boxed{\\frac{3}{4}}"), "\\frac{3}{4}")
+        self.assertEqual(extract_boxed("Answer: \\boxed 5"), "5")
+        self.assertTrue(math_answers_match("\\frac{3}{4}", "0.75"))
+        self.assertTrue(math_answers_match("-\\frac{1}{2}", "-0.5"))
+        self.assertTrue(math_answers_match("(1, 2)", "(1,2)"))
+        self.assertFalse(math_answers_match("(1, 2)", "(2, 1)"))
+        self.assertTrue(math_answers_match("1,234", "1234"))
+        self.assertTrue(math_answers_match("45^\\circ", "45"))
+        self.assertTrue(math_answers_match("2\\sqrt{3}", "3.4641016"))
+        self.assertTrue(_eval_math_500_row({"answer": "42"}, "Final: \\boxed{42}"))
 
-    def test_isolated_python_timeout_and_livecode_local_grader(self) -> None:
+        self.assertEqual(extract_mcq("Reasoning...\nThe answer is G."), "G")
+        self.assertEqual(extract_mcq("La respuesta es D"), "D")
+        self.assertEqual(extract_json_block('Draft {"a": 1}\nFinal {"a": 2, "ok": true}'), {"a": 2, "ok": True})
+
+        invalid = summarize_rows(
+            "math_500",
+            [{"status": "pass"}, {"status": "error"}],
+            1.5,
+            meta=GAMBIT_CATALOG["math_500"],
+        )
+        self.assertEqual(invalid["summary"]["state"], "invalid")
+        self.assertIsNone(invalid["summary"]["score_pct"])
+        self.assertEqual(invalid["summary"]["scored_n"], 1)
+
+    def test_isolated_python_and_livecode_local(self) -> None:
         res_to = run_isolated_python("while True: pass", timeout_s=0.4)
         self.assertFalse(res_to["ok"])
         self.assertEqual(res_to["status"], "timeout")
@@ -75,27 +89,10 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         self.assertEqual(grade_livecode_local("print(0)", cases)["status"], "wrong")
         self.assertEqual(grade_livecode_local("def broken(:", cases)["status"], "compile_error")
 
-    def test_upstream_helpers_math_vision_sqlite_and_hle_guard(self) -> None:
-        self.assertEqual(extract_boxed("Work... \\boxed{\\frac{3}{4}}"), "\\frac{3}{4}")
-        self.assertTrue(math_answers_match("\\frac{3}{4}", "0.75"))
-        self.assertTrue(_eval_math_500_row({"answer": "42"}, "Final: \\boxed{42}"))
-        self.assertEqual(extract_mcq("Reasoning...\nAnswer: G"), "G")
-
-        msgs = _build_vision_message("Describe", b"pngbytes")
+    def test_vision_message_and_hle_token_guard(self) -> None:
+        msgs = _build_vision_messages("Describe", [b"\x89PNG\r\n\x1a\nbytes"])
         self.assertEqual(msgs[0]["content"][1]["type"], "image_url")
         self.assertTrue(msgs[0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
-
-        with tempfile.TemporaryDirectory() as td:
-            db = Path(td) / "g.db"
-            c = sqlite3.connect(str(db))
-            c.execute("CREATE TABLE items(name TEXT, qty INT)")
-            c.execute("INSERT INTO items VALUES('widget', 3)")
-            c.commit(); c.close()
-            rules = [
-                {"gym_name": "inv", "validation_config": {"query": "SELECT qty FROM items WHERE name='widget'", "comparison_type": "equals", "expected_value": 3}},
-                {"gym_name": "inv", "validation_config": {"query": "SELECT qty FROM items WHERE name='widget'", "comparison_type": "greater_than", "expected_value": 5}},
-            ]
-            self.assertEqual(evaluate_sql_verifiers({"inv": db}, rules), [True, False])
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("HF_TOKEN", None)
@@ -104,23 +101,23 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 run_hle_diamond(mock.MagicMock(), cache_dir=Path(tempfile.gettempdir()))
             self.assertIn("HF_TOKEN", str(ctx.exception))
 
-    def test_scorecard_v3_1_separates_upstream_reconstructed_and_excludes_traits(self) -> None:
+    def test_scorecard_v3_1_separates_upstream_and_reconstructed(self) -> None:
         gambit_docs = {
             "math_500": {"schema": "openllms-gambit/1.0", "name": "MATH-500", "family": "Math & Science", "provenance": "upstream_public", "diagnostic_trait": False, "summary": {"state": "scored", "n": 50, "score_pct": 80.0, "leaks": 0}},
-            "enterprise_ops_local": {"schema": "openllms-gambit/1.0", "name": "EnterpriseOps", "family": "Agentic & Enterprise", "provenance": "local_sandbox_public", "diagnostic_trait": False, "summary": {"state": "scored", "n": 12, "score_pct": 60.0, "leaks": 0}},
-            "tau_banking_re": {"schema": "openllms-gambit/1.0", "name": "Banking RE", "family": "Agentic & Enterprise", "provenance": "open_reconstructed", "diagnostic_trait": False, "summary": {"state": "scored", "n": 10, "score_pct": 50.0, "leaks": 0}},
-            "personality_bench_re": {"schema": "openllms-gambit/1.0", "name": "Personality RE", "family": "Domain Specialists", "provenance": "open_reconstructed", "diagnostic_trait": True, "summary": {"state": "scored", "n": 16, "score_pct": 100.0, "leaks": 0}},
+            "livecode_local": {"schema": "openllms-gambit/1.0", "name": "LiveCodeBench", "family": "Coding & Terminal", "provenance": "local_sandbox_public", "diagnostic_trait": False, "summary": {"state": "scored", "n": 12, "score_pct": 60.0, "leaks": 0}},
+            "voxel_worlds_re": {"schema": "openllms-gambit/1.0", "name": "Voxel Worlds", "family": "Visual Coding & 3D", "provenance": "open_reconstructed", "diagnostic_trait": False, "summary": {"state": "scored", "n": 8, "score_pct": 75.0, "leaks": 0}},
         }
         sc = aggregate_artifacts(model="m", pack="p", gambit_docs=gambit_docs)
         self.assertEqual(sc["schema"], "openllms-frontier-scorecard/3.1")
-        # Upstream avg = (80 + 60) / 2 = 70.0
         self.assertEqual(sc["summary"]["gambit_upstream_composite"], 70.0)
-        # Reconstructed avg MUST exclude personality_bench_re trait -> 50.0 (not 75.0!)
-        self.assertEqual(sc["summary"]["gambit_reconstructed_composite"], 50.0)
-        self.assertEqual(sc["summary"]["family_scores"]["Agentic & Enterprise"], 55.0)
-        self.assertNotIn("Domain Specialists", sc["summary"]["family_scores"])
+        self.assertEqual(sc["summary"]["gambit_reconstructed_composite"], 75.0)
+        self.assertEqual(sc["summary"]["family_scores"]["Math & Science"], 80.0)
+        self.assertNotIn("Visual Coding & 3D", sc["summary"]["family_scores"])
+        self.assertEqual(sc["summary"]["family_scores_reconstructed"]["Visual Coding & 3D"], 75.0)
 
-    def test_dashboard_exposes_40_plus_zero_docker_stages_and_full_gambit_presets(self) -> None:
+    def test_dashboard_exposes_28_atomic_zero_overlap_zero_docker_stages(self) -> None:
+        self.assertEqual(len(GAMBIT_CATALOG), 8)
+        self.assertEqual(len(STAGES), 28)
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             with DashboardServerHandle(
@@ -132,22 +129,19 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 data = client.get("/api/presets").json()
                 stages = data["stages"]
                 presets = data["presets"]
-                self.assertGreaterEqual(len(stages), 45)
+                self.assertEqual(len(stages), 28)
                 for sid in GAMBIT_CATALOG:
                     self.assertIn(sid, stages)
+                for removed in ("iq_v2", "iq_fast", "iq_headroom", "benchcad_all", "scicode", "enterprise_ops_local"):
+                    self.assertNotIn(removed, stages)
                 self.assertIn("full_gambit_all", presets)
                 self.assertIn("full_gambit_text", presets)
-                self.assertIn("full_gambit_fast", presets)
-                self.assertIn("aa_full_coverage", presets)
-                # Ensure strictly zero Docker stages registered
+                self.assertIn("visual_coding", presets)
                 for st in stages.values():
                     self.assertNotIn("docker", st.get("provenance", "").lower())
                     self.assertNotIn("mac_terminal", st.get("script", ""))
-                self.assertIn("voxel_worlds_re", stages)
-                self.assertEqual(stages["svg_visual"]["family"], "Visual Coding & 3D")
-                self.assertIn("Pelican", stages["svg_visual"]["label"])
 
-    def test_visual_worlds_save_clean_html_and_run_parallel_order(self) -> None:
+    def test_voxel_worlds_saves_clean_html_and_run_parallel_order(self) -> None:
         done_counts: list[int] = []
 
         def _worker(idx: int, val: str) -> dict[str, object]:
@@ -168,14 +162,16 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
 
         fenced_voxel = (
             "Here is your scene:\n```html\n"
-            "<!DOCTYPE html><html><head><title>Voxel</title></head><body>"
-            "<div id='hud'>Controls</div><script>"
+            "<!DOCTYPE html><html><head><title>Voxel</title>"
+            "<script type=\"importmap\">{\"imports\":{\"three\":\"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js\"}}</script>"
+            "</head><body><div id='hud'>Controls</div><script type='module'>"
+            "import * as THREE from 'three';"
             "const scene=new THREE.Scene();const camera=new THREE.PerspectiveCamera(60,1,0.1,500);"
             "const renderer=new THREE.WebGLRenderer();const sun=new THREE.DirectionalLight(0xffffff,1);"
             "scene.add(sun);scene.add(new THREE.AmbientLight(0x404040));"
             "const geo=new THREE.BoxGeometry(1,1,1);const mat=new THREE.MeshStandardMaterial({color:0x44aa88});"
-            "const mesh=new THREE.InstancedMesh(geo,mat,16);scene.add(mesh);"
-            "const controls=new OrbitControls(camera,renderer.domElement);"
+            "const toDouble=2;const mesh=new THREE.InstancedMesh(geo,mat,16);scene.add(mesh);"
+            "const controls=new THREE.OrbitControls(camera,renderer.domElement);"
             "window.addEventListener('resize',()=>{});"
             "function anim(){requestAnimationFrame(anim);renderer.render(scene,camera);}anim();"
             "</script></body></html>\n```\n"
@@ -184,7 +180,7 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         self.assertNotIn("```", extract_html_document(fenced_voxel))
 
         fake_client = mock.MagicMock()
-        fake_client.max_tokens = 2048
+        fake_client.effective_max_tokens.return_value = 4096
         fake_client.chat.return_value = {"content": fenced_voxel, "completion_tokens": 500, "leaks": 0}
         with tempfile.TemporaryDirectory() as td:
             vis = Path(td) / "visuals"
@@ -198,12 +194,14 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 self.assertTrue(txt.startswith("<!DOCTYPE html>"))
                 self.assertNotIn("```", txt)
 
-            res_3d = run_aa_3d_code2video_re(fake_client, fast=True, concurrency=2, visuals_dir=vis)
-            self.assertEqual(res_3d["summary"]["passed"], 4)
-            for r in res_3d["rows"]:
-                self.assertTrue((vis / r["artifact"]).is_file())
+    def test_build_stage_command_and_full_gambit_defaults(self) -> None:
+        from benchmarks import full_gambit
 
-    def test_build_stage_command_concurrency_effort_and_caps(self) -> None:
+        # Ensure CLI parser defaults --auth-mode to ""
+        ap = mock.MagicMock()
+        with mock.patch("sys.argv", ["full_gambit.py", "--list"]):
+            self.assertEqual(full_gambit.main(), 0)
+
         with tempfile.TemporaryDirectory() as td:
             rd = Path(td)
             pf = rd / "progress.jsonl"
@@ -235,7 +233,7 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 argv = build_cli_command("cli-claude", "opus", effort="minimal")
                 self.assertEqual(argv[argv.index("--effort") + 1], "low")
 
-    def test_dashboard_visual_gallery_and_traversal_guards(self) -> None:
+    def test_dashboard_visual_gallery_csp_and_traversal_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             srv = DashboardServerHandle(
@@ -259,10 +257,12 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 (svg_dir / "svg.json").write_text(json.dumps({
                     "items": [
                         {"id": "pelican", "prompt": "A pelican riding a bicycle."},
+                        {"id": "empty_prompt", "prompt": ""},
                         {"id": "evil", "prompt": "Bad SVG test."},
                     ],
                     "rows": [
                         {"id": "pelican", "status": "review", "output": 420, "seconds": 1.2, "answer": valid_svg},
+                        {"id": "empty_prompt", "status": "review", "output": 100, "seconds": 0.5, "answer": valid_svg},
                         {"id": "evil", "status": "invalid_svg", "output": 50, "seconds": 0.4, "answer": bad_svg},
                     ],
                 }), encoding="utf-8")
@@ -279,13 +279,16 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 by_id = {it["id"]: it for it in items}
                 self.assertEqual(by_id["vox_floating_island"]["kind"], "html_3d")
                 self.assertEqual(by_id["vox_floating_island"]["title"], "Floating Medieval Island")
+                self.assertEqual(by_id["empty_prompt"]["title"], "empty_prompt")
                 self.assertIsNotNone(by_id["pelican"]["svg_b64"])
                 self.assertIsNone(by_id["evil"]["svg_b64"])
 
                 html_res = client.get(by_id["vox_floating_island"]["url"])
                 self.assertEqual(html_res.status_code, 200)
                 self.assertIn("text/html", html_res.headers.get("content-type", ""))
-                self.assertIn("connect-src 'none'", html_res.headers.get("content-security-policy", ""))
+                csp = html_res.headers.get("content-security-policy", "")
+                self.assertIn("sandbox allow-scripts", csp)
+                self.assertIn("connect-src data: blob:", csp)
 
                 self.assertEqual(client.get("/api/runs/run-vis-test/visuals/voxel_worlds_re/..%2Fsecret.html").status_code, 400)
                 self.assertEqual(client.get("/api/runs/run-vis-test/visuals/..%2Fetc/passwd.html").status_code, 400)

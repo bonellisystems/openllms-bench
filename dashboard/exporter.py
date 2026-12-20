@@ -8,12 +8,14 @@ from typing import Any
 from cards.render_retina_card import validate_card_data
 
 _OPSEC_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
-    ("lan_ip", re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b"), "[LAN_IP]"),
+    ("lan_ip", re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"), "[LAN_IP]"),
     ("win_path", re.compile(r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\/\s\"'`]+", re.IGNORECASE), "[LOCAL_PATH]"),
-    ("win_drive", re.compile(r"\b[CDcd]:\\[^\s\"'`]+"), "[LOCAL_PATH]"),
+    ("win_drive", re.compile(r"\b[A-Za-z]:\\[^\s\"'`]+"), "[LOCAL_PATH]"),
+    ("unc_path", re.compile(r"\\\\[A-Za-z0-9._-]+\\[^\s\"'`]+"), "[LOCAL_PATH]"),
     ("unix_home", re.compile(r"/(?:Users|home)/[^/\s\"'`]+"), "~"),
-    ("hostname", re.compile(r"\bspark[1-4]\b", re.IGNORECASE), "[NODE]"),
-    ("api_token", re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.)[A-Za-z0-9_\-]{12,}\b"), "[REDACTED]"),
+    ("hostname", re.compile(r"\bspark-?[1-4]\b", re.IGNORECASE), "[NODE]"),
+    ("bearer_tok", re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/=]{12,}", re.IGNORECASE), r"\1[REDACTED]"),
+    ("api_token", re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.|hf_|ghp_|github_pat_|AKIA)[A-Za-z0-9_\-]{12,}\b"), "[REDACTED]"),
 )
 
 
@@ -32,6 +34,18 @@ def opsec_scrub(text: str) -> tuple[str, list[dict[str, str]]]:
     for _, pat, repl in _OPSEC_RULES:
         scrubbed = pat.sub(repl, scrubbed)
     return scrubbed, opsec_scan(scrubbed)
+
+
+def _scrub_obj(obj: Any) -> Any:
+    """Recursively scrub OpSec patterns inside JSON values without corrupting JSON escaping."""
+    if isinstance(obj, str):
+        cleaned, _ = opsec_scrub(obj)
+        return cleaned
+    if isinstance(obj, list):
+        return [_scrub_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _scrub_obj(v) for k, v in obj.items()}
+    return obj
 
 
 def _fmt_num(val: Any, suffix: str = "") -> str:
@@ -87,7 +101,6 @@ def export_wave_markdown(
     lines.append(f"- **Baseline:** `{base_label}` | **Previous:** `{prev_label}` | **Current:** `{cur_label}`")
     lines.append("")
 
-    # Section 1: Solo c=1 5-workloads sorted slowest -> fastest
     cur_speed = (current_run.get("summary") or {}).get("speed") or {}
     c1_off = cur_speed.get("c1_off_tps") or {}
     if c1_off:
@@ -107,7 +120,6 @@ def export_wave_markdown(
             )
         lines.append("")
 
-    # Section 2: Concurrency SLO summary
     if cur_speed.get("max_slo_concurrency") is not None or cur_speed.get("peak_agg_tok_s") is not None:
         lines.append("### 2. Concurrency & Goodput SLO Summary")
         lines.append("| Metric | Current |")
@@ -118,7 +130,6 @@ def export_wave_markdown(
         lines.append(f"| **Exact SLO Cliff** | `{cur_speed.get('cliff_concurrency', '—')}` |")
         lines.append("")
 
-    # Section 4: Unified Frontier IQ v3 + Continuity IQ v2
     lines.append("### 4. Intelligence, Headroom & Parity Scorecard")
     lines.append("| Pillar / Composite | Baseline | Prev Wave | Current Wave | Delta (vs Prev · vs Base) |")
     lines.append("|---|---:|---:|---:|---|")
@@ -168,7 +179,7 @@ def export_wave_markdown(
 
 
 def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card/v3.1") -> dict[str, Any]:
-    """Generate an OpSec-verified openllms-card/v3.1 JSON payload."""
+    """Generate an OpSec-verified openllms-card/v3.1 JSON payload matching render_retina_card.py."""
     summ = run.get("summary") or {}
     speed = summ.get("speed") or {}
     c1_off = speed.get("c1_off_tps") or {}
@@ -180,9 +191,21 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
 
     def _p(name: str, pid: str) -> dict[str, Any]:
         val = _pillar_pct(run, pid)
-        return {"name": name, "pct": round(val, 2) if val is not None else 0.0, "label": f"{val:.1f}%" if val is not None else "Not run"}
+        return {
+            "name": name,
+            "pct": round(val, 2) if val is not None else 0.0,
+            "display_pct": f"{val:.1f}%" if val is not None else "Not run",
+        }
 
-    card = {
+    def _solo(k1: str, k2: str | None = None) -> str:
+        val = c1_off.get(k1)
+        if val is None and k2:
+            val = c1_off.get(k2)
+        return f"{float(val):.1f}" if isinstance(val, (int, float)) and not isinstance(val, bool) else "—"
+
+    max_slo_c = speed.get("max_slo_concurrency")
+    cliff_c = speed.get("cliff_concurrency")
+    card: dict[str, Any] = {
         "schema": schema,
         "header": {
             "model": str(run.get("model") or "model"),
@@ -198,14 +221,14 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
         },
         "top_kpis": {
             "max_slo": {
-                "value": f"c={speed.get('max_slo_concurrency', '—')}",
+                "value": f"c={max_slo_c if max_slo_c is not None else '—'}",
                 "badge": "SLO",
                 "subline": f"Agg {_fmt_num(speed.get('max_slo_agg_tok_s'), ' tok/s')}",
             },
             "cold_prefill": {
                 "value": "—",
                 "badge": "PREFILL",
-                "subline": "Run standard_bench for 4K→1M ladder",
+                "subline": "Run standard_prefill for 4K→1M ladder",
             },
             "solo_decode": {
                 "value": _fmt_num(speed.get("c1_off_median_tps"), " tok/s"),
@@ -220,21 +243,42 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
         },
         "speed_column": {
             "slo_ladder": [
-                {"label": "MAX SLO", "value": f"c={speed.get('max_slo_concurrency', '—')}"},
-                {"label": "Peak Agg", "value": _fmt_num(speed.get("peak_agg_tok_s"), " tok/s")},
-                {"label": "Cliff", "value": f"c={speed.get('cliff_concurrency', '—')}"},
+                {
+                    "conc": f"c={max_slo_c if max_slo_c is not None else '—'}",
+                    "agg_tps": _fmt_num(speed.get("max_slo_agg_tok_s")),
+                    "per_stream": "—",
+                    "p95_ttft": "—",
+                    "mem_or_kv": "—",
+                    "status": "MAX SLO" if max_slo_c is not None else "—",
+                },
+                {
+                    "conc": "PEAK",
+                    "agg_tps": _fmt_num(speed.get("peak_agg_tok_s")),
+                    "per_stream": "—",
+                    "p95_ttft": "—",
+                    "mem_or_kv": "—",
+                    "status": "PEAK" if speed.get("peak_agg_tok_s") is not None else "—",
+                },
+                {
+                    "conc": f"c={cliff_c if cliff_c is not None else '—'}",
+                    "agg_tps": "—",
+                    "per_stream": "—",
+                    "p95_ttft": "—",
+                    "mem_or_kv": "—",
+                    "status": "CLIFF" if cliff_c is not None else "—",
+                },
             ],
             "prefill_ladder": [
-                {"label": "4K Cold", "value": "—"},
-                {"label": "128K Cold", "value": "—"},
-                {"label": "1M Cold", "value": "—"},
+                {"depth": "4K Cold", "tok_s": "—", "note": "Run standard_prefill"},
+                {"depth": "128K Cold", "tok_s": "—", "note": "Run standard_prefill"},
+                {"depth": "1M Cold", "tok_s": "—", "note": "Run standard_prefill"},
             ],
             "solo_workloads": {
-                "JSON": c1_off.get("JSON"),
-                "CODE": c1_off.get("Code") or c1_off.get("CODE"),
-                "AGENTIC": c1_off.get("Agentic") or c1_off.get("AGENTIC"),
-                "THINK": c1_off.get("Chat") or c1_off.get("THINK"),
-                "PROSE": c1_off.get("Prose") or c1_off.get("PROSE"),
+                "JSON": _solo("JSON"),
+                "CODE": _solo("Code", "CODE"),
+                "AGENTIC": _solo("Agentic", "AGENTIC"),
+                "THINK": _solo("Chat", "THINK"),
+                "PROSE": _solo("Prose", "PROSE"),
             },
         },
         "intelligence_column": {
@@ -252,16 +296,16 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
         },
         "engine_column": {
             "kernel_wins": [
-                {"title": "Transport", "value": str(run.get("transport") or "http-v1")},
-                {"title": "Provider", "value": str(run.get("provider") or "local")},
-                {"title": "DSML Leaks", "value": str(sc_sum.get("dsml_leaks", "—"))},
-                {"title": "Sample Errors", "value": str(sc_sum.get("sample_errors", "—"))},
+                {"title": "Transport", "metric": str(run.get("transport") or "http-v1"), "detail": "Verified path"},
+                {"title": "Provider", "metric": str(run.get("provider") or "local"), "detail": str(run.get("auth_mode") or "none")},
+                {"title": "DSML Leaks", "metric": str(sc_sum.get("dsml_leaks", "—")), "detail": "All receipts"},
+                {"title": "Errors", "metric": str(sc_sum.get("sample_errors", "—")), "detail": "All receipts"},
             ],
             "verification_gates": [
-                {"title": "Headroom v3 (6P)", "value": _fmt_num(headroom, "%")},
-                {"title": "Deterministic (5P)", "value": _fmt_num(det, "%")},
-                {"title": "Continuity IQ v2", "value": _fmt_num(iq_v2, "%")},
-                {"title": "OpSec Audit", "value": "0 hits"},
+                {"label": "Headroom v3 (6P)", "value": _fmt_num(headroom, "%"), "tone": "green" if headroom is not None else "amber"},
+                {"label": "Deterministic (5P)", "value": _fmt_num(det, "%"), "tone": "green" if det is not None else "amber"},
+                {"label": "Continuity IQ v2", "value": _fmt_num(iq_v2, "%"), "tone": "green" if iq_v2 is not None else "amber"},
+                {"label": "OpSec Audit", "value": "pending", "tone": "amber"},
             ],
             "bottom_badges": [
                 {"label": "SCHEMA", "value": schema},
@@ -276,9 +320,13 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
         },
     }
 
-    raw_json = json.dumps(card, indent=2)
-    clean_json, remaining = opsec_scrub(raw_json)
-    parsed = json.loads(clean_json)
+    parsed = _scrub_obj(card)
+    remaining = opsec_scan(json.dumps(parsed, indent=2))
+    parsed["engine_column"]["verification_gates"][3] = {
+        "label": "OpSec Audit",
+        "value": f"{len(remaining)} hits",
+        "tone": "green" if len(remaining) == 0 else "red",
+    }
     val_errs = validate_card_data(parsed)
     return {
         "card": parsed,

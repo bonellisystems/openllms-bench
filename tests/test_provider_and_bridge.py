@@ -55,12 +55,31 @@ class TestProviderRouter(unittest.TestCase):
             self.assertEqual(or_t["model_spec"], "openrouter/model/x")
 
         vtx = router.resolve_inspect_target("google", "gemini-4-neon", auth_mode="oauth_adc")
-        self.assertEqual(vtx["model_spec"], "vertexai/gemini-4-neon")
+        self.assertEqual(vtx["model_spec"], "google/vertex/gemini-4-neon")
         self.assertEqual(vtx["transport"], "oauth-adc")
 
         cli_t = router.resolve_inspect_target("cli-claude", "opus")
         self.assertTrue(cli_t["needs_bridge"])
         self.assertEqual(cli_t["transport"], "cli-headless")
+
+    def test_local_key_env_and_url_normalization(self) -> None:
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-" + "cloud-only-key-999", "LOCAL_TOK": "my-local-tok"}, clear=False):
+            # Local MUST NOT inherit OPENAI_API_KEY; falls back to "local" sentinel
+            os.environ.pop("OPENLLMS_API_KEY", None)
+            self.assertEqual(router.resolve_api_key("local", auth_mode="none"), "local")
+            # Local DOES read explicit api_key_env even under auth_mode="none"
+            self.assertEqual(router.resolve_api_key("local", auth_mode="none", api_key_env="LOCAL_TOK"), "my-local-tok")
+            self.assertEqual(router.resolve_api_key("local", auth_mode="none", api_key_env=""), "local")
+
+        self.assertEqual(
+            router.normalize_v1_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        )
+        self.assertEqual(
+            router.normalize_v1_url("https://example.com/endpoints/openapi/"),
+            "https://example.com/endpoints/openapi",
+        )
+        self.assertEqual(router.normalize_v1_url("http://127.0.0.1:8080"), "http://127.0.0.1:8080/v1")
 
     def test_oauth_adc_and_bearer_oauth_token_cmd(self) -> None:
         fake_adc = "ya29" + ".fake-adc-token-1234567890"
@@ -143,6 +162,96 @@ class TestCLIBridge(unittest.TestCase):
                     self.assertIn("data: [DONE]", r_sse.text)
                     self.assertIn("Hello from Claude CLI", r_sse.text)
 
+                    # Vision image_url rejection (HTTP 400)
+                    r_vis = client.post(
+                        f"{base_url}/chat/completions",
+                        headers=hdr,
+                        json={
+                            "model": "opus",
+                            "messages": [{"role": "user", "content": [
+                                {"type": "text", "text": "What is this?"},
+                                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                            ]}],
+                        },
+                    )
+                    self.assertEqual(r_vis.status_code, 400)
+
+    def test_anthropic_and_vertex_bridge_translation(self) -> None:
+        captured: dict = {}
+
+        class _FakeUrlopenResp:
+            def __init__(self, payload: dict) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def __enter__(self) -> "_FakeUrlopenResp":
+                return self
+
+            def __exit__(self, *args) -> bool:
+                return False
+
+            def read(self) -> bytes:
+                return self._raw
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["headers"] = dict(req.header_items())
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeUrlopenResp({
+                "content": [
+                    {"type": "text", "text": "Checking..."},
+                    {"type": "tool_use", "id": "tu_1", "name": "lookup", "input": {"q": "sky"}},
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 12, "output_tokens": 8},
+            })
+
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-" + "ant-test-key-000000000"}, clear=False), \
+             mock.patch.object(bridge.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with bridge.BridgeHandle("anthropic", upstream_url="https://api.anthropic.com/v1", max_concurrency=1) as (base_url, token):
+                with httpx.Client(trust_env=False, timeout=10) as client:
+                    r = client.post(
+                        f"{base_url}/chat/completions",
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={
+                            "model": "claude-opus-5-5",
+                            "messages": [
+                                {"role": "user", "content": [
+                                    {"type": "text", "text": "Inspect"},
+                                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}},
+                                ]},
+                            ],
+                            "tools": [{"type": "function", "function": {"name": "lookup", "description": "Look up", "parameters": {"type": "object"}}}],
+                        },
+                    )
+                    self.assertEqual(r.status_code, 200)
+                    # Trailing /v1 MUST be stripped before /v1/messages
+                    self.assertEqual(captured["url"], "https://api.anthropic.com/v1/messages")
+                    self.assertEqual(captured["body"]["tools"][0]["name"], "lookup")
+                    self.assertEqual(captured["body"]["messages"][0]["content"][1]["type"], "image")
+                    msg = r.json()["choices"][0]["message"]
+                    self.assertEqual(msg["tool_calls"][0]["function"]["name"], "lookup")
+
+        captured_vtx: dict = {}
+
+        def fake_vtx_urlopen(req, timeout=None):
+            captured_vtx["url"] = req.full_url
+            captured_vtx["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeUrlopenResp({"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+
+        with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "demo-proj", "GOOGLE_CLOUD_LOCATION": "us-central1"}, clear=False), \
+             mock.patch.object(router, "_fetch_google_adc_token", return_value="ya29.fake-tok"), \
+             mock.patch.object(bridge.urllib.request, "urlopen", side_effect=fake_vtx_urlopen):
+            with bridge.BridgeHandle("google-vertex", auth_mode="oauth_adc", max_concurrency=1) as (base_url, token):
+                with httpx.Client(trust_env=False, timeout=10) as client:
+                    rv = client.post(
+                        f"{base_url}/chat/completions",
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}]},
+                    )
+                    self.assertEqual(rv.status_code, 200)
+                    self.assertIn("us-central1-aiplatform.googleapis.com", captured_vtx["url"])
+                    self.assertEqual(captured_vtx["body"]["model"], "google/gemini-4-neon")
+
     def test_cli_gemini_and_codex_parsers_no_fake_usage(self) -> None:
         # Plain text fallback -> usage MUST be omitted (never fabricated!)
         txt, usage, err = bridge._parse_gemini_output("Just text response")
@@ -172,9 +281,9 @@ class TestCLIBridge(unittest.TestCase):
             fake_exe = Path(tf.name)
         try:
             self.assertEqual(router.find_cli_binary("ignored", override_path=str(fake_exe)), str(fake_exe))
-            cmd = bridge.build_cli_command("cli-codex", "gpt-6.3-astra", executable=str(fake_exe))
+            cmd = bridge.build_cli_command("cli-codex", "gpt-6.3-astra", effort="high", executable=str(fake_exe))
             self.assertEqual(cmd[0], str(fake_exe))
-            for flag in ("exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--no-subagents", "--json", "-m", "gpt-6.3-astra", "-"):
+            for flag in ("exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--no-subagents", "--json", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=high", "-"):
                 self.assertIn(flag, cmd)
         finally:
             fake_exe.unlink(missing_ok=True)

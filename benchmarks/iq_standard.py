@@ -782,11 +782,12 @@ def main() -> int:
         action="store_true",
         help="Disable SSE streaming (default: stream=True so active thinking completions never trip idle read timeouts)",
     )
-    ap.add_argument("--api-key", default="local", help="API key (default: local)")
+    ap.add_argument("--api-key", default="", help="API key (empty = resolve via api_key_env / provider default)")
     ap.add_argument("--provider", default="local", help="Provider: local, openai, anthropic, google, xai, openrouter, openai-compat, cli-claude, cli-gemini, cli-codex, cli-custom")
     ap.add_argument("--auth-mode", default="api_key", help="Auth mode: api_key, oauth_adc, bearer_oauth, cli_headless, none")
     ap.add_argument("--api-key-env", default="", help="Optional env var name containing API key or OAuth bearer token")
     ap.add_argument("--token-cmd", default="", help="Optional official CLI token helper command for OAuth bearer tokens")
+    ap.add_argument("--cli-path", default="", help="Optional CLI executable override for cli-* providers")
     ap.add_argument("--cli-concurrency", type=int, default=2, help="Max concurrency cap when using cli-* loopback bridge (default: 2)")
     ap.add_argument("--progress-file", default="", help="Optional JSONL progress event path for live dashboard updates")
     ap.add_argument("--apps-n", type=int, default=30, help="APPS Competition sample count (default: 30)")
@@ -1058,6 +1059,7 @@ def main() -> int:
                 default_model=args.model,
                 max_concurrency=eff_concurrency,
                 timeout_s=args.timeout,
+                cli_path=args.cli_path,
                 api_key_env=args.api_key_env,
                 auth_mode=args.auth_mode,
                 token_cmd=args.token_cmd,
@@ -1082,7 +1084,15 @@ def main() -> int:
             gen_kwargs["top_p"] = args.top_p
         if args.send_effort and args.effort not in ("", "default"):
             effort_map = {"off": "none"}
-            gen_kwargs["reasoning_effort"] = effort_map.get(args.effort.lower(), args.effort)
+            mapped_effort = effort_map.get(args.effort.lower(), args.effort)
+            is_on = mapped_effort.lower() != "none"
+            if args.provider == "local":
+                eb = dict(gen_kwargs.get("extra_body") or {})
+                eb["chat_template_kwargs"] = {"enable_thinking": is_on, "thinking": is_on}
+                gen_kwargs["extra_body"] = eb
+                gen_kwargs["reasoning_effort"] = mapped_effort
+            elif is_on:
+                gen_kwargs["reasoning_effort"] = mapped_effort
 
         try:
             gen_cfg = GenerateConfig(**gen_kwargs)

@@ -135,20 +135,40 @@ def _extract_usage_from_gemini(obj: dict[str, Any]) -> dict[str, int] | None:
     return {"prompt_tokens": inp_sum, "completion_tokens": out_sum, "total_tokens": inp_sum + out_sum}
 
 
+def _parse_last_json_object(stdout: str) -> dict[str, Any] | None:
+    raw = (stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return obj
+    except ValueError:
+        pass
+    for line in reversed(raw.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    return None
+
+
 def _parse_claude_output(stdout: str) -> tuple[str, dict[str, int] | None, str | None]:
     raw = (stdout or "").strip()
     if not raw:
         return "", None, None
-    try:
-        obj = json.loads(raw)
-        if isinstance(obj, dict):
-            if obj.get("is_error"):
-                return "", None, redact_secrets(str(obj.get("result") or obj.get("error") or "CLI error"))
-            text = obj.get("result")
-            if isinstance(text, str):
-                return text, _extract_usage_from_claude(obj), None
-    except ValueError:
-        pass
+    obj = _parse_last_json_object(raw)
+    if obj is not None:
+        if obj.get("is_error"):
+            return "", None, redact_secrets(str(obj.get("result") or obj.get("error") or "CLI error"))
+        text = obj.get("result")
+        if isinstance(text, str):
+            return text, _extract_usage_from_claude(obj), None
     return raw, None, None
 
 
@@ -156,16 +176,13 @@ def _parse_gemini_output(stdout: str) -> tuple[str, dict[str, int] | None, str |
     raw = (stdout or "").strip()
     if not raw:
         return "", None, None
-    try:
-        obj = json.loads(raw)
-        if isinstance(obj, dict):
-            if obj.get("error"):
-                return "", None, redact_secrets(str(obj.get("error")))
-            for k in ("response", "text", "result"):
-                if isinstance(obj.get(k), str):
-                    return obj[k], _extract_usage_from_gemini(obj), None
-    except ValueError:
-        pass
+    obj = _parse_last_json_object(raw)
+    if obj is not None:
+        if obj.get("error"):
+            return "", None, redact_secrets(str(obj.get("error")))
+        for k in ("response", "text", "result"):
+            if isinstance(obj.get(k), str):
+                return obj[k], _extract_usage_from_gemini(obj), None
     return raw, None, None
 
 
@@ -187,20 +204,26 @@ def _parse_codex_output(stdout: str) -> tuple[str, dict[str, int] | None, str | 
         if not isinstance(ev, dict):
             continue
         saw_json = True
-        if ev.get("type") == "item.completed":
+        etype = ev.get("type")
+        if etype == "item.completed":
             item = ev.get("item")
             if isinstance(item, dict) and item.get("type") in ("agent_message", "message"):
                 if isinstance(item.get("text"), str):
                     last_msg = item["text"]
-        elif ev.get("type") == "turn.completed":
+                elif isinstance(item.get("content"), list):
+                    parts = [str(p.get("text") or "") for p in item["content"] if isinstance(p, dict) and p.get("type") in ("text", "output_text")]
+                    if parts:
+                        last_msg = "\n".join(parts)
+        elif etype == "turn.completed":
             u = ev.get("usage")
             if isinstance(u, dict):
                 inp = _int_or_none(u.get("input_tokens"))
                 out = _int_or_none(u.get("output_tokens"))
                 if inp is not None and out is not None:
                     usage = {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out}
-        elif ev.get("type") == "error":
-            return "", None, redact_secrets(str(ev.get("message") or ev.get("error") or "codex error"))
+        elif etype in ("error", "turn.failed"):
+            err_detail = ev.get("message") or ev.get("error") or "codex turn failed"
+            return "", None, redact_secrets(str(err_detail))
         elif isinstance(ev.get("result"), str):
             last_msg = ev["result"]
     if saw_json:
@@ -233,7 +256,7 @@ def build_cli_command(
         ]
         if model:
             cmd.extend(["--model", model])
-        if system_prompt:
+        if system_prompt and not system_prompt.startswith("-"):
             cmd.extend(["--system-prompt", system_prompt])
         if effort == "minimal":
             effort = "low"
@@ -263,6 +286,8 @@ def build_cli_command(
             "--no-subagents",
             "--json",
         ]
+        if effort in ("low", "medium", "high", "xhigh"):
+            cmd.extend(["-c", f"model_reasoning_effort={effort}"])
         if model:
             cmd.extend(["-m", model])
         cmd.append("-")
@@ -281,26 +306,77 @@ def _make_openai_response(
     text: str,
     usage: dict[str, int] | None = None,
     finish_reason: str = "stop",
+    tool_calls: list[dict[str, Any]] | None = None,
+    reasoning_content: str | None = None,
 ) -> dict[str, Any]:
+    msg: dict[str, Any] = {"role": "assistant", "content": text}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+        if finish_reason == "stop":
+            finish_reason = "tool_calls"
+    if reasoning_content:
+        msg["reasoning_content"] = reasoning_content
     resp: dict[str, Any] = {
         "id": f"chatcmpl-bridge-{uuid.uuid4().hex[:16]}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": finish_reason,
-            }
-        ],
+        "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
     }
     if usage is not None:
         resp["usage"] = usage
     return resp
 
 
-def _write_sse_completion(handler: BaseHTTPRequestHandler, model: str, text: str, usage: dict[str, int] | None, transport: str) -> None:
+def _has_image_content(messages: list[dict[str, Any]]) -> bool:
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    return True
+    return False
+
+
+def _openai_content_to_anthropic_blocks(content: Any) -> list[dict[str, Any]]:
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    blocks: list[dict[str, Any]] = []
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, str) and part:
+                blocks.append({"type": "text", "text": part})
+            elif isinstance(part, dict):
+                ptype = part.get("type")
+                if ptype == "text":
+                    txt = str(part.get("text") or "")
+                    if txt:
+                        blocks.append({"type": "text", "text": txt})
+                elif ptype == "image_url":
+                    url = str((part.get("image_url") or {}).get("url") or "")
+                    if url.startswith("data:") and ";base64," in url:
+                        hdr, b64 = url[5:].split(";base64,", 1)
+                        blocks.append({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": hdr or "image/png", "data": b64},
+                        })
+                    elif url.startswith("http"):
+                        blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+    return blocks
+
+
+def _write_sse_completion(
+    handler: BaseHTTPRequestHandler,
+    model: str,
+    message: dict[str, Any],
+    usage: dict[str, int] | None,
+    transport: str,
+    finish_reason: str = "stop",
+) -> None:
     cid = f"chatcmpl-bridge-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
     handler.send_response(200)
@@ -309,19 +385,26 @@ def _write_sse_completion(handler: BaseHTTPRequestHandler, model: str, text: str
     handler.send_header("X-OpenLLMs-Transport", transport)
     handler.end_headers()
 
+    delta: dict[str, Any] = {"role": "assistant"}
+    if message.get("reasoning_content"):
+        delta["reasoning_content"] = str(message["reasoning_content"])
+    if message.get("content") is not None:
+        delta["content"] = str(message.get("content") or "")
+    if message.get("tool_calls"):
+        delta["tool_calls"] = [{"index": i, **tc} for i, tc in enumerate(message["tool_calls"])]
     first_chunk = {
         "id": cid,
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
-        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
+        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
     }
     end_chunk: dict[str, Any] = {
         "id": cid,
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
     }
     if usage is not None:
         end_chunk["usage"] = usage
@@ -348,7 +431,7 @@ class _BridgeState:
         token_cmd: str = "",
         upstream_url: str = "",
         vertex_project: str = "",
-        vertex_location: str = "global",
+        vertex_location: str = "",
     ) -> None:
         self.mode = mode
         self.token = token
@@ -364,6 +447,9 @@ class _BridgeState:
         self.upstream_url = upstream_url.rstrip("/")
         self.vertex_project = vertex_project or os.environ.get("GOOGLE_CLOUD_PROJECT", "")
         self.vertex_location = vertex_location or os.environ.get("GOOGLE_CLOUD_LOCATION", "global")
+        self._adc_lock = threading.Lock()
+        self._adc_token = ""
+        self._adc_expiry = 0.0
         self.transport = "cli-headless" if mode.startswith("cli-") else ("oauth-adc" if mode == "google-vertex" else "api-native")
 
     def handle_cli(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -381,11 +467,24 @@ class _BridgeState:
         messages = body.get("messages") or []
         if not isinstance(messages, list):
             return 400, {"error": {"message": "messages must be a list", "type": "invalid_request_error"}}
+        if _has_image_content(messages):
+            return (
+                400,
+                {
+                    "error": {
+                        "message": "CLI headless transport does not support vision image_url inputs; use API provider.",
+                        "type": "unsupported_transport_feature",
+                    }
+                },
+            )
         effort = str(body.get("reasoning_effort") or "").lower()
         if effort == "none":
             effort = ""
         sep_sys = self.mode == "cli-claude"
         sys_prompt, stdin_prompt = render_messages_for_cli(messages, separate_system=sep_sys)
+        if sep_sys and sys_prompt.startswith("-"):
+            stdin_prompt = f"[System Instructions]\n{sys_prompt}\n\n{stdin_prompt}"
+            sys_prompt = ""
         try:
             cmd = build_cli_command(
                 self.mode,
@@ -439,36 +538,106 @@ class _BridgeState:
         messages_in = body.get("messages") or []
         sys_parts: list[str] = []
         anth_msgs: list[dict[str, Any]] = []
+
+        def _append_msg(role: str, blocks: list[dict[str, Any]]) -> None:
+            if not blocks:
+                return
+            if anth_msgs and anth_msgs[-1]["role"] == role:
+                prev = anth_msgs[-1]["content"]
+                if isinstance(prev, list):
+                    prev.extend(blocks)
+                else:
+                    anth_msgs[-1]["content"] = [{"type": "text", "text": str(prev)}, *blocks]
+            else:
+                anth_msgs.append({"role": role, "content": blocks})
+
         for m in messages_in:
             if not isinstance(m, dict):
                 continue
-            role = str(m.get("role") or "user")
-            content = _extract_text(m.get("content"))
+            role = str(m.get("role") or "user").lower()
             if role == "system":
-                if content:
-                    sys_parts.append(content)
+                txt = _extract_text(m.get("content"))
+                if txt:
+                    sys_parts.append(txt)
+            elif role == "tool":
+                _append_msg("user", [{
+                    "type": "tool_result",
+                    "tool_use_id": str(m.get("tool_call_id") or "call_0"),
+                    "content": _extract_text(m.get("content")),
+                }])
+            elif role == "assistant":
+                blocks = _openai_content_to_anthropic_blocks(m.get("content"))
+                for tc in m.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        inp = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except (ValueError, TypeError):
+                        inp = {}
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": str(tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
+                        "name": str(fn.get("name") or ""),
+                        "input": inp if isinstance(inp, dict) else {},
+                    })
+                _append_msg("assistant", blocks)
             else:
-                anth_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": content})
+                _append_msg("user", _openai_content_to_anthropic_blocks(m.get("content")))
+
+        max_tok = int(body.get("max_tokens") or 1024)
         payload: dict[str, Any] = {
             "model": model,
-            "max_tokens": int(body.get("max_tokens") or 1024),
-            "messages": anth_msgs or [{"role": "user", "content": ""}],
+            "max_tokens": max_tok,
+            "messages": anth_msgs or [{"role": "user", "content": [{"type": "text", "text": ""}]}],
         }
         if sys_parts:
             payload["system"] = "\n\n".join(sys_parts)
-        if body.get("temperature") is not None:
+        if body.get("tools"):
+            anth_tools: list[dict[str, Any]] = []
+            for t in body["tools"]:
+                if isinstance(t, dict) and t.get("type") == "function":
+                    fn = t.get("function") or {}
+                    anth_tools.append({
+                        "name": str(fn.get("name") or ""),
+                        "description": str(fn.get("description") or ""),
+                        "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+                    })
+            if anth_tools:
+                payload["tools"] = anth_tools
+        tc_opt = body.get("tool_choice")
+        if tc_opt == "auto":
+            payload["tool_choice"] = {"type": "auto"}
+        elif tc_opt == "required":
+            payload["tool_choice"] = {"type": "any"}
+        elif isinstance(tc_opt, dict) and (tc_opt.get("function") or {}).get("name"):
+            payload["tool_choice"] = {"type": "tool", "name": str(tc_opt["function"]["name"])}
+
+        effort = str(body.get("reasoning_effort") or "").lower()
+        thinking_on = effort in ("minimal", "low", "medium", "high", "xhigh", "max")
+        if thinking_on:
+            budgets = {"minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 12288, "max": 16384}
+            budget = budgets[effort]
+            if max_tok <= budget:
+                payload["max_tokens"] = budget + 1024
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        elif body.get("temperature") is not None:
             payload["temperature"] = float(body["temperature"])
-        if body.get("top_p") is not None and body.get("temperature") is None:
+        elif body.get("top_p") is not None:
             payload["top_p"] = float(body["top_p"])
-        endpoint = (self.upstream_url or "https://api.anthropic.com") + "/v1/messages"
+
+        base_ep = (self.upstream_url or "https://api.anthropic.com").rstrip("/")
+        if base_ep.endswith("/v1"):
+            base_ep = base_ep[:-3]
+        endpoint = base_ep + "/v1/messages"
+        auth_headers = (
+            {"Authorization": f"Bearer {key}"}
+            if self.auth_mode == "bearer_oauth"
+            else {"x-api-key": key}
+        )
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "x-api-key": key,
-                "anthropic-version": "2023-06-01",
-            },
+            headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01", **auth_headers},
             method="POST",
         )
         try:
@@ -481,8 +650,18 @@ class _BridgeState:
             return 502, {"error": {"message": redact_secrets(str(exc)), "type": "upstream_error"}}
         blocks = data.get("content") or []
         text = "".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        thinking_txt = "".join(str(b.get("thinking") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "thinking") or None
+        tool_calls = [
+            {
+                "id": str(b.get("id") or f"call_{i}"),
+                "type": "function",
+                "function": {"name": str(b.get("name") or ""), "arguments": json.dumps(b.get("input") or {})},
+            }
+            for i, b in enumerate(blocks)
+            if isinstance(b, dict) and b.get("type") == "tool_use"
+        ]
         stop = data.get("stop_reason")
-        finish = "length" if stop == "max_tokens" else "stop"
+        finish = "tool_calls" if tool_calls else ("length" if stop == "max_tokens" else "stop")
         usage_raw = data.get("usage")
         usage = None
         if isinstance(usage_raw, dict):
@@ -490,10 +669,27 @@ class _BridgeState:
             out = _int_or_none(usage_raw.get("output_tokens"))
             if inp is not None and out is not None:
                 usage = {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out}
-        return 200, _make_openai_response(str(data.get("model") or model), text, usage=usage, finish_reason=finish)
+        return 200, _make_openai_response(
+            str(data.get("model") or model),
+            text,
+            usage=usage,
+            finish_reason=finish,
+            tool_calls=tool_calls or None,
+            reasoning_content=thinking_txt,
+        )
+
+    def _get_cached_adc_token(self) -> str:
+        now = time.monotonic()
+        with self._adc_lock:
+            if self._adc_token and now < self._adc_expiry:
+                return self._adc_token
+            tok = resolve_api_key("google", api_key=self.api_key, api_key_env=self.api_key_env, auth_mode="oauth_adc", token_cmd=self.token_cmd)
+            self._adc_token = tok
+            self._adc_expiry = now + 2700.0
+            return tok
 
     def handle_vertex(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        tok = resolve_api_key("google", api_key=self.api_key, api_key_env=self.api_key_env, auth_mode="oauth_adc", token_cmd=self.token_cmd)
+        tok = self._get_cached_adc_token()
         if self.upstream_url:
             endpoint = self.upstream_url + ("/chat/completions" if not self.upstream_url.endswith("/chat/completions") else "")
         else:
@@ -504,6 +700,9 @@ class _BridgeState:
         fwd = dict(body)
         fwd["stream"] = False
         fwd.pop("chat_template_kwargs", None)
+        mdl = str(fwd.get("model") or self.default_model or "")
+        if mdl and "/" not in mdl:
+            fwd["model"] = f"google/{mdl}"
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(fwd).encode("utf-8"),
@@ -572,19 +771,27 @@ def _make_handler(state: _BridgeState) -> type[BaseHTTPRequestHandler]:
                 return
 
             stream = bool(body.get("stream"))
-            if state.mode.startswith("cli-"):
-                code, resp = state.handle_cli(body)
-            elif state.mode == "anthropic":
-                code, resp = state.handle_anthropic(body)
-            elif state.mode == "google-vertex":
-                code, resp = state.handle_vertex(body)
-            else:
-                code, resp = 500, {"error": {"message": f"Unsupported mode {state.mode!r}"}}
+            try:
+                if state.mode.startswith("cli-"):
+                    code, resp = state.handle_cli(body)
+                elif state.mode == "anthropic":
+                    code, resp = state.handle_anthropic(body)
+                elif state.mode == "google-vertex":
+                    code, resp = state.handle_vertex(body)
+                else:
+                    code, resp = 500, {"error": {"message": f"Unsupported mode {state.mode!r}"}}
+            except ValueError as exc:
+                msg = redact_secrets(str(exc))
+                status_c = 401 if ("key" in msg.lower() or "token" in msg.lower() or "env" in msg.lower()) else 400
+                code, resp = status_c, {"error": {"message": msg, "type": "bridge_config_error"}}
+            except Exception as exc:
+                code, resp = 500, {"error": {"message": redact_secrets(str(exc)), "type": "bridge_error"}}
 
             if code == 200 and stream:
                 choice = (resp.get("choices") or [{}])[0]
-                text = str((choice.get("message") or {}).get("content") or "")
-                _write_sse_completion(self, str(resp.get("model") or ""), text, resp.get("usage"), state.transport)
+                msg = choice.get("message") or {}
+                finish = str(choice.get("finish_reason") or "stop")
+                _write_sse_completion(self, str(resp.get("model") or ""), msg, resp.get("usage"), state.transport, finish_reason=finish)
                 return
             self._send_json(code, resp)
 
@@ -611,7 +818,7 @@ class BridgeHandle:
         token_cmd: str = "",
         upstream_url: str = "",
         vertex_project: str = "",
-        vertex_location: str = "global",
+        vertex_location: str = "",
     ) -> None:
         if host not in ALLOWED_LOOPBACK_HOSTS:
             raise ValueError(f"Refusing to bind bridge to non-loopback host {host!r}; only {sorted(ALLOWED_LOOPBACK_HOSTS)} allowed.")
@@ -681,7 +888,7 @@ def main() -> int:
     ap.add_argument("--token-cmd", default="")
     ap.add_argument("--upstream-url", default="")
     ap.add_argument("--vertex-project", default="")
-    ap.add_argument("--vertex-location", default="global")
+    ap.add_argument("--vertex-location", default="")
     ap.add_argument("--custom-cmd-json", default="", help="JSON array argv template for cli-custom")
     args = ap.parse_args()
 

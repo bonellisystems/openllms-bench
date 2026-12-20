@@ -197,7 +197,7 @@
     </div>
   </div>
   <div class="header-right">
-    <span id="rigCountPill" class="pill cyan">0/5 Local Rigs Active</span>
+    <span id="rigCountPill" class="pill cyan">0 Local Rigs Active</span>
     <span id="queuePill" class="pill">0 Queued</span>
     <button onclick="probeHealth()">Probe Health</button>
     <button onclick="openConfigModal()">Configure Rigs</button>
@@ -379,7 +379,7 @@
         <span id="overlapWarnPill" class="pill amber hidden" style="font-size:10px; padding:2px 7px;"></span>
       </div>
       <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-        <button type="button" class="btn-xs primary" onclick="selectUniqueStages()" title="Select every non-overlapping benchmark once (excludes redundant iq_fast, iq_headroom, individual iq_* and BenchCAD-2400)">Select All Unique</button>
+        <button type="button" class="btn-xs primary" onclick="selectCompatibleStages()" title="Select every compatible benchmark for the checked target rig(s); skips local-only serving stages on CLI/URL-less cloud rigs and gated HF datasets">Select All Compatible</button>
         <button type="button" class="btn-xs" id="btnSelectAllStages" onclick="selectAllStages(true)">Select All (0)</button>
         <button type="button" class="btn-xs" onclick="selectAllStages(false)">Clear All</button>
         <label class="check-item" style="margin:0; padding:4px 8px; text-transform:none; letter-spacing:0;">
@@ -391,8 +391,8 @@
     <div class="form-grid">
       <div><label>Pack / Quant Label</label><input id="launchPack" placeholder="e.g. Q8_0 / BF16 / Cloud-Stock"></div>
       <div><label>Wave Slug</label><input id="launchWave" placeholder="e.g. w24"></div>
-      <div><label>Effort</label><select id="launchEffort"><option value="off">off</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option><option value="default">default</option></select></div>
-      <div><label>Temperature</label><input id="launchTemp" type="number" step="0.1" value="0.0"></div>
+      <div><label>Effort</label><select id="launchEffort"><option value="default" selected>default</option><option value="off">off</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></div>
+      <div><label>Temperature</label><input id="launchTemp" type="number" step="0.1" value="" placeholder="server default (e.g. 0.0)"></div>
       <div><label>Concurrency</label><input id="launchConc" type="number" min="1" value="16"></div>
       <div style="display:flex; align-items:flex-end;">
         <label class="check-item" style="width:100%; margin:0; text-transform:none; letter-spacing:0;">
@@ -403,6 +403,8 @@
     <div class="form-grid">
       <div><label>Optional Omniscience Judge URL</label><input id="launchJudgeUrl" placeholder="http://127.0.0.1:8895/v1"></div>
       <div><label>Optional Omniscience Judge Model</label><input id="launchJudgeModel" placeholder="separate fixed judge model"></div>
+      <div><label>Optional Judge Provider</label><input id="launchJudgeProvider" placeholder="openai-compat (default)"></div>
+      <div><label>Optional Judge API Key Env Var</label><input id="launchJudgeKeyEnv" placeholder="e.g. OPENAI_API_KEY"></div>
     </div>
     <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
       <button onclick="closeModal('launchModal')">Cancel</button>
@@ -463,6 +465,7 @@
         <div id="wrapCfgUrl"><label>HTTP /v1 Base URL</label><input id="cfgUrl" placeholder="http://127.0.0.1:8081/v1"></div>
         <div id="wrapCfgModel"><label>Default Model (optional)</label><input id="cfgDefaultModel" placeholder="e.g. claude-opus-5-5 or opus"></div>
         <div id="wrapCfgEnv"><label>API Key Env Var Name (never raw key)</label><input id="cfgEnv" placeholder="ANTHROPIC_API_KEY"></div>
+        <div id="wrapCfgTokenCmd"><label>OAuth Bearer Token Command (optional)</label><input id="cfgTokenCmd" placeholder="e.g. gcloud auth print-access-token"></div>
         <div id="wrapCfgCli"><label>CLI Binary Path Override (optional)</label><input id="cfgCliPath" placeholder="auto-detect from PATH / Registry"></div>
         <div id="wrapCfgMembers"><label>Cluster Members (comma-separated)</label><input id="cfgMembers" placeholder="spark-1,spark-2,spark-3,spark-4"></div>
         <div><label>Max Concurrent Runs</label><input id="cfgMaxConc" type="number" min="1" value="1"></div>
@@ -494,10 +497,27 @@
 </div>
 
 <script>
-let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all' };
+let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all', sseReloadTimer: null };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function notifyError(context, err) {
+  const msg = `${context}: ${err?.message || err}`;
+  console.error(msg);
+  let bar = document.getElementById('toastError');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'toastError';
+    bar.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:80;max-width:460px;background:#3b0f1c;border:1px solid rgba(244,63,94,.6);color:#fecdd3;padding:10px 14px;border-radius:10px;font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.45);display:none;cursor:pointer;';
+    bar.title = 'Click to dismiss';
+    bar.addEventListener('click', () => { bar.style.display = 'none'; });
+    document.body.appendChild(bar);
+  }
+  bar.textContent = msg;
+  bar.style.display = 'block';
+  clearTimeout(bar._t);
+  bar._t = setTimeout(() => { bar.style.display = 'none'; }, 7000);
 }
 function fmtPct(v) { return (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(1) + '%' : '—'; }
 function fmtNum(v, sfx='') { return (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(1) + sfx : '—'; }
@@ -527,23 +547,42 @@ async function api(url, opts) {
   return data;
 }
 
-async function refreshAll() {
-  const [rData, pData, runData] = await Promise.all([api('/api/rigs'), api('/api/presets'), api('/api/runs')]);
-  STATE.rigs = rData.rigs || [];
-  STATE.locks = rData.locks || { node_locks: {}, active_by_rig: {} };
+async function loadPresets() {
+  const pData = await api('/api/presets');
   STATE.presets = pData.presets || {};
   STATE.stages = pData.stages || {};
+}
+
+async function refreshRunsAndRigs() {
+  const [rData, runData] = await Promise.all([api('/api/rigs'), api('/api/runs')]);
+  STATE.rigs = rData.rigs || [];
+  STATE.locks = rData.locks || { node_locks: {}, active_by_rig: {} };
   STATE.runs = runData.runs || [];
   renderRigs();
   renderRuns();
   populateRunSelects();
 }
 
+async function refreshAll() {
+  try {
+    if (!Object.keys(STATE.stages).length) {
+      await loadPresets();
+    }
+    await refreshRunsAndRigs();
+  } catch (e) {
+    notifyError('Refresh failed', e);
+  }
+}
+
 async function probeHealth() {
-  const data = await api('/api/rigs/health');
-  STATE.health = data.health || {};
-  STATE.locks = data.locks || STATE.locks;
-  renderRigs();
+  try {
+    const data = await api('/api/rigs/health');
+    STATE.health = data.health || {};
+    STATE.locks = data.locks || STATE.locks;
+    renderRigs();
+  } catch (e) {
+    notifyError('Health probe failed', e);
+  }
 }
 
 function renderRigCard(rig) {
@@ -572,7 +611,7 @@ function renderRigCard(rig) {
     <div class="rig-meta">${esc(loadedLine)}</div>
     ${defaultLine}
     <div class="rig-actions">
-      <button class="btn-xs" onclick="editRigById('${esc(rig.id)}')">Edit</button>
+      <button type="button" class="btn-xs" data-action="edit-rig" data-rig-id="${esc(rig.id)}">Edit</button>
       ${setKeyBtn}
     </div>
     ${lockedBy ? `<div class="rig-meta" style="color:#7dd3fc;">Lock: ${esc(lockedBy)}</div>` : ''}
@@ -616,12 +655,12 @@ function renderRuns() {
     const stageHtml = stages.map(st => {
       const pct = st.total > 0 ? Math.min(100, Math.round((st.completed / st.total) * 100)) : (st.status === 'done' ? 100 : 0);
       const fillCls = st.status === 'failed' ? 'failed' : st.status === 'queued' ? 'queued' : '';
-      return `<div class="stage-box">
+      return `<div class="stage-box" data-run-stage="${esc(r.id)}::${esc(st.stage)}">
         <div style="display:flex; justify-content:space-between; font-size:11px;">
-          <b>${esc(st.stage)}</b><span class="mono">${st.completed}/${st.total || '?'} (${pct}%)</span>
+          <b>${esc(st.stage)}</b><span class="mono stage-cnt">${st.completed}/${st.total || '?'} (${pct}%)</span>
         </div>
         <div class="bar-bg"><div class="bar-fill ${fillCls}" style="width:${pct}%"></div></div>
-        <div class="rig-meta">${esc(st.status)} ${st.score_pct != null ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${st.tps != null ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}</div>
+        <div class="rig-meta stage-meta">${esc(st.status)} ${st.score_pct != null ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${st.tps != null ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}</div>
       </div>`;
     }).join('');
     const canCancel = r.status === 'queued' || r.status === 'running' || r.status === 'scoring';
@@ -637,9 +676,9 @@ function renderRuns() {
           ${r.is_frontier_baseline ? '<span class="pill amber">FRONTIER BASELINE</span>' : ''}
         </div>
         <div style="display:flex; gap:6px;">
-          <button onclick="openRunVisuals('${esc(r.id)}')">Visuals</button>
-          <button onclick="toggleLogs('${esc(r.id)}')">Logs</button>
-          ${canCancel ? `<button class="danger" onclick="cancelRun('${esc(r.id)}')">Cancel</button>` : ''}
+          <button type="button" data-action="open-run-visuals" data-run-id="${esc(r.id)}">Visuals</button>
+          <button type="button" data-action="toggle-logs" data-run-id="${esc(r.id)}">Logs</button>
+          ${canCancel ? `<button type="button" class="danger" data-action="cancel-run" data-run-id="${esc(r.id)}">Cancel</button>` : ''}
         </div>
       </div>
       ${r.error ? `<div class="rig-meta" style="color:#fda4af; margin-top:6px;">${esc(r.error)}</div>` : ''}
@@ -651,15 +690,23 @@ function renderRuns() {
 
 async function toggleLogs(runId) {
   if (STATE.openLogs[runId]) { delete STATE.openLogs[runId]; renderRuns(); return; }
-  const data = await api(`/api/runs/${runId}/logs?tail=160`);
-  const chunks = Object.entries(data.logs || {}).map(([k, v]) => `=== ${k} ===\n${v}`);
-  STATE.openLogs[runId] = chunks.join('\n\n') || '(no logs yet)';
-  renderRuns();
+  try {
+    const data = await api(`/api/runs/${encodeURIComponent(runId)}/logs?tail=160`);
+    const chunks = Object.entries(data.logs || {}).map(([k, v]) => `=== ${k} ===\n${v}`);
+    STATE.openLogs[runId] = chunks.join('\n\n') || '(no logs yet)';
+    renderRuns();
+  } catch (e) {
+    notifyError('Load logs failed', e);
+  }
 }
 
 async function cancelRun(runId) {
-  await api(`/api/runs/${runId}/cancel`, { method: 'POST' });
-  await refreshAll();
+  try {
+    await api(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+    await refreshRunsAndRigs();
+  } catch (e) {
+    notifyError('Cancel failed', e);
+  }
 }
 
 async function importExisting() {
@@ -680,12 +727,16 @@ function setLeaderFilter(f) {
 }
 
 async function loadLeaderboard() {
-  const inc = document.getElementById('showAaRef').checked;
-  const data = await api(`/api/leaderboard?include_aa_ref=${inc}`);
-  STATE.leaderboard = data.rows || [];
-  STATE.aaRef = data.aa_reference || null;
-  renderLeaderboard();
-  renderScatter();
+  try {
+    const inc = document.getElementById('showAaRef').checked;
+    const data = await api(`/api/leaderboard?include_aa_ref=${inc}`);
+    STATE.leaderboard = data.rows || [];
+    STATE.aaRef = data.aa_reference || null;
+    renderLeaderboard();
+    renderScatter();
+  } catch (e) {
+    notifyError('Leaderboard load failed', e);
+  }
 }
 
 function renderLeaderboard() {
@@ -736,23 +787,21 @@ function renderLeaderboard() {
 
 function renderScatter() {
   const wrap = document.getElementById('scatterWrap');
-  const pts = STATE.leaderboard.filter(r => {
-    const y = r.headroom_v3 ?? r.headroom_det_5p ?? r.continuity_v2;
-    return typeof y === 'number';
-  });
+  const scoreY = r => r.headroom_v3 ?? r.headroom_det_5p ?? r.continuity_v2 ?? r.gambit_upstream;
+  const pts = STATE.leaderboard.filter(r => typeof scoreY(r) === 'number');
   if (!pts.length) { wrap.innerHTML = '<div class="empty">Run or import scored assessments to render the scatter plot.</div>'; return; }
   const W = 540, H = 260, P = 36;
   const maxX = Math.max(20, ...pts.map(p => p.solo_off_median_tps || 0)) * 1.15;
   const sx = v => P + (Math.min(maxX, v || 0) / maxX) * (W - 2 * P);
   const sy = v => H - P - (Math.max(0, Math.min(100, v)) / 100) * (H - 2 * P);
   const refs = pts.filter(p => p.is_frontier_baseline).map(p => {
-    const yv = p.headroom_v3 ?? p.headroom_det_5p ?? p.continuity_v2;
+    const yv = scoreY(p);
     const yy = sy(yv);
     return `<line x1="${P}" y1="${yy}" x2="${W-P}" y2="${yy}" stroke="#f59e0b" stroke-dasharray="5,4" opacity="0.65"/>
             <text x="${W-P-2}" y="${yy-4}" text-anchor="end" fill="#fcd34d" font-size="10">${esc(p.pack)} ${yv.toFixed(1)}%</text>`;
   }).join('');
   const dots = pts.filter(p => !p.is_frontier_baseline).map(p => {
-    const yv = p.headroom_v3 ?? p.headroom_det_5p ?? p.continuity_v2;
+    const yv = scoreY(p);
     return `<circle cx="${sx(p.solo_off_median_tps || 0)}" cy="${sy(yv)}" r="6" fill="#38bdf8" stroke="#0b1220" stroke-width="1.5"/>
             <text x="${sx(p.solo_off_median_tps || 0)+8}" y="${sy(yv)+3}" fill="#e6ecf8" font-size="10">${esc(p.pack)}</text>`;
   }).join('');
@@ -838,13 +887,25 @@ function renderVisualGallery() {
         <b style="font-size:12px;">${esc(it.title)}</b>
         <span style="display:flex; gap:4px;"><span class="pill cyan">${esc(it.stage)}</span><span class="pill ${stCls}">${esc(it.status)}</span></span>
       </div>
-      <iframe sandbox="allow-scripts" src="${esc(it.url)}" loading="lazy" style="width:100%; height:260px; border:1px solid var(--border); border-radius:8px; background:#050810;"></iframe>
+      <div class="vis-3d-slot" style="width:100%; height:260px; border:1px solid var(--border); border-radius:8px; background:#050810; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:12px; text-align:center;">
+        <div class="muted" style="font-size:11px;">Interactive WebGL scene paused to save GPU/WebGL contexts.</div>
+        <button type="button" class="primary btn-xs" data-action="load-3d" data-url="${esc(it.url)}" data-title="${esc(it.title)}">Load Interactive 3D</button>
+      </div>
       <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
         <span class="rig-meta">${esc(it.id)} · ${esc(tokStr)}</span>
-        <button type="button" class="btn-xs primary" data-url="${esc(it.url)}" data-title="${esc(it.title)}" onclick="openVisualModal(this.dataset.url, this.dataset.title)">Open Full-Screen</button>
+        <button type="button" class="btn-xs primary" data-action="open-visual" data-url="${esc(it.url)}" data-title="${esc(it.title)}">Open Full-Screen</button>
       </div>
     </div>`;
   }).join('');
+}
+function loadVisual3D(slotEl, url, title) {
+  if (!slotEl || !url) return;
+  const frame = document.createElement('iframe');
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.src = url;
+  frame.title = title || 'Interactive 3D Scene';
+  frame.style.cssText = 'width:100%; height:260px; border:1px solid var(--border); border-radius:8px; background:#050810;';
+  slotEl.replaceWith(frame);
 }
 function openVisualModal(url, title) {
   document.getElementById('visualModalTitle').textContent = title;
@@ -872,6 +933,8 @@ async function runCompare() {
     if (d.paired_holdout && d.paired_holdout.overall) {
       const o = d.paired_holdout.overall;
       ph = `<div class="pill cyan" style="display:inline-block; margin-bottom:8px;">Paired Holdout: Δ=${o.delta_pp.toFixed(2)} pp CI95 [${o.delta_ci95_pp[0]}, ${o.delta_ci95_pp[1]}] · McNemar p=${o.exact_mcnemar_p.toExponential(2)} · gains=${o.gains} losses=${o.losses} · cond loss=${o.conditional_loss_pct ?? 'n/a'}%</div>`;
+    } else if (d.paired_holdout && d.paired_holdout.error) {
+      ph = `<div class="pill red" style="display:inline-block; margin-bottom:8px;">Paired Holdout error: ${esc(d.paired_holdout.error)}</div>`;
     }
     out.innerHTML = ph + `<div class="table-wrap"><table><thead><tr><th>Pillar</th><th>Ref</th><th>Cand</th><th>Delta</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   } catch (e) { out.innerHTML = `<span class="pill red">${esc(e.message)}</span>`; }
@@ -880,30 +943,36 @@ async function runCompare() {
 async function generateExport(fmt) {
   const cur = document.getElementById('expCur').value;
   if (!cur) { alert('Select a Current Wave Run.'); return; }
-  const res = await api('/api/export/wave', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({
-      baseline_id: document.getElementById('expBase').value || null,
-      prev_id: document.getElementById('expPrev').value || null,
-      current_id: cur,
-      format: fmt,
-    }),
-  });
-  const text = fmt === 'retina_json' ? JSON.stringify(res.card, null, 2) : res.markdown;
-  STATE.lastExportText = text;
-  STATE.lastExportExt = fmt === 'retina_json' ? 'json' : 'md';
-  document.getElementById('exportPreview').textContent = text;
-  const badge = document.getElementById('opsecBadge');
-  badge.textContent = `OpSec Hits: ${res.opsec_hit_count}`;
-  badge.className = 'pill ' + (res.opsec_hit_count === 0 ? 'green' : 'red');
+  try {
+    const res = await api('/api/export/wave', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({
+        baseline_id: document.getElementById('expBase').value || null,
+        prev_id: document.getElementById('expPrev').value || null,
+        current_id: cur,
+        format: fmt,
+      }),
+    });
+    const text = fmt === 'retina_json' ? JSON.stringify(res.card, null, 2) : res.markdown;
+    STATE.lastExportText = text;
+    STATE.lastExportExt = fmt === 'retina_json' ? 'json' : 'md';
+    document.getElementById('exportPreview').textContent = text;
+    const badge = document.getElementById('opsecBadge');
+    badge.textContent = `OpSec Hits: ${res.opsec_hit_count}`;
+    badge.className = 'pill ' + (res.opsec_hit_count === 0 ? 'green' : 'red');
+  } catch (e) {
+    notifyError('Export failed', e);
+  }
 }
 function copyExport() { navigator.clipboard?.writeText(STATE.lastExportText || ''); }
 function downloadExport() {
   if (!STATE.lastExportText) return;
+  const blobUrl = URL.createObjectURL(new Blob([STATE.lastExportText], { type: 'text/plain' }));
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([STATE.lastExportText], { type: 'text/plain' }));
+  a.href = blobUrl;
   a.download = `openllms-wave-export.${STATE.lastExportExt}`;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 }
 
 function provTag(st) {
@@ -941,13 +1010,21 @@ function selectAllStages(checked) {
   document.querySelectorAll('.lr-stage').forEach(cb => cb.checked = checked);
   updateSelectedStageCount();
 }
-function selectUniqueStages() {
-  const skip = new Set(['iq_fast', 'iq_headroom', 'quant_screen', 'benchcad_all']);
+function selectCompatibleStages() {
+  const rigIds = Array.from(document.querySelectorAll('.lr-rig:checked')).map(cb => cb.value);
+  const selectedRigs = rigIds.map(id => STATE.rigs.find(r => r.id === id)).filter(Boolean);
+  const noLocalEndpoint = selectedRigs.length > 0 && selectedRigs.every(r =>
+    r.kind === 'cli_headless' || (r.kind === 'cloud_api' && !(r.base_url || '').trim())
+  );
   document.querySelectorAll('.lr-stage').forEach(cb => {
-    const id = cb.value;
-    const st = STATE.stages[id] || {};
-    const isIndivIq = id.startsWith('iq_') && id !== 'iq_v2';
-    cb.checked = !skip.has(id) && !isIndivIq && !st.requires_hf_token;
+    const st = STATE.stages[cb.value] || {};
+    if (st.requires_hf_token) {
+      cb.checked = false;
+    } else if (noLocalEndpoint && st.local_only) {
+      cb.checked = false;
+    } else {
+      cb.checked = true;
+    }
   });
   updateSelectedStageCount();
 }
@@ -975,8 +1052,8 @@ function openLaunchModal() {
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
         <b style="font-size:11px; color:var(--accent); text-transform:uppercase;">${esc(fam)} (${items.length})</b>
         <span style="display:flex; gap:6px;">
-          <button type="button" class="btn-xs" onclick="toggleFamilyStages('${esc(fam)}', true)">All</button>
-          <button type="button" class="btn-xs" onclick="toggleFamilyStages('${esc(fam)}', false)">None</button>
+          <button type="button" class="btn-xs" data-action="family-stages" data-family="${esc(fam)}" data-checked="true">All</button>
+          <button type="button" class="btn-xs" data-action="family-stages" data-family="${esc(fam)}" data-checked="false">None</button>
         </span>
       </div>
       <div class="check-grid" style="margin-bottom:0;">
@@ -998,6 +1075,7 @@ async function submitLaunch() {
   const stages = Array.from(document.querySelectorAll('.lr-stage:checked')).map(cb => cb.value);
   if (!rig_ids.length) { alert('Select at least one target rig.'); return; }
   if (!stages.length) { alert('Select at least one stage.'); return; }
+  const rawTemp = document.getElementById('launchTemp').value.trim();
   const payload = {
     rig_ids,
     preset: document.getElementById('launchPreset').value,
@@ -1008,17 +1086,19 @@ async function submitLaunch() {
     is_frontier_baseline: document.getElementById('launchFrontier').checked,
     options: {
       effort: document.getElementById('launchEffort').value,
-      temperature: parseFloat(document.getElementById('launchTemp').value || '0'),
+      temperature: rawTemp === '' ? null : parseFloat(rawTemp),
       concurrency: parseInt(document.getElementById('launchConc').value || '16', 10),
       fast_mode: document.getElementById('launchFastMode').checked,
       judge_url: document.getElementById('launchJudgeUrl').value.trim(),
       judge_model: document.getElementById('launchJudgeModel').value.trim(),
+      judge_provider: document.getElementById('launchJudgeProvider').value.trim(),
+      judge_api_key_env: document.getElementById('launchJudgeKeyEnv').value.trim(),
     },
   };
   try {
     await api('/api/runs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
     closeModal('launchModal');
-    await refreshAll();
+    await refreshRunsAndRigs();
   } catch (e) { alert('Launch failed: ' + e.message); }
 }
 
@@ -1052,6 +1132,7 @@ function editRigById(id) {
   document.getElementById('cfgUrl').value = rig.base_url || '';
   document.getElementById('cfgDefaultModel').value = rig.default_model || '';
   document.getElementById('cfgEnv').value = rig.api_key_env || '';
+  document.getElementById('cfgTokenCmd').value = rig.token_cmd || '';
   document.getElementById('cfgCliPath').value = rig.cli_path || '';
   document.getElementById('cfgMembers').value = (rig.members || []).join(', ');
   document.getElementById('cfgMaxConc').value = rig.max_concurrent_runs || 1;
@@ -1072,6 +1153,7 @@ function resetRigForm() {
   document.getElementById('cfgUrl').value = '';
   document.getElementById('cfgDefaultModel').value = '';
   document.getElementById('cfgEnv').value = '';
+  document.getElementById('cfgTokenCmd').value = '';
   document.getElementById('cfgCliPath').value = '';
   document.getElementById('cfgMembers').value = '';
   document.getElementById('cfgMaxConc').value = 1;
@@ -1087,6 +1169,7 @@ function syncCfgFieldVisibility() {
   document.getElementById('wrapCfgCli').classList.toggle('hidden', kind !== 'cli_headless');
   document.getElementById('wrapCfgMembers').classList.toggle('hidden', kind !== 'local_cluster');
   document.getElementById('wrapCfgEnv').classList.toggle('hidden', kind === 'cli_headless');
+  document.getElementById('wrapCfgTokenCmd').classList.toggle('hidden', kind === 'cli_headless');
 }
 function renderQuickFleet() {
   const targets = STATE.rigs.filter(r => r.kind === 'local_rig' || r.kind === 'local_cluster');
@@ -1128,13 +1211,13 @@ function renderConfigList() {
     STATE.rigs.map(r => {
       const sel = STATE.selectedRigId === r.id ? 'selected' : '';
       const info = r.kind === 'cli_headless' ? (r.cli_path || 'auto-detect') : (r.base_url || r.api_key_env || '');
-      return `<tr class="cfg-row ${sel}" onclick="editRigById('${esc(r.id)}')">
+      return `<tr class="cfg-row ${sel}" data-action="edit-rig" data-rig-id="${esc(r.id)}">
         <td class="mono">${esc(r.id)}</td><td>${esc(r.kind)}</td><td>${esc(r.provider)}</td>
         <td class="mono">${esc(info)}</td>
-        <td onclick="event.stopPropagation()" style="display:flex; gap:6px; justify-content:flex-end;">
-          <button class="btn-xs" onclick="editRigById('${esc(r.id)}')">Edit</button>
-          <button class="btn-xs" onclick="testRigById('${esc(r.id)}')">Test</button>
-          <button class="btn-xs danger" onclick="deleteRig('${esc(r.id)}')">Delete</button>
+        <td style="display:flex; gap:6px; justify-content:flex-end;">
+          <button type="button" class="btn-xs" data-action="edit-rig" data-rig-id="${esc(r.id)}">Edit</button>
+          <button type="button" class="btn-xs" data-action="test-rig" data-rig-id="${esc(r.id)}">Test</button>
+          <button type="button" class="btn-xs danger" data-action="delete-rig" data-rig-id="${esc(r.id)}">Delete</button>
         </td>
       </tr>`;
     }).join('') + `</tbody></table></div>`;
@@ -1150,6 +1233,7 @@ function readRigFormPayload() {
     base_url: document.getElementById('cfgUrl').value.trim(),
     default_model: document.getElementById('cfgDefaultModel').value.trim(),
     api_key_env: document.getElementById('cfgEnv').value.trim(),
+    token_cmd: document.getElementById('cfgTokenCmd').value.trim(),
     cli_path: document.getElementById('cfgCliPath').value.trim(),
     members: membersRaw ? membersRaw.split(',').map(s => s.trim()).filter(Boolean) : [],
     max_concurrent_runs: parseInt(document.getElementById('cfgMaxConc').value || '1', 10),
@@ -1193,33 +1277,47 @@ async function saveRig() {
   }
 }
 async function deleteRig(id) {
-  await api(`/api/rigs/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  if (STATE.selectedRigId === id) resetRigForm();
-  await refreshAll();
-  renderConfigList();
+  try {
+    await api(`/api/rigs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (STATE.selectedRigId === id) resetRigForm();
+    await refreshRunsAndRigs();
+    renderConfigList();
+  } catch (e) {
+    notifyError('Delete rig failed', e);
+  }
 }
 async function loadEnvVars() {
-  const data = await api('/api/env');
-  STATE.envVars = data.vars || {};
-  document.getElementById('envVarsBody').innerHTML = Object.entries(STATE.envVars).map(([name, info]) => {
-    const badge = info.is_set ? `<span class="pill green">SET (${esc(info.source)})</span>` : `<span class="pill amber">UNSET</span>`;
-    return `<tr>
-      <td class="mono">${esc(name)}</td>
-      <td>${badge}</td>
-      <td><input type="password" id="env_${esc(name)}" placeholder="${info.is_set ? 'Enter new value to rotate' : 'Paste value'}"></td>
-      <td style="display:flex; gap:6px; justify-content:flex-end;">
-        <button class="btn-xs primary" onclick="saveEnvVar('${esc(name)}')">Save</button>
-        <button class="btn-xs danger" onclick="clearEnvVar('${esc(name)}')">Clear</button>
-      </td>
-    </tr>`;
-  }).join('');
+  try {
+    const data = await api('/api/env');
+    STATE.envVars = data.vars || {};
+    document.getElementById('envVarsBody').innerHTML = Object.entries(STATE.envVars).map(([name, info]) => {
+      const badge = info.is_set ? `<span class="pill green">SET (${esc(info.source)})</span>` : `<span class="pill amber">UNSET</span>`;
+      return `<tr>
+        <td class="mono">${esc(name)}</td>
+        <td>${badge}</td>
+        <td><input type="password" id="env_${esc(name)}" placeholder="${info.is_set ? 'Enter new value to rotate' : 'Paste value'}"></td>
+        <td style="display:flex; gap:6px; justify-content:flex-end;">
+          <button type="button" class="btn-xs primary" data-action="save-env" data-env-name="${esc(name)}">Save</button>
+          <button type="button" class="btn-xs danger" data-action="clear-env" data-env-name="${esc(name)}">Clear</button>
+        </td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    notifyError('Load API keys failed', e);
+  }
 }
 async function saveEnvVar(name) {
-  const val = document.getElementById('env_' + name).value;
+  const inp = document.getElementById('env_' + name);
+  const val = inp ? inp.value : '';
   const st = document.getElementById('envStatus');
+  if (!val.trim()) {
+    st.style.color = '#fcd34d';
+    st.textContent = `Refused empty value for ${name}. Use Clear to unset it.`;
+    return;
+  }
   try {
     await api('/api/env', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name, value: val }) });
-    document.getElementById('env_' + name).value = '';
+    if (inp) inp.value = '';
     await loadEnvVars();
     await probeHealth();
     st.style.color = '#6ee7b7';
@@ -1243,15 +1341,90 @@ async function clearEnvVar(name) {
   }
 }
 
+document.addEventListener('click', ev => {
+  const el = ev.target.closest('[data-action]');
+  if (!el) return;
+  const act = el.dataset.action;
+  if (act === 'edit-rig') { ev.stopPropagation(); editRigById(el.dataset.rigId); }
+  else if (act === 'test-rig') { ev.stopPropagation(); testRigById(el.dataset.rigId); }
+  else if (act === 'delete-rig') { ev.stopPropagation(); deleteRig(el.dataset.rigId); }
+  else if (act === 'open-run-visuals') openRunVisuals(el.dataset.runId);
+  else if (act === 'toggle-logs') toggleLogs(el.dataset.runId);
+  else if (act === 'cancel-run') cancelRun(el.dataset.runId);
+  else if (act === 'family-stages') toggleFamilyStages(el.dataset.family, el.dataset.checked === 'true');
+  else if (act === 'save-env') saveEnvVar(el.dataset.envName);
+  else if (act === 'clear-env') clearEnvVar(el.dataset.envName);
+  else if (act === 'open-visual') openVisualModal(el.dataset.url, el.dataset.title);
+  else if (act === 'load-3d') loadVisual3D(el.closest('.vis-3d-slot'), el.dataset.url, el.dataset.title);
+});
+
+function scheduleRunsReload() {
+  clearTimeout(STATE.sseReloadTimer);
+  STATE.sseReloadTimer = setTimeout(() => {
+    refreshRunsAndRigs().catch(e => notifyError('Live update failed', e));
+  }, 800);
+}
+
+function patchStageProgressInPlace(ev) {
+  const runId = ev.run_id;
+  const stage = ev.stage || ev.payload?.stage;
+  if (!runId || !stage) return false;
+  const run = STATE.runs.find(r => r.id === runId);
+  if (!run) return false;
+  const p = ev.payload || {};
+  run.stage_progress = run.stage_progress || [];
+  let st = run.stage_progress.find(x => x.stage === stage);
+  if (!st) return false; // Fall back to debounced reload so new stage card appears.
+  if (p.status) st.status = p.status;
+  if (typeof p.completed === 'number') st.completed = p.completed;
+  if (typeof p.total === 'number' && p.total > 0) st.total = p.total;
+  if (p.score_pct != null) st.score_pct = p.score_pct;
+  if (p.tps != null) st.tps = p.tps;
+  if (typeof p.leaks === 'number') st.leaks = p.leaks;
+  if (typeof p.errors === 'number') st.errors = p.errors;
+  const box = document.querySelector(`[data-run-stage="${CSS.escape(runId + '::' + stage)}"]`);
+  if (!box) return false;
+  const pct = st.total > 0 ? Math.min(100, Math.round((st.completed / st.total) * 100)) : (st.status === 'done' ? 100 : 0);
+  const cnt = box.querySelector('.stage-cnt');
+  if (cnt) cnt.textContent = `${st.completed}/${st.total || '?'} (${pct}%)`;
+  const fill = box.querySelector('.bar-fill');
+  if (fill) {
+    fill.style.width = `${pct}%`;
+    fill.className = 'bar-fill' + (st.status === 'failed' ? ' failed' : st.status === 'queued' ? ' queued' : '');
+  }
+  const meta = box.querySelector('.stage-meta');
+  if (meta) {
+    meta.textContent = `${st.status} ${st.score_pct != null ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${st.tps != null ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}`.trim();
+  }
+  return true;
+}
+
 function connectSSE() {
   const es = new EventSource('/api/events');
   const dot = document.getElementById('sseDot');
   es.onopen = () => dot.className = 'dot ok';
   es.onerror = () => dot.className = 'dot warn';
-  es.onmessage = () => refreshAll();
+  es.onmessage = raw => {
+    let ev;
+    try { ev = JSON.parse(raw.data); } catch { return; }
+    if (!ev || ev.kind === 'hello') return;
+    if (ev.kind === 'stage_progress') {
+      if (!patchStageProgressInPlace(ev)) scheduleRunsReload();
+      return;
+    }
+    if (['run_queued', 'run_started', 'stage_done', 'run_finished', 'run_cancelled'].includes(ev.kind)) {
+      if (ev.payload?.locks) {
+        STATE.locks = ev.payload.locks;
+        renderRigs();
+      }
+      scheduleRunsReload();
+    }
+  };
 }
 
-refreshAll().then(() => { probeHealth(); connectSSE(); });
+Promise.all([loadPresets(), refreshRunsAndRigs()])
+  .then(() => { probeHealth(); connectSSE(); })
+  .catch(e => { notifyError('Dashboard startup failed', e); connectSSE(); });
 </script>
 </body>
 </html>

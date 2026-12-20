@@ -427,7 +427,7 @@ def main() -> int:
     ap.add_argument("--thinking-max-tokens", type=int, default=4096, help="Minimum max_tokens for thinking low/max modes on standard servers")
     ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
     ap.add_argument("--max-effort", default="max", help="reasoning_effort value for the max thinking mode (default: max; e.g. high on strict servers)")
-    ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
+    ap.add_argument("--api-key", default=os.environ.get("OPENLLMS_API_KEY", ""))
     ap.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -555,6 +555,7 @@ def main() -> int:
     total_planned = len(workloads) * len(modes) * args.reps
     done_runs = 0
     total_leaks = 0
+    total_errors = 0
     for wname, wbase in workloads:
         if wname == "Agentic":
             # Pre-warm the ~7K Agentic repo prefix immediately before Agentic so cache stays hot
@@ -594,6 +595,8 @@ def main() -> int:
                 wres["leaks"] += int(r["leak"])
                 wres["valid_count"] += int(valid)
                 wres["total_runs"] += 1
+                if not r.get("ok"):
+                    total_errors += 1
                 if emitter is not None:
                     emitter.emit(
                         "c1_5w",
@@ -603,7 +606,7 @@ def main() -> int:
                         total=total_planned,
                         tps=r.get("decode_tps"),
                         leaks=total_leaks,
-                        errors=0 if r.get("ok") else 1,
+                        errors=total_errors,
                     )
                 if r.get("ok") and r["ttft_ms"] is not None:
                     all_ttfts.append(r["ttft_ms"])

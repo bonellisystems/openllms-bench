@@ -43,7 +43,7 @@ _PLACEHOLDER_URLS = frozenset(
 )
 _RIG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
-_RAW_SECRET_RE = re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.)[A-Za-z0-9_\-]{12,}\b")
+_RAW_SECRET_RE = re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.|hf_|ghp_|github_pat_|AKIA)[A-Za-z0-9_\-]{12,}\b")
 _DOTENV_LOCK = threading.Lock()
 
 
@@ -103,10 +103,13 @@ def get_env_status(path: str | Path | None = None, extra_vars: list[str] | tuple
             names.append(cand)
     out: dict[str, dict[str, Any]] = {}
     for var in names:
-        if var in file_vals and file_vals[var]:
+        env_v = os.environ.get(var)
+        file_v = file_vals.get(var)
+        if env_v:
+            src = "dotenv" if (file_v and env_v == file_v) else "process"
+            out[var] = {"is_set": True, "source": src}
+        elif file_v:
             out[var] = {"is_set": True, "source": "dotenv"}
-        elif os.environ.get(var):
-            out[var] = {"is_set": True, "source": "process"}
         else:
             out[var] = {"is_set": False, "source": "unset"}
     return out
@@ -160,12 +163,18 @@ def validate_rig(rig: dict[str, Any], known_ids: set[str] | None = None) -> dict
     if kind == "local_cluster":
         if not members:
             raise ValueError(f"Cluster {rid!r} must specify non-empty 'members'")
+        if rid in members:
+            raise ValueError(f"Cluster {rid!r} cannot list itself as a member")
         if known_ids is not None:
             missing = [m for m in members if m not in known_ids]
             if missing:
                 raise ValueError(f"Cluster {rid!r} references unknown members: {missing}")
 
-    max_conc = int(rig.get("max_concurrent_runs") or (1 if kind in ("local_rig", "local_cluster", "cli_headless") else 2))
+    raw_mc = rig.get("max_concurrent_runs")
+    if raw_mc is None or raw_mc == "":
+        max_conc = 1 if kind in ("local_rig", "local_cluster", "cli_headless") else 2
+    else:
+        max_conc = int(raw_mc)
     if max_conc < 1:
         raise ValueError("max_concurrent_runs must be >= 1")
 
@@ -270,6 +279,12 @@ class RigRegistry:
             new_rigs = [r for r in rigs if r.get("id") != rig_id]
             if len(new_rigs) == len(rigs):
                 return False
+            for r in new_rigs:
+                if r.get("kind") == "local_cluster" and rig_id in (r.get("members") or []):
+                    remaining = [m for m in (r.get("members") or []) if m != rig_id]
+                    if not remaining:
+                        raise ValueError(f"Cannot delete {rig_id!r}: it is the last member of cluster {r.get('id')!r}")
+                    r["members"] = remaining
             self._write_raw(new_rigs)
             return True
 
@@ -311,7 +326,7 @@ async def probe_single_rig(
         if auth_mode == "oauth_adc":
             has_proj = bool(os.environ.get("GOOGLE_CLOUD_PROJECT"))
             has_gcloud = bool(find_cli_binary("gcloud"))
-            ok = has_gcloud or has_proj
+            ok = has_gcloud and has_proj
             return {
                 "id": rid,
                 "status": "configured" if ok else "needs_auth",
@@ -352,8 +367,9 @@ async def probe_single_rig(
     is_placeholder = base_url in _PLACEHOLDER_URLS
     headers: dict[str, str] = {}
     env_name = str(rig.get("api_key_env") or "")
-    if env_name and os.environ.get(env_name):
-        headers["Authorization"] = f"Bearer {os.environ[env_name]}"
+    tok = (os.environ.get(env_name, "") if env_name else "") or (os.environ.get("OPENLLMS_API_KEY", "") if not env_name else "")
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     try:
         async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
             resp = await client.get(f"{base_url}/models", headers=headers)

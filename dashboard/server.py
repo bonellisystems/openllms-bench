@@ -137,7 +137,7 @@ def _collect_run_visuals(run_dir: Path, run_id: str) -> list[dict[str, Any]]:
         except Exception:
             continue
         briefs = {
-            str(it.get("id")): str(it.get("prompt") or "").splitlines()[0]
+            str(it.get("id")): (str(it.get("prompt") or "").splitlines() or [str(it.get("id"))])[0]
             for it in (doc.get("items") or [])
             if isinstance(it, dict) and it.get("id")
         }
@@ -179,6 +179,8 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -191,10 +193,24 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(data)
 
-        def _read_json_body(self) -> dict[str, Any]:
+        def _check_csrf(self) -> bool:
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                host = (urlparse(origin).hostname or "").lower()
+                if host not in ("127.0.0.1", "localhost", "::1"):
+                    self.close_connection = True
+                    self._send_json(403, {"detail": f"Cross-origin request rejected: {origin}"})
+                    return False
+            return True
+
+        def _read_json_body(self, *, require_json_ct: bool = False) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
             if length < 0 or length > 4 * 1024 * 1024:
                 raise ValueError("Invalid Content-Length")
+            if require_json_ct and length > 0:
+                ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ct != "application/json":
+                    raise PermissionError("Content-Type must be application/json")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             obj = json.loads(raw.decode("utf-8"))
             if not isinstance(obj, dict):
@@ -202,6 +218,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             return obj
 
         def _handle_sse(self) -> None:
+            self.close_connection = True
             q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=256)
 
             def _cb(msg: dict[str, Any]) -> None:
@@ -316,6 +333,8 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                     return
                 try:
                     self._send_json(200, orch.read_logs(parts[2], stage=_q("stage"), tail=tail))
+                except ValueError as exc:
+                    self._send_json(400, {"detail": str(exc)})
                 except FileNotFoundError as exc:
                     self._send_json(404, {"detail": str(exc)})
                 return
@@ -360,9 +379,10 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                         target.read_bytes(),
                         extra_headers={
                             "Content-Security-Policy": (
+                                "sandbox allow-scripts; "
                                 "default-src 'self' 'unsafe-inline' 'unsafe-eval' "
-                                "https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com data: blob:; "
-                                "connect-src 'none';"
+                                "https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com https://esm.sh data: blob:; "
+                                "connect-src data: blob:;"
                             ),
                             "Cache-Control": "no-store",
                         },
@@ -384,17 +404,24 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 if _q("format", "markdown") == "retina_json":
                     self._send_json(200, export_retina_card_json(rec))
                     return
-                frontier = [r for r in store.list_runs(limit=100) if r.get("is_frontier_baseline")]
+                frontier = store.list_frontier_runs()
                 self._send_json(200, export_wave_markdown(rec, frontier_runs=frontier))
                 return
 
             self._send_json(404, {"detail": "Not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_csrf():
+                return
             path = urlparse(self.path).path.rstrip("/") or "/"
             try:
-                body = self._read_json_body()
+                body = self._read_json_body(require_json_ct=True)
+            except PermissionError as exc:
+                self.close_connection = True
+                self._send_json(415, {"detail": str(exc)})
+                return
             except ValueError as exc:
+                self.close_connection = True
                 self._send_json(400, {"detail": str(exc)})
                 return
 
@@ -462,7 +489,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                     return
                 prev = store.get_run(str(body["prev_id"])) if body.get("prev_id") else None
                 base = store.get_run(str(body["baseline_id"])) if body.get("baseline_id") else None
-                frontier = [r for r in store.list_runs(limit=100) if r.get("is_frontier_baseline")]
+                frontier = store.list_frontier_runs()
                 if body.get("format") == "retina_json":
                     self._send_json(200, export_retina_card_json(cur))
                     return
@@ -491,14 +518,21 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             self._send_json(404, {"detail": "Not found"})
 
         def do_PUT(self) -> None:  # noqa: N802
+            if not self._check_csrf():
+                return
             path = urlparse(self.path).path.rstrip("/") or "/"
             parts = [unquote(p) for p in path.split("/") if p]
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "rigs":
                 try:
-                    body = self._read_json_body()
+                    body = self._read_json_body(require_json_ct=True)
                     body["id"] = parts[2]
                     saved = registry.upsert_rig(body)
+                except PermissionError as exc:
+                    self.close_connection = True
+                    self._send_json(415, {"detail": str(exc)})
+                    return
                 except ValueError as exc:
+                    self.close_connection = True
                     self._send_json(400, {"detail": str(exc)})
                     return
                 self._send_json(200, {"rig": saved})
@@ -506,10 +540,16 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             self._send_json(404, {"detail": "Not found"})
 
         def do_DELETE(self) -> None:  # noqa: N802
+            if not self._check_csrf():
+                return
             path = urlparse(self.path).path.rstrip("/") or "/"
             parts = [unquote(p) for p in path.split("/") if p]
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "rigs":
-                ok = registry.delete_rig(parts[2])
+                try:
+                    ok = registry.delete_rig(parts[2])
+                except ValueError as exc:
+                    self._send_json(400, {"detail": str(exc)})
+                    return
                 if not ok:
                     self._send_json(404, {"detail": "Rig not found"})
                     return
