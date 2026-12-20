@@ -33,6 +33,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -851,7 +852,11 @@ def mmlu_prompt(r):
 
 
 def mmlu_grade(r, text):
-    m = re.findall(r"(?:\*\*Answer:\*\*|\*\*Answer\*\*:|Answer:)\s*(?:\*\*)?[(\[]*([A-J])(?:\*\*)?(?:[)\].]|\s*$)", text, re.M)
+    m = re.findall(
+        r"(?:\*\*Answer:\*\*|\*\*Answer\*\*:|Answer:)\s*(?:\*\*)?[(\[]*([A-J])(?:\*\*)?(?:[)\].:,]|\s*[-–—]|\s+\(|\s*$)",
+        text,
+        re.M,
+    )
     got = m[-1] if m else None
     return got == r["answer"], got, r["answer"]
 
@@ -1529,14 +1534,27 @@ def run_structured_and_tools(args, modes, sampling):
 
 
 def eval_python_sandbox(code_text, test_snippet):
-    py_blocks = re.findall(r"```(?:python[\d.]*|py)[ \t]*\r?\n(.*?)\r?\n?```", code_text, re.S | re.I)
-    any_blocks = py_blocks or re.findall(r"```[ \t]*\r?\n(.*?)\r?\n?```", code_text, re.S)
-    code = max(any_blocks, key=len) if any_blocks else code_text
+    blocks = [
+        (m.group(1).strip(), m.group(2))
+        for m in re.finditer(r"```([^\r\n`]*)\r?\n(.*?)\r?\n?```", code_text, re.S)
+    ]
+    py_blocks = [
+        blk for lang, blk in blocks
+        if lang and re.fullmatch(r"(?:python[\d.]*|py)", lang.split()[0], re.I)
+    ]
+    untagged_blocks = [blk for lang, blk in blocks if not lang]
+    cand_blocks = py_blocks or untagged_blocks
+    code = max(cand_blocks, key=len) if cand_blocks else code_text
     safe_env = {
         k: v for k, v in os.environ.items()
         if k in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "LANG", "LC_ALL")
     }
+    docker_env = dict(safe_env)
+    for dk in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "XDG_RUNTIME_DIR"):
+        if dk in os.environ:
+            docker_env[dk] = os.environ[dk]
     d = os.path.realpath(tempfile.mkdtemp(prefix="stdbench-"))
+    cname = None
     try:
         path = os.path.join(d, "sol.py")
         Path(path).write_text(code + "\n\n" + test_snippet + "\n", encoding="utf-8")
@@ -1545,37 +1563,47 @@ def eval_python_sandbox(code_text, test_snippet):
             p = subprocess.run(cmd, cwd=d, env=safe_env, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
             return p.returncode == 0, (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1][:120]
         if shutil.which("docker"):
+            cname = f"stdbench-{uuid.uuid4().hex}"
             docker_cmd = [
-                "docker", "run", "--rm", "--network=none", "--read-only",
+                "docker", "run", "--name", cname, "--rm", "--network=none", "--read-only",
                 "--cap-drop=ALL", "--pids-limit=64", "--memory=512m",
                 "-v", f"{d}:/work:ro", "-w", "/work",
                 "python:3.12-slim", "python", "-I", "/work/sol.py",
             ]
-            p = subprocess.run(docker_cmd, env=safe_env, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+            p = subprocess.run(docker_cmd, env=docker_env, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
             stderr_lines = p.stderr.decode(errors="replace").strip().splitlines()
             if p.returncode != 0 and any("cannot connect to the docker daemon" in ln.lower() or "error during connect" in ln.lower() for ln in stderr_lines):
                 return False, "sandbox_unavailable: docker daemon not running"
             return p.returncode == 0, (stderr_lines or [""])[-1][:120]
         return False, "sandbox_unavailable: requires macOS sandbox-exec or Docker"
     except subprocess.TimeoutExpired:
+        if cname:
+            subprocess.run(["docker", "rm", "-f", cname], env=docker_env, capture_output=True)
         return False, "timeout"
     except FileNotFoundError:
         return False, "sandbox_unavailable"
+    except BaseException:
+        if cname:
+            subprocess.run(["docker", "rm", "-f", cname], env=docker_env, capture_output=True)
+        raise
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
 
-def check_degeneration(text):
+def check_degeneration(text, *, allow_short=False):
     """Detect repetition loops / degeneration on long 4K-8K+ outputs."""
     words = re.findall(r"\S+", text)
     n_words = len(words)
-    if n_words < 100:
+    if n_words < 100 and not allow_short:
         return {"degenerate": True, "reason": "too_short", "words": n_words, "repeat16_ratio": 0.0, "max_consec_line": 0, "tail_200_repeats": 0, "max_sub64_repeats": 0}
 
     # 16-word n-gram repeat fraction
-    ngrams16 = [tuple(words[i:i + 16]) for i in range(n_words - 15)]
-    uniq16 = len(set(ngrams16))
-    rep16 = 1.0 - (uniq16 / max(len(ngrams16), 1))
+    if n_words >= 16:
+        ngrams16 = [tuple(words[i:i + 16]) for i in range(n_words - 15)]
+        uniq16 = len(set(ngrams16))
+        rep16 = 1.0 - (uniq16 / max(len(ngrams16), 1))
+    else:
+        rep16 = 0.0
 
     # Max consecutive identical non-empty lines
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -1682,7 +1710,7 @@ def run_spot_and_long_output(args, modes, sampling):
                 c_txt = r_long.get("content_text") or ""
                 r_txt = r_long.get("reasoning_text") or ""
                 c_deg = check_degeneration(c_txt) if c_txt.strip() else None
-                r_deg = check_degeneration(r_txt) if r_txt.strip() else None
+                r_deg = check_degeneration(r_txt, allow_short=True) if r_txt.strip() else None
                 if c_deg and r_deg:
                     deg = dict(c_deg)
                     deg["reasoning_degenerate"] = r_deg["degenerate"]

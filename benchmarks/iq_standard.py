@@ -210,7 +210,7 @@ def _sample_score_fraction(sample: Any) -> float | None:
         return 1.0
     if val == "I":
         return 0.0
-    return 0.0
+    return None
 
 
 def _sample_is_correct(sample: Any) -> bool:
@@ -506,7 +506,7 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
         except (AssertionError, ImportError, ModuleNotFoundError) as exc:
             raise RuntimeError(
                 "LiveBench optional dependencies missing. Install with:\n"
-                "  pip install --no-deps git+https://github.com/MattFisher/LiveBench.git@py311-compat\n"
+                "  pip install --no-deps git+https://github.com/MattFisher/LiveBench.git@5af0134fb2e358bc4f2f9bc7f1a2a1efae741d52\n"
                 "  pip install sympy lark levenshtein antlr4-python3-runtime==4.11.0 pylatexenc"
             ) from exc
         if target_n and target_n < len(lb_full.dataset):
@@ -951,7 +951,7 @@ def main() -> int:
             if bid == "bfcl_v3":
                 return low.startswith("bfcl_v3") or ("bfcl" in low and "smoke" not in low and n_samp == n_target)
             if bid == "ifeval":
-                return low.startswith("ifeval")
+                return low.startswith("ifeval") or low.endswith("/ifeval")
             if bid == "bbeh_extra_hard":
                 return low.startswith("bbeh")
             if bid == "livebench":
@@ -1066,8 +1066,6 @@ def main() -> int:
                 "fail_on_error": False,
                 "retry_on_error": 1,
             }
-            if spec["sandbox"]:
-                eval_kwargs["sandbox"] = spec["sandbox"]
             logs = inspect_eval(spec["task"], **eval_kwargs)
             record_result(spec, logs[0], round(time.monotonic() - t0, 2))
 
@@ -1089,8 +1087,6 @@ def main() -> int:
                         "fail_on_error": False,
                         "retry_on_error": 1,
                     }
-                    if spec["sandbox"]:
-                        eval_kwargs["sandbox"] = spec["sandbox"]
                     logs = inspect_eval(spec["task"], **eval_kwargs)
                     record_result(spec, logs[0], round(time.monotonic() - t0, 2))
             else:
@@ -1113,8 +1109,6 @@ def main() -> int:
                     "fail_on_error": False,
                     "retry_on_error": 1,
                 }
-                if any(s["sandbox"] for s in other_specs):
-                    stage_kwargs["sandbox"] = args.sandbox
                 logs = inspect_eval([s["task"] for s in other_specs], **stage_kwargs)
                 stage_wall = round(time.monotonic() - t0, 2)
                 for spec, log in zip(other_specs, logs, strict=True):
@@ -1131,7 +1125,8 @@ def main() -> int:
         suite_status = "partial"
         composite = None
         incomplete_reasons.insert(0, f"partial: --only filter applied ({args.only})")
-    tot_samples = sum(r["n_scored"] for r in benchmark_rows)
+    tot_scored = sum(r["n_scored"] for r in benchmark_rows)
+    tot_samples = sum(r["n_samples"] for r in benchmark_rows)
     tot_prompt = sum(r["prompt_tokens"] for r in benchmark_rows)
     tot_comp = sum(r["completion_tokens"] for r in benchmark_rows)
     tot_reas = sum(r["reasoning_tokens"] for r in benchmark_rows)
@@ -1194,6 +1189,7 @@ def main() -> int:
             "n_pillars": len(pillars),
             "expected_pillars": len(expected_pillars),
             "n_samples": tot_samples,
+            "n_scored": tot_scored,
             "humaneval_rush_score_pct": rush_score,
             "humaneval_rush_wall_s": rush_s,
             "humaneval_rush_tps": rush_tps,
@@ -1225,9 +1221,10 @@ def main() -> int:
     out_path.write_text(text, encoding="utf-8")
 
     print("\n================ SUMMARY ================")
-    print(f"Composite Intelligence Index (Tier {args.tier}): {composite} / 100 across {len(pillars)} pillars ({tot_samples} items)")
+    print(f"Composite Intelligence Index (Tier {args.tier}): {composite} / 100 across {len(pillars)} pillars ({tot_scored} scored / {tot_samples} items)")
     if rush_s is not None:
-        print(f"HumanEval-164 Rush: {rush_score}% in {rush_s:.1f}s ({rush_tps:.1f} comp tok/s)")
+        rush_tps_s = f"{rush_tps:.1f} comp tok/s" if rush_tps is not None else "n/a comp tok/s"
+        print(f"HumanEval-164 Rush: {rush_score}% in {rush_s:.1f}s ({rush_tps_s})")
     print(
         f"Total Wall: {total_wall/60:.2f} min | Tokens: {tot_tokens:,} ({tot_comp:,} comp @ {payload['summary']['overall_comp_tps']} tok/s) | "
         f"DSML leaks: {tot_leaks} | Empty: {tot_empty} | Truncated: {tot_trunc} | TokenLimit: {tot_lim} | Errors: {tot_err}"

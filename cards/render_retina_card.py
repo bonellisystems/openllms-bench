@@ -163,7 +163,15 @@ def validate_card_data(data: Any) -> list[str]:
             errs.append("intelligence_column.pillars must be a list of all 9 canonical pillars")
         else:
             _check_dict_list(pillars, "intelligence_column.pillars", errs)
-            by_name = {p.get("name"): p for p in pillars if isinstance(p, dict)}
+            by_name = {}
+            for p_idx, p in enumerate(pillars):
+                if not isinstance(p, dict):
+                    continue
+                pname = p.get("name")
+                if not isinstance(pname, str) or not pname.strip():
+                    errs.append(f"intelligence_column.pillars[{p_idx}] missing non-empty string 'name'")
+                    continue
+                by_name[pname] = p
             for req in _canonical_pillars_for(str(schema)):
                 if req not in by_name:
                     errs.append(f"intelligence_column.pillars missing mandatory pillar {req!r}")
@@ -315,7 +323,7 @@ def render_html(data: dict[str, Any]) -> str:
         )
 
     # Center Column: ALL 9 Canonical Intelligence Bars in EXACT order
-    by_name = {p["name"]: p for p in intel["pillars"]}
+    by_name = {p["name"]: p for p in intel["pillars"] if isinstance(p, dict) and isinstance(p.get("name"), str)}
     bars_html = []
     for pname in _canonical_pillars_for(str(data.get("schema", SCHEMA_VERSION))):
         p = by_name[pname]

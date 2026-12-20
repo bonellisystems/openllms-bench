@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import shlex
 import shutil
@@ -426,21 +427,34 @@ def build_target_plan(
             "--engine", engine,
             "--base-revision", base_revision,
             "--settings", settings,
+            "--repeat", str(reps),
             "--cache", cache_dir,
             "--concurrency", str(concurrency),
             "--out", target_out,
         ]
         commands.append(run_cmd)
         if judge_url and judge_model:
-            commands.append([
-                py_exe, str(REPO_ROOT / "benchmarks" / "mac_bench.py"), "judge",
-                str(Path(target_out) / "omniscience-all.json"),
-                "--url", normalize_v1_url(judge_url),
-                "--judge-model", judge_model,
-                "--judge-revision", judge_model,
-                "--cache", cache_dir,
-                "--out", str(Path(target_out) / "judged"),
-            ])
+            if reps == 1:
+                commands.append([
+                    py_exe, str(REPO_ROOT / "benchmarks" / "mac_bench.py"), "judge",
+                    str(Path(target_out) / "omniscience-all.json"),
+                    "--url", normalize_v1_url(judge_url),
+                    "--judge-model", judge_model,
+                    "--judge-revision", judge_model,
+                    "--cache", cache_dir,
+                    "--out", str(Path(target_out) / "judged"),
+                ])
+            else:
+                for rep_idx in range(1, reps + 1):
+                    commands.append([
+                        py_exe, str(REPO_ROOT / "benchmarks" / "mac_bench.py"), "judge",
+                        str(Path(target_out) / f"run-{rep_idx}" / "omniscience-all.json"),
+                        "--url", normalize_v1_url(judge_url),
+                        "--judge-model", judge_model,
+                        "--judge-revision", judge_model,
+                        "--cache", cache_dir,
+                        "--out", str(Path(target_out) / "judged" / f"run-{rep_idx}"),
+                    ])
     elif target_id == "ifbench":
         commands.append([
             py_exe, str(REPO_ROOT / "benchmarks" / "mac_bench.py"), "run",
@@ -509,17 +523,20 @@ def build_plan(
         raise ValueError(f"repeats must be >= 1, got {repeats!r}")
     if concurrency < 1:
         raise ValueError(f"concurrency must be >= 1, got {concurrency!r}")
-    if "all-open" in targets:
-        expanded = [
-            "terminal-bench-4.1",
-            "terminal-bench-science-0.1",
-            "aa-omniscience-public",
-            "ifbench",
-            "enterpriseops-gym",
-            "aa-agentperf-local",
-        ]
-    else:
-        expanded = list(dict.fromkeys(targets))
+    expanded_raw: list[str] = []
+    for t in targets:
+        if t == "all-open":
+            expanded_raw.extend([
+                "terminal-bench-4.1",
+                "terminal-bench-science-0.1",
+                "aa-omniscience-public",
+                "ifbench",
+                "enterpriseops-gym",
+                "aa-agentperf-local",
+            ])
+        else:
+            expanded_raw.append(t)
+    expanded = list(dict.fromkeys(expanded_raw))
 
     env_probe = probe_environment()
     plans = [
@@ -585,7 +602,7 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
         evals = stats["evals"]
         total = 0
         errors = 0
-        passed = 0
+        passed: int | None = 0
         pass_rate: float | None = None
         eval_names = list(evals.keys())
         trial_results = data.get("trial_results")
@@ -597,9 +614,10 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
                         errors += 1
                     if _trial_passed(tr):
                         passed += 1
-            pass_rate = round(100.0 * passed / total, 2) if total > 0 else None
+            pass_rate = round(100.0 * passed / total, 2) if (total > 0 and errors == 0) else None
         else:
             weighted_pass = 0.0
+            scored_trials = 0
             for ds_stats in evals.values():
                 if not isinstance(ds_stats, dict):
                     continue
@@ -622,11 +640,39 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
                                     break
                             if rate_val is not None:
                                 break
+                if rate_val is None and isinstance(ds_stats.get("reward_stats"), dict):
+                    r_map = ds_stats["reward_stats"].get("reward")
+                    if isinstance(r_map, dict) and r_map:
+                        r_sum = 0.0
+                        r_tot = 0
+                        r_ok = True
+                        for rk, r_ids in r_map.items():
+                            if not isinstance(r_ids, list):
+                                r_ok = False
+                                break
+                            try:
+                                rv = float(rk)
+                            except (TypeError, ValueError):
+                                r_ok = False
+                                break
+                            if not math.isfinite(rv):
+                                r_ok = False
+                                break
+                            r_sum += rv * len(r_ids)
+                            r_tot += len(r_ids)
+                        if r_ok and nt > 0 and r_tot == nt:
+                            rate_val = r_sum / r_tot
+                if rate_val is not None and not math.isfinite(rate_val):
+                    rate_val = None
                 if rate_val is not None and nt > 0:
                     weighted_pass += rate_val * nt
-            if total > 0:
+                    scored_trials += nt
+            if total > 0 and scored_trials == total and errors == 0:
                 passed = int(round(weighted_pass))
                 pass_rate = round(100.0 * weighted_pass / total, 2)
+            else:
+                passed = None
+                pass_rate = None
         return {
             "source_format": "harbor_job",
             "path": str(path),
@@ -640,14 +686,15 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
     # 2. Single Harbor TrialResult (`verifier_result` or `exception_info`)
     if isinstance(data.get("verifier_result"), dict) or "exception_info" in data:
         ok = _trial_passed(data)
+        has_err = bool(data.get("exception_info"))
         return {
             "source_format": "harbor_trial",
             "path": str(path),
             "benchmark": data.get("source") or data.get("dataset") or path.parent.name,
             "n_trials": 1,
-            "n_errors": 1 if data.get("exception_info") else 0,
-            "passed": 1 if ok else 0,
-            "pass_at_1_pct": 100.0 if ok else 0.0,
+            "n_errors": 1 if has_err else 0,
+            "passed": 1 if (ok and not has_err) else 0,
+            "pass_at_1_pct": None if has_err else (100.0 if ok else 0.0),
         }
 
     # 3. Legacy flat list format (`trials` or `results`)
@@ -682,18 +729,26 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
     n = len(rows)
     errors = sum(1 for r in rows if r.get("status") == "error")
     invalid = sum(1 for r in rows if r.get("status") == "invalid")
+    pending = sum(1 for r in rows if r.get("status") == "pending")
+    review = sum(1 for r in rows if r.get("status") == "review")
+    timeouts = sum(1 for r in rows if r.get("status") == "timeout")
     if panel.startswith("omniscience"):
-        has_judge = "judge" in data
+        has_judge = isinstance(data.get("judge"), dict) and bool(data["judge"])
         correct = sum(1 for r in rows if r.get("status") in ("pass", "correct"))
         wrong = sum(1 for r in rows if r.get("status") == "wrong")
-        partial = sum(1 for r in rows if r.get("status") == "partial")
-        abstain = sum(1 for r in rows if r.get("status") == "abstain")
-        unjudged = sum(1 for r in rows if r.get("status") == "review")
+        unjudged = review
         budget_misses = sum(1 for r in rows if r.get("status") in ("cut", "timeout", "turn_limit", "case_timeout"))
         empty = sum(1 for r in rows if r.get("status") == "empty")
-        can_score = has_judge and unjudged == 0 and errors == 0 and n > 0
+        can_score_acc = has_judge and unjudged == 0 and errors == 0 and invalid == 0 and pending == 0 and n > 0 and timeouts < n
+        all_judged_labels = can_score_acc and all(
+            r.get("status") in ("pass", "correct", "wrong", "partial", "abstain") for r in rows
+        )
         non_correct = n - correct
-        halluc = round(100.0 * wrong / non_correct, 2) if (can_score and non_correct > 0) else (0.0 if can_score else None)
+        halluc = (
+            round(100.0 * wrong / non_correct, 2)
+            if (all_judged_labels and non_correct > 0)
+            else (0.0 if all_judged_labels else None)
+        )
         return {
             "source_format": "mac_bench",
             "path": str(path),
@@ -706,14 +761,22 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
             "invalid": invalid,
             "budget_misses": budget_misses,
             "empty": empty,
-            "accuracy_pct": round(100.0 * correct / n, 2) if can_score else None,
+            "accuracy_pct": round(100.0 * correct / n, 2) if can_score_acc else None,
             "hallucination_pct": halluc,
             "non_hallucination_pct": round(100.0 - halluc, 2) if halluc is not None else None,
-            "net_score_pct": round(100.0 * (correct - wrong) / n, 2) if can_score else None,
+            "net_score_pct": round(100.0 * (correct - wrong) / n, 2) if all_judged_labels else None,
             "comparable_to_aa_v51": False,
             "note": "Public 300-question sample (10% of AA-Omniscience v1.1).",
         }
     passed = sum(1 for r in rows if r.get("status") == "pass")
+    scorable = (
+        panel not in ("svg", "svg-load")
+        and n > 0
+        and errors == 0
+        and review == 0
+        and pending == 0
+        and timeouts < n
+    )
     return {
         "source_format": "mac_bench",
         "path": str(path),
@@ -722,7 +785,7 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
         "passed": passed,
         "errors": errors,
         "invalid": invalid,
-        "pass_at_1_pct": round(100.0 * passed / n, 2) if (n > 0 and errors == 0) else None,
+        "pass_at_1_pct": round(100.0 * passed / n, 2) if scorable else None,
     }
 
 
@@ -757,7 +820,7 @@ def normalize_results(paths: list[Path]) -> dict[str, Any]:
             "total_passed": tot_pass,
             "total_errors": tot_err,
             "pooled_pct": round(100.0 * tot_pass / tot_n, 2) if (tot_n > 0 and tot_err == 0 and len(rates) == len(items)) else None,
-            "mean_run_pct": round(sum(rates) / len(rates), 2) if (rates and len(rates) == len(items)) else None,
+            "mean_run_pct": round(sum(rates) / len(rates), 2) if (rates and tot_err == 0 and len(rates) == len(items)) else None,
         }
     return {
         "schema": SCHEMA_SUMMARY,

@@ -7,7 +7,7 @@ if ! command -v git >/dev/null 2>&1; then
   exit 1
 fi
 
-LIVEBENCH_SPEC="git+https://github.com/MattFisher/LiveBench.git@py311-compat"
+LIVEBENCH_SPEC="git+https://github.com/MattFisher/LiveBench.git@5af0134fb2e358bc4f2f9bc7f1a2a1efae741d52" # py311-compat
 
 if command -v uv >/dev/null 2>&1; then
   uv venv --allow-existing --python 3.12 .venv

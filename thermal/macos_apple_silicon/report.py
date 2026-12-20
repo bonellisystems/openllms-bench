@@ -68,6 +68,10 @@ def percentile(vals, p: float):
     return s[f] + (s[c] - s[f]) * (k - f)
 
 
+def _finite_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def hottest_hid_die(hid: dict):
     if not hid:
         return None
@@ -75,7 +79,7 @@ def hottest_hid_die(hid: dict):
     die_vals = []
     all_vals = []
     for k, v in hid.items():
-        if not isinstance(v, (int, float)) or not math.isfinite(v):
+        if not _finite_num(v):
             continue
         all_vals.append(v)
         kl = k.lower()
@@ -156,7 +160,7 @@ def analyze_samples(samples: list, machine: dict) -> dict:
 
     # Decide load rule: >50 W if at least 3 samples (or >=1.5s) exceed 50 W, otherwise >50% GPUPH busy.
     over_50w_samples = [
-        float(s.get("dt") or 0.5)
+        float(s["dt"]) if (_num_ok(s.get("dt")) and s["dt"] > 0) else 0.5
         for s in samples
         if _num_ok(s.get("gpu_w")) and s["gpu_w"] > 50.0
     ]
@@ -239,10 +243,10 @@ def analyze_samples(samples: list, machine: dict) -> dict:
                 f0mx = smc["F0Mx"]
             if _num_ok(smc.get("F1Mx")) and smc["F1Mx"] > 0:
                 f1mx = smc["F1Mx"]
-            if isinstance(smc.get("TVDG"), (int, float)) and not isinstance(smc.get("TVDG"), bool):
+            if _finite_num(smc.get("TVDG")):
                 if max_tvdg is None or smc["TVDG"] > max_tvdg:
                     max_tvdg = smc["TVDG"]
-            if isinstance(smc.get("TVS1"), (int, float)) and not isinstance(smc.get("TVS1"), bool):
+            if _finite_num(smc.get("TVS1")):
                 if max_tvs1 is None or smc["TVS1"] > max_tvs1:
                     max_tvs1 = smc["TVS1"]
 
@@ -273,7 +277,7 @@ def analyze_samples(samples: list, machine: dict) -> dict:
             capped_time_s += cshare * dt
             if cshare > 0.0 and cap_onset_s is None:
                 cap_onset_s = max(0.0, load_before_s)
-                if smc and isinstance(smc.get("TVS1"), (int, float)) and not isinstance(smc.get("TVS1"), bool):
+                if smc and _finite_num(smc.get("TVS1")):
                     tvs1_at_onset = smc["TVS1"]
             dc = deepest_cltm_state(s.get("gpu_cltm"))
             if dc is not None and (deepest_cltm is None or dc < deepest_cltm):
@@ -566,7 +570,7 @@ def main():
     if args.summary_json:
         summary_path = Path(args.summary_json)
         summary_path.parent.mkdir(parents=True, exist_ok=True)
-        summary_path.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+        summary_path.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -284,6 +284,10 @@ static io_connect_t smc_open_and_scan(SMCKeyEntry **out_keys, size_t *out_count)
 
     size_t cap = 512;
     SMCKeyEntry *list = calloc(cap, sizeof(SMCKeyEntry));
+    if (!list) {
+        IOServiceClose(conn);
+        return 0;
+    }
     size_t n = 0;
     const uint32_t type_flt  = fourcc("flt ");
     const uint32_t type_fpe2 = fourcc("fpe2");
@@ -482,7 +486,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
             interval_s = atof(argv[++i]);
-            if (interval_s < 0.1) interval_s = 0.1;
+            if (!isfinite(interval_s) || interval_s < 0.1) interval_s = 0.1;
         } else if (strcmp(argv[i], "--count") == 0 && i + 1 < argc) {
             max_samples = atoi(argv[++i]);
         }

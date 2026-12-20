@@ -20,6 +20,7 @@ leak counts, and strict JSON/tool validation.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -218,13 +219,18 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
     tool_calls_by_idx: dict[int, dict[str, Any]] = {}
     usage: dict[str, Any] = {}
     finish_reason = None
+    saw_sse = False
+    non_sse_lines: list[str] = []
 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
+                    if not saw_sse and line and len(non_sse_lines) < 16:
+                        non_sse_lines.append(line)
                     continue
+                saw_sse = True
                 data_str = line[5:].strip()
                 if not data_str:
                     continue
@@ -285,10 +291,38 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
                             slot["function"]["name"] += fn["name"]
                         if fn.get("arguments"):
                             slot["function"]["arguments"] += fn["arguments"]
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         return {
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}"[:300],
+            "ttft_ms": None,
+            "decode_tps": None,
+            "wall_s": round(time.perf_counter() - t_start, 3),
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 0,
+            "finish_reason": "error",
+            "content": "",
+            "reasoning_len": 0,
+            "tool_calls": [],
+            "leak": False,
+        }
+
+    if not saw_sse:
+        err_msg = "non-SSE response"
+        if non_sse_lines:
+            raw_body = "\n".join(non_sse_lines)
+            try:
+                err_obj = json.loads(raw_body)
+            except ValueError:
+                err_obj = None
+            if isinstance(err_obj, dict) and err_obj.get("error") is not None:
+                err_msg = f"server error: {err_obj['error']}"
+            else:
+                err_msg = f"non-SSE response: {raw_body}"
+        return {
+            "ok": False,
+            "error": err_msg[:300],
             "ttft_ms": None,
             "decode_tps": None,
             "wall_s": round(time.perf_counter() - t_start, 3),
@@ -318,6 +352,22 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
     reasoning = "".join(reasoning_parts)
     tool_calls = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx.keys())]
     leak = bool(DSML_LEAK_RE.search(content) or TOOL_LEAK_RE.search(reasoning))
+    if (not content and not reasoning and not tool_calls) or (comp_toks == 0 and finish_reason is None):
+        return {
+            "ok": False,
+            "error": "empty stream",
+            "ttft_ms": ttft_ms,
+            "decode_tps": decode_tps,
+            "wall_s": round(t_end - t_start, 3),
+            "prompt_tokens": prompt_toks,
+            "cached_tokens": cached_toks,
+            "completion_tokens": comp_toks,
+            "finish_reason": finish_reason or "error",
+            "content": content,
+            "reasoning_len": len(reasoning),
+            "tool_calls": tool_calls,
+            "leak": leak,
+        }
 
     return {
         "ok": True,

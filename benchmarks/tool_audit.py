@@ -263,11 +263,19 @@ def test_a_multiturn(base_url, model, extra_body=None):
         else:
             # Final answer!
             names = [c["name"] for c in calls_made]
+            lookup_steps = [c["step"] for c in calls_made if c["name"] == "lookup_user"]
+            order_steps = [c["step"] for c in calls_made if c["name"] == "get_order"]
+            refund_idxs = [i for i, c in enumerate(calls_made) if c["name"] == "issue_refund"]
+            refund_steps = [calls_made[i]["step"] for i in refund_idxs]
             lookup_idxs = [i for i, c in enumerate(calls_made) if c["name"] == "lookup_user"]
             order_idxs = [i for i, c in enumerate(calls_made) if c["name"] == "get_order"]
-            refund_idxs = [i for i, c in enumerate(calls_made) if c["name"] == "issue_refund"]
-            has_all = bool(lookup_idxs and order_idxs and refund_idxs)
-            order_seq_ok = has_all and (lookup_idxs[0] < order_idxs[0] < refund_idxs[0])
+            has_all = bool(lookup_idxs and order_idxs and len(refund_idxs) == 1)
+            no_extra_tools = set(names) == {"lookup_user", "get_order", "issue_refund"}
+            order_seq_ok = (
+                has_all
+                and no_extra_tools
+                and (max(lookup_steps) < min(order_steps) < refund_steps[0])
+            )
             lookup_ok = bool(lookup_idxs) and all(
                 str(calls_made[i]["args"].get("username", "")).strip().lower() == "alice"
                 for i in lookup_idxs
@@ -344,7 +352,9 @@ def test_b_parallel(base_url, model, extra_body=None):
         parsed.append((fn.get("name"), args))
     cities = [str(a.get("city", "")).strip().lower() for n, a in parsed if n == "get_weather"]
     all_weather = all(n == "get_weather" for n, _ in parsed)
-    city_set_ok = (len(cities) == 2 and any(c == "tokyo" for c in cities) and any(c == "paris" for c in cities))
+    has_tokyo = sum("tokyo" in c and "paris" not in c for c in cities) == 1
+    has_paris = sum("paris" in c and "tokyo" not in c for c in cities) == 1
+    city_set_ok = (len(cities) == 2 and has_tokyo and has_paris)
     ok = (
         len(tcs) == 2
         and len(set(ids)) == 2
@@ -507,6 +517,7 @@ def test_d_streaming(base_url, model, extra_body=None):
         return {"pass": False, "http": code, "error": str(chunks)[:200]}
     assembled = {}
     content = []
+    reasoning = []
     finish_reason = None
     parse_errors = []
     for ch in chunks:
@@ -524,6 +535,9 @@ def test_d_streaming(base_url, model, extra_body=None):
             d = c.get("delta") or {}
             if d.get("content"):
                 content.append(d["content"])
+            r_piece = d.get("reasoning_content") or d.get("reasoning")
+            if isinstance(r_piece, str) and r_piece:
+                reasoning.append(r_piece)
             for tc in d.get("tool_calls") or []:
                 idx = tc.get("index")
                 if type(idx) is not int or idx < 0:
@@ -539,7 +553,7 @@ def test_d_streaming(base_url, model, extra_body=None):
                     cur["name"] += fn["name"]
                 if fn.get("arguments"):
                     cur["arguments"] += fn["arguments"]
-    leaks = check_leaks("".join(content))
+    leaks = check_leaks("".join(content)) + check_leaks("".join(reasoning))
     valid_calls = 0
     for idx, cur in assembled.items():
         try:
