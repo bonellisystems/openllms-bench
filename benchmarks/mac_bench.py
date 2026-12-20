@@ -161,19 +161,59 @@ def execute(items, opts, smoke):
         from mac_enterprise import MAX_TURNS
         extra["max_turns"] = MAX_TURNS
     else:
-        raw = asyncio.run(qc.run(items, opts, classify=grades.pending))
+        emitter = None
+        cb = None
+        if getattr(opts, "progress_file", ""):
+            try:
+                from progress_bus import ProgressEmitter
+            except ImportError:
+                from benchmarks.progress_bus import ProgressEmitter
+            emitter = ProgressEmitter(opts.progress_file)
+            emitter.emit(opts.panel, status="running", pillar=opts.panel, completed=0, total=len(items))
+            t_prog = time.perf_counter()
+            ok_n = 0
+            err_n = 0
+            tok_n = 0
+
+            def _prog(done, total, row):
+                nonlocal ok_n, err_n, tok_n
+                if row.get("status") == "pass":
+                    ok_n += 1
+                elif row.get("status") in ("error", "timeout"):
+                    err_n += 1
+                tok_n += int(row.get("output") or 0)
+                dt = max(time.perf_counter() - t_prog, 0.001)
+                emitter.emit(
+                    opts.panel,
+                    status="running",
+                    pillar=opts.panel,
+                    completed=done,
+                    total=total,
+                    score_pct=(100.0 * ok_n / done) if (done and opts.panel not in ("omniscience", "omniscience-all", "svg")) else None,
+                    tps=(tok_n / dt) if tok_n else None,
+                    errors=err_n,
+                )
+
+            cb = _prog
+        raw = asyncio.run(qc.run(items, opts, classify=grades.pending, on_progress=cb))
         rows, wall = raw["rows"], raw["wall_s"]
+        if emitter is not None:
+            emitter.emit(opts.panel, status="scoring", pillar=opts.panel, completed=len(items), total=len(items))
     if opts.panel == "livecode":
         extra["worker"] = grades.PYTHON
     # Preserve the generations before external grading. Keep answers and prompts local.
+    cfg = dict(machine=opts.machine, engine=opts.engine, base_revision=opts.base_revision,
+               settings=opts.settings, concurrency=opts.concurrency, timeout_s=opts.timeout,
+               request=payload, smoke=smoke, **extra)
+    transport = getattr(opts, "transport", "")
+    if transport and transport != "http-v1":
+        cfg["transport"] = transport
     run = {"schema": VERSION, "panel": opts.panel, "panel_sha256": digest(items), "started": started,
            "expected_panels": select(getattr(opts, "suite", opts.panel)),
            "batch_id": getattr(opts, "batch_id", None),
            "model": opts.model, "pack": opts.pack, "wall_s": wall, "rows": rows,
            "ids": [x["id"] for x in items], "areas": [x["area"] for x in items],
-           "config": dict(machine=opts.machine, engine=opts.engine, base_revision=opts.base_revision,
-                          settings=opts.settings, concurrency=opts.concurrency, timeout_s=opts.timeout,
-                          request=payload, smoke=smoke, **extra)}
+           "config": cfg}
     if opts.panel == "svg-load":
         run["background"] = background
     qc.write(opts.out / "generations" / (opts.panel + ".json"), run)
@@ -596,6 +636,12 @@ def main():
         if name in ("run", "judge"):
             cmd.add_argument("--url", default="http://127.0.0.1:8080/v1")
             cmd.add_argument("--concurrency", type=int, default=8)
+            cmd.add_argument("--provider", default="local", help="local, openai, anthropic, google, xai, openrouter, openai-compat, cli-claude, cli-gemini, cli-codex, cli-custom")
+            cmd.add_argument("--auth-mode", default="api_key", help="api_key, oauth_adc, bearer_oauth, cli_headless, none")
+            cmd.add_argument("--api-key-env", default="", help="Optional env var name for API key / bearer token")
+            cmd.add_argument("--token-cmd", default="", help="Optional token helper command for OAuth bearer tokens")
+            cmd.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI/cloud APIs")
+            cmd.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
         if name == "replay":
             cmd.add_argument("files", type=Path, nargs="+", help="Scored deterministic panel JSON files")
         if name == "judge":
@@ -628,55 +674,133 @@ def main():
     if args.command == "report":
         return report(args)
     if args.command == "judge":
+        try:
+            from provider_router import resolve_openai_compat_target
+            from cli_provider_bridge import BridgeHandle
+        except ImportError:
+            from benchmarks.provider_router import resolve_openai_compat_target
+            from benchmarks.cli_provider_bridge import BridgeHandle
+        if getattr(args, "provider", "local") != "local":
+            tgt = resolve_openai_compat_target(
+                args.provider, args.judge_model, url=args.url, auth_mode=args.auth_mode,
+                api_key_env=args.api_key_env, token_cmd=args.token_cmd,
+            )
+            if not tgt["send_template_kwargs"]:
+                args.no_template_kwargs = True
+            if tgt["needs_bridge"]:
+                with BridgeHandle(
+                    tgt["bridge_mode"], default_model=args.judge_model,
+                    max_concurrency=min(args.concurrency, 4),
+                    api_key_env=args.api_key_env, auth_mode=args.auth_mode, token_cmd=args.token_cmd,
+                ) as (b_url, b_tok):
+                    args.url, args.api_key = b_url, b_tok
+                    return judge(args)
+            args.url, args.api_key = tgt["base_url"], tgt["api_key"]
         return judge(args)
     if args.command == "replay":
         for path in args.files:
             replay(path, args.cache)
         return
     names = select(args.suite)
+    bridge_ctx = None
     if args.command == "run":
         if "svg-load" in names and args.concurrency < 8:
             parser.error("svg-load needs at least eight concurrent requests")
         if not 0 <= args.temperature <= 2 or not 0 < args.top_p <= 1:
             parser.error("Invalid sampling")
-        args.url, args.model = connect(args.url, args.model)
+        provider = getattr(args, "provider", "local")
+        args.transport = "http-v1"
+        if provider != "local":
+            try:
+                from provider_router import resolve_openai_compat_target
+                from cli_provider_bridge import BridgeHandle
+            except ImportError:
+                from benchmarks.provider_router import resolve_openai_compat_target
+                from benchmarks.cli_provider_bridge import BridgeHandle
+            if args.model == "auto":
+                parser.error(f"Specify --model explicitly for provider={provider!r}")
+            tgt = resolve_openai_compat_target(
+                provider, args.model, url=args.url, auth_mode=args.auth_mode,
+                api_key_env=args.api_key_env, token_cmd=args.token_cmd,
+            )
+            args.transport = tgt["transport"]
+            if not tgt["send_template_kwargs"]:
+                args.no_template_kwargs = True
+            if tgt["needs_bridge"]:
+                bridge_ctx = BridgeHandle(
+                    tgt["bridge_mode"],
+                    default_model=args.model,
+                    max_concurrency=min(args.concurrency, 2 if tgt["bridge_mode"].startswith("cli-") else args.concurrency),
+                    timeout_s=args.timeout or 600,
+                    api_key_env=args.api_key_env,
+                    auth_mode=args.auth_mode,
+                    token_cmd=args.token_cmd,
+                )
+                b_url, b_tok = bridge_ctx.start()
+                args.url, args.api_key = b_url, b_tok
+            else:
+                args.url, args.api_key = tgt["base_url"], tgt["api_key"]
+            if tgt["bridge_mode"].startswith("cli-"):
+                args.concurrency = min(args.concurrency, 2)
+        else:
+            args.url, args.model = connect(args.url, args.model)
         args.out.mkdir(parents=True, exist_ok=False)
-        print(f"Serving {args.model} | {platform.system()} {platform.machine()} client")
-    for rep in range(getattr(args, "repeat", 1)):
-        args.batch_id = uuid.uuid4().hex
-        for panel in names:
-            items = prepare(panel, args)
-            print(f"{panel} | {len(items)} tasks | {digest(items)}", flush=True)
-            if args.command == "prepare":
-                continue
-            if args.command == "check":
-                if panel in TERMINAL:
-                    import mac_terminal
-                    mac_terminal.run(items, args, {}, "controls")
-                elif panel == "enterprise":
-                    import mac_enterprise
-                    mac_enterprise.run(items, args, {}, preflight=True)
-                elif panel == "livecode":
-                    grades.check_worker(items)
-                elif panel == "codeedit":
-                    import mac_cad
-                    mac_cad.check(items, args.cache)
-                elif panel == "svg-load":
-                    grades.check_local("svg", items)
-                else:
-                    grades.check_local(panel, items)
-                print("Controls passed", panel)
-                continue
-            opts = options(args, panel)
-            if args.repeat > 1:
-                opts.out = args.out / f"run-{rep + 1}"
-            run = execute(items, opts, "smoke" in args.suite.split(","))
-            save(opts.out, run)
-            if run["summary"]["state"] == "invalid":
-                raise ValueError("Infrastructure errors or every request timed out. Inspect the saved rows.")
-    if args.command == "run":
-        folders = [args.out] if args.repeat == 1 else [args.out / f"run-{i+1}" for i in range(args.repeat)]
-        report(argparse.Namespace(runs=folders, cross_model=False, out=args.out / "report"))
+        print(f"Serving {args.model} | transport={args.transport} | {platform.system()} {platform.machine()} client")
+    try:
+        for rep in range(getattr(args, "repeat", 1)):
+            args.batch_id = uuid.uuid4().hex
+            for panel in names:
+                items = prepare(panel, args)
+                print(f"{panel} | {len(items)} tasks | {digest(items)}", flush=True)
+                if args.command == "prepare":
+                    continue
+                if args.command == "check":
+                    if panel in TERMINAL:
+                        import mac_terminal
+                        mac_terminal.run(items, args, {}, "controls")
+                    elif panel == "enterprise":
+                        import mac_enterprise
+                        mac_enterprise.run(items, args, {}, preflight=True)
+                    elif panel == "livecode":
+                        grades.check_worker(items)
+                    elif panel == "codeedit":
+                        import mac_cad
+                        mac_cad.check(items, args.cache)
+                    elif panel == "svg-load":
+                        grades.check_local("svg", items)
+                    else:
+                        grades.check_local(panel, items)
+                    print("Controls passed", panel)
+                    continue
+                opts = options(args, panel)
+                if args.repeat > 1:
+                    opts.out = args.out / f"run-{rep + 1}"
+                run = execute(items, opts, "smoke" in args.suite.split(","))
+                save(opts.out, run)
+                if getattr(args, "progress_file", ""):
+                    try:
+                        from progress_bus import ProgressEmitter
+                    except ImportError:
+                        from benchmarks.progress_bus import ProgressEmitter
+                    s = run["summary"]
+                    ProgressEmitter(args.progress_file).emit(
+                        panel,
+                        status="done" if s.get("state") != "invalid" else "failed",
+                        pillar=panel,
+                        completed=s.get("attempts", len(items)),
+                        total=s.get("attempts", len(items)),
+                        score_pct=s.get("pass_pct"),
+                        tps=s.get("wall_output_tps"),
+                        errors=s.get("outcomes", {}).get("error", 0),
+                    )
+                if run["summary"]["state"] == "invalid":
+                    raise ValueError("Infrastructure errors or every request timed out. Inspect the saved rows.")
+        if args.command == "run":
+            folders = [args.out] if args.repeat == 1 else [args.out / f"run-{i+1}" for i in range(args.repeat)]
+            report(argparse.Namespace(runs=folders, cross_model=False, out=args.out / "report"))
+    finally:
+        if bridge_ctx is not None:
+            bridge_ctx.stop()
 
 
 if __name__ == "__main__":

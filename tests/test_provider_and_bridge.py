@@ -1,0 +1,170 @@
+"""Offline tests for benchmarks/provider_router.py and benchmarks/cli_provider_bridge.py."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from benchmarks import cli_provider_bridge as bridge
+from benchmarks import provider_router as router
+
+
+class TestProviderRouter(unittest.TestCase):
+    def test_all_providers_resolve_and_strip_template_kwargs_on_cloud(self) -> None:
+        self.assertFalse(router.is_cloud_or_strict_openai("local"))
+        for p in router.PROVIDERS:
+            if p != "local":
+                self.assertTrue(router.is_cloud_or_strict_openai(p))
+
+        loc = router.resolve_inspect_target("local", "m1", url="http://127.0.0.1:8080")
+        self.assertEqual(loc["model_spec"], "openai-api/local/m1")
+        self.assertEqual(loc["base_url"], "http://127.0.0.1:8080/v1")
+        self.assertEqual(loc["transport"], "http-v1")
+        self.assertTrue(loc["send_template_kwargs"])
+
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-" + "test-openai-key-1234567890"}):
+            oai = router.resolve_inspect_target("openai", "gpt-6.3-astra")
+            self.assertEqual(oai["model_spec"], "openai/gpt-6.3-astra")
+            self.assertEqual(oai["transport"], "api-native")
+            self.assertFalse(oai["send_template_kwargs"])
+
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-" + "ant-test-key-1234567890"}):
+            anth = router.resolve_inspect_target("anthropic", "claude-opus-5-5")
+            self.assertEqual(anth["model_spec"], "anthropic/claude-opus-5-5")
+            anth_oc = router.resolve_openai_compat_target("anthropic", "claude-opus-5-5")
+            self.assertTrue(anth_oc["needs_bridge"])
+            self.assertEqual(anth_oc["bridge_mode"], "anthropic")
+
+        with mock.patch.dict(os.environ, {"XAI_API_KEY": "xai" + "-test-key-1234567890"}):
+            xai = router.resolve_inspect_target("xai", "grok-4.7")
+            self.assertEqual(xai["model_spec"], "openai-api/xai/grok-4.7")
+            self.assertEqual(xai["base_url"], "https://api.x.ai/v1")
+
+        with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-" + "or-test-key-1234567890"}):
+            or_t = router.resolve_inspect_target("openrouter", "model/x")
+            self.assertEqual(or_t["model_spec"], "openrouter/model/x")
+
+        vtx = router.resolve_inspect_target("google", "gemini-4-neon", auth_mode="oauth_adc")
+        self.assertEqual(vtx["model_spec"], "vertexai/gemini-4-neon")
+        self.assertEqual(vtx["transport"], "oauth-adc")
+
+        cli_t = router.resolve_inspect_target("cli-claude", "opus")
+        self.assertTrue(cli_t["needs_bridge"])
+        self.assertEqual(cli_t["transport"], "cli-headless")
+
+    def test_oauth_adc_and_bearer_oauth_token_cmd(self) -> None:
+        fake_adc = "ya29" + ".fake-adc-token-1234567890"
+        with mock.patch.object(router, "_fetch_google_adc_token", return_value=fake_adc):
+            tok = router.resolve_api_key("google", auth_mode="oauth_adc")
+            self.assertTrue(tok.startswith("ya29" + "."))
+        with mock.patch.object(router, "_fetch_token_via_cmd", return_value="oauth-bearer-tok"):
+            tok2 = router.resolve_api_key("openai-compat", auth_mode="bearer_oauth", token_cmd="echo oauth-bearer-tok")
+            self.assertEqual(tok2, "oauth-bearer-tok")
+
+    def test_redact_secrets(self) -> None:
+        tok_ant = "sk-" + "ant-1234567890abcdef"
+        tok_xai = "xai" + "-1234567890abcdef"
+        tok_goog = "AIza" + "1234567890abcdefghij"
+        raw = f"Authorization: Bearer abcdefghijklmnop {tok_ant} {tok_xai} {tok_goog}"
+        cleaned = router.redact_secrets(raw)
+        self.assertNotIn("abcdefghijklmnop", cleaned)
+        self.assertNotIn("sk-" + "ant-", cleaned)
+        self.assertNotIn("xai" + "-", cleaned)
+        self.assertNotIn("AIza", cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+
+
+class TestCLIBridge(unittest.TestCase):
+    def test_refuses_non_loopback_bind(self) -> None:
+        with self.assertRaises(ValueError):
+            bridge.BridgeHandle("cli-claude", host="0.0.0.0")
+        with self.assertRaises(ValueError):
+            bridge.BridgeHandle("cli-claude", host="192.0.2.10")
+
+    def test_cli_claude_json_sse_and_tool_rejection(self) -> None:
+        seen_calls: list[dict] = []
+
+        def fake_run(cmd, input=None, **kwargs):
+            seen_calls.append({"cmd": cmd, "stdin": input, "shell": kwargs.get("shell")})
+            out = json.dumps({"result": "Hello from Claude CLI", "is_error": False, "usage": {"input_tokens": 11, "output_tokens": 7}})
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        with mock.patch.object(bridge.shutil, "which", return_value="claude"), mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+            with bridge.BridgeHandle("cli-claude", default_model="opus", max_concurrency=2) as (base_url, token):
+                hdr = {"Authorization": f"Bearer {token}"}
+                with httpx.Client(trust_env=False, timeout=10) as client:
+                    # Unauthorized check
+                    r_unauth = client.get(f"{base_url}/models")
+                    self.assertEqual(r_unauth.status_code, 401)
+
+                    # Tool rejection fast-fail (HTTP 400)
+                    r_tool = client.post(
+                        f"{base_url}/chat/completions",
+                        headers=hdr,
+                        json={"model": "opus", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function"}]},
+                    )
+                    self.assertEqual(r_tool.status_code, 400)
+                    self.assertEqual(r_tool.headers.get("X-OpenLLMs-Transport"), "cli-headless")
+
+                    # Non-streaming completion via stdin (never argv)
+                    r_ok = client.post(
+                        f"{base_url}/chat/completions",
+                        headers=hdr,
+                        json={"model": "opus", "messages": [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "Say hi"}]},
+                    )
+                    self.assertEqual(r_ok.status_code, 200)
+                    self.assertEqual(r_ok.headers.get("X-OpenLLMs-Transport"), "cli-headless")
+                    data = r_ok.json()
+                    self.assertEqual(data["choices"][0]["message"]["content"], "Hello from Claude CLI")
+                    self.assertEqual(data["usage"], {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18})
+                    self.assertNotIn("Say hi", " ".join(seen_calls[-1]["cmd"]))
+                    self.assertEqual(seen_calls[-1]["stdin"], "Say hi")
+                    self.assertFalse(seen_calls[-1]["shell"])
+                    self.assertIn("--tools", seen_calls[-1]["cmd"])
+                    self.assertIn("--no-session-persistence", seen_calls[-1]["cmd"])
+
+                    # Streaming SSE completion
+                    r_sse = client.post(
+                        f"{base_url}/chat/completions",
+                        headers=hdr,
+                        json={"model": "opus", "messages": [{"role": "user", "content": "Stream hi"}], "stream": True},
+                    )
+                    self.assertEqual(r_sse.status_code, 200)
+                    self.assertIn("data: [DONE]", r_sse.text)
+                    self.assertIn("Hello from Claude CLI", r_sse.text)
+
+    def test_cli_gemini_and_codex_parsers_no_fake_usage(self) -> None:
+        # Plain text fallback -> usage MUST be omitted (never fabricated!)
+        txt, usage, err = bridge._parse_gemini_output("Just text response")
+        self.assertEqual(txt, "Just text response")
+        self.assertIsNone(usage)
+        self.assertIsNone(err)
+
+        gem_json = json.dumps({"response": "42", "stats": {"models": {"g": {"tokens": {"prompt": 5, "candidates": 3}}}}})
+        txt2, usage2, err2 = bridge._parse_gemini_output(gem_json)
+        self.assertEqual(txt2, "42")
+        self.assertEqual(usage2, {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8})
+        self.assertIsNone(err2)
+
+        codex_jsonl = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 9, "output_tokens": 4}}),
+        ])
+        txt3, usage3, err3 = bridge._parse_codex_output(codex_jsonl)
+        self.assertEqual(txt3, "done")
+        self.assertEqual(usage3, {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13})
+        self.assertIsNone(err3)
+
+
+if __name__ == "__main__":
+    unittest.main()

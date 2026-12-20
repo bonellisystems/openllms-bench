@@ -95,11 +95,12 @@ def request_options(args):
                "max_tokens": args.max_tokens, "stream": False}
     if args.effort != "default":
         payload["reasoning_effort"] = "none" if args.effort == "off" else args.effort
-        payload["chat_template_kwargs"] = {"enable_thinking": args.effort != "off"}
+        if not getattr(args, "no_template_kwargs", False):
+            payload["chat_template_kwargs"] = {"enable_thinking": args.effort != "off"}
     return payload
 
 
-async def run(items, args, *, classify=outcome):
+async def run(items, args, *, classify=outcome, on_progress=None):
     payload = request_options(args)
     base = args.url.rstrip("/")
     url = base + ("" if base.endswith("/v1") else "/v1") + "/chat/completions"
@@ -107,10 +108,14 @@ async def run(items, args, *, classify=outcome):
               "settings": args.settings, "concurrency": args.concurrency, "timeout_s": args.timeout,
               "request": payload}
     limit = asyncio.Semaphore(args.concurrency)
-    headers = {"Authorization": "Bearer " + os.environ.get("OPENLLMS_API_KEY", "local")}
+    api_key = getattr(args, "api_key", None) or os.environ.get(getattr(args, "api_key_env", "") or "OPENLLMS_API_KEY", "local")
+    headers = {"Authorization": "Bearer " + api_key}
     limits = httpx.Limits(max_connections=args.concurrency, max_keepalive_connections=args.concurrency)
+    done_count = 0
+    total_count = len(items)
 
     async def one(item):
+        nonlocal done_count
         body = dict(payload, model=args.model, messages=[{"role": "user", "content": item["prompt"]}])
         async with limit:
             start = time.perf_counter()
@@ -127,6 +132,12 @@ async def run(items, args, *, classify=outcome):
                 row = {"finish": "error", "error": type(exc).__name__}
             row.update(id=item["id"], seconds=time.perf_counter() - start)
             row["status"] = classify(item, row)
+            done_count += 1
+            if on_progress is not None:
+                try:
+                    on_progress(done_count, total_count, row)
+                except Exception:
+                    pass
             return row
 
     async with httpx.AsyncClient(headers=headers, timeout=args.timeout, limits=limits, trust_env=False) as client:
@@ -318,6 +329,9 @@ def main():
     run_cmd.add_argument("--timeout", type=int, default=120)
     run_cmd.add_argument("--max-tokens", type=int, default=1024)
     run_cmd.add_argument("--concurrency", type=int, default=8)
+    run_cmd.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI/cloud APIs")
+    run_cmd.add_argument("--api-key-env", default="", help="Optional env var name containing Bearer API key")
+    run_cmd.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
     run_cmd.add_argument("--out", type=Path, required=True)
     diff = sub.add_parser("compare")
     diff.add_argument("reference", type=Path)
@@ -341,10 +355,56 @@ def main():
             parser.error("Regenerate the panel for this version")
         args.panel = spec["panel"]
         validate_panel(args.panel, spec["items"])
-        result = asyncio.run(run(spec["items"], args))
+        emitter = None
+        cb = None
+        if getattr(args, "progress_file", ""):
+            try:
+                from progress_bus import ProgressEmitter
+            except ImportError:
+                from benchmarks.progress_bus import ProgressEmitter
+            emitter = ProgressEmitter(args.progress_file)
+            emitter.emit(args.panel, status="running", pillar=args.panel, completed=0, total=len(spec["items"]))
+            t_prog = time.monotonic()
+            passed_so_far = 0
+            err_so_far = 0
+            tok_so_far = 0
+
+            def _cb(done, total, row):
+                nonlocal passed_so_far, err_so_far, tok_so_far
+                if row.get("status") == "pass":
+                    passed_so_far += 1
+                elif row.get("status") in ("error", "timeout"):
+                    err_so_far += 1
+                tok_so_far += int(row.get("output") or 0)
+                dt = max(time.monotonic() - t_prog, 0.001)
+                emitter.emit(
+                    args.panel,
+                    status="running",
+                    pillar=args.panel,
+                    completed=done,
+                    total=total,
+                    score_pct=(100.0 * passed_so_far / done) if done else None,
+                    tps=(tok_so_far / dt) if tok_so_far else None,
+                    errors=err_so_far,
+                )
+
+            cb = _cb
+        result = asyncio.run(run(spec["items"], args, on_progress=cb))
         write(args.out, result)
         validate_run(result)
-        print(json.dumps(summary(result), indent=2))
+        s = summary(result)
+        if emitter is not None:
+            emitter.emit(
+                args.panel,
+                status="done",
+                pillar=args.panel,
+                completed=s["attempts"],
+                total=s["attempts"],
+                score_pct=(100.0 * s["solved"] / s["attempts"]) if "solved" in s and s["attempts"] else None,
+                tps=s.get("wall_output_tps"),
+                errors=s["outcomes"].get("error", 0),
+            )
+        print(json.dumps(s, indent=2))
         if any(r["status"] == "error" for r in result["rows"]):
             parser.error(f"Infrastructure or response errors saved in {args.out}")
         if all(r["status"] == "timeout" for r in result["rows"]):

@@ -690,12 +690,21 @@ def main():
     ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
     ap.add_argument("--think-max-tokens", type=int, default=2048, help="Minimum max_tokens when enable_thinking=true (default: 2048)")
     ap.add_argument("--anthropic-max-tokens", type=int, default=1024, help="max_tokens for Anthropic /v1/messages checks (default: 1024)")
+    ap.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     if args.thinking_both and args.no_template_kwargs:
         ap.error("--thinking-both cannot be combined with --no-template-kwargs")
     global _API_KEY
     _API_KEY = args.api_key
+
+    emitter = None
+    if args.progress_file:
+        try:
+            from progress_bus import ProgressEmitter
+        except ImportError:
+            from benchmarks.progress_bus import ProgressEmitter
+        emitter = ProgressEmitter(args.progress_file)
 
     res = {"label": args.label or args.model, "url": args.url, "model": args.model, "tests": {}}
     no_think = None if args.no_template_kwargs else {"chat_template_kwargs": {"enable_thinking": False}}
@@ -710,10 +719,29 @@ def main():
     ]
     if not args.skip_anthropic:
         suite.append(("E_anthropic", lambda: test_e_anthropic(args.url, args.model, max_tokens=args.anthropic_max_tokens)))
+    total_planned = len(suite) + (2 if args.thinking_both else 0)
+    done_idx = 0
+    passed_so_far = 0
+    leaks_so_far = 0
     for key, fn in suite:
         r = fn()
         res["tests"][key] = r
+        done_idx += 1
+        if r.get("pass"):
+            passed_so_far += 1
+        leaks_so_far += len(r.get("leaks") or [])
         print(f"  {key:24s}: {'PASS' if r.get('pass') else 'FAIL'}  {json.dumps(r)[:220]}", flush=True)
+        if emitter is not None:
+            emitter.emit(
+                "tool_audit",
+                status="running",
+                pillar=key,
+                completed=done_idx,
+                total=total_planned,
+                score_pct=100.0 * passed_so_far / done_idx,
+                leaks=leaks_so_far,
+                errors=done_idx - passed_so_far,
+            )
 
     if args.thinking_both:
         for key, fn in [
@@ -722,12 +750,39 @@ def main():
         ]:
             r = fn()
             res["tests"][key] = r
+            done_idx += 1
+            if r.get("pass"):
+                passed_so_far += 1
+            leaks_so_far += len(r.get("leaks") or [])
             print(f"  {key:24s}: {'PASS' if r.get('pass') else 'FAIL'}  {json.dumps(r)[:220]}", flush=True)
+            if emitter is not None:
+                emitter.emit(
+                    "tool_audit",
+                    status="running",
+                    pillar=key,
+                    completed=done_idx,
+                    total=total_planned,
+                    score_pct=100.0 * passed_so_far / done_idx,
+                    leaks=leaks_so_far,
+                    errors=done_idx - passed_so_far,
+                )
 
     passed = sum(1 for v in res["tests"].values() if v.get("pass"))
     total = len(res["tests"])
     res["summary"] = {"passed": passed, "total": total}
     print(f"SUMMARY {res['label']}: {passed}/{total} PASSED", flush=True)
+    if emitter is not None:
+        emitter.emit(
+            "tool_audit",
+            status="done" if passed == total else "failed",
+            pillar="tool_audit",
+            completed=total,
+            total=total,
+            score_pct=(100.0 * passed / total) if total else None,
+            leaks=leaks_so_far,
+            errors=total - passed,
+            message=f"{passed}/{total} passed",
+        )
     if args.out:
         from pathlib import Path
         out_path = Path(args.out)

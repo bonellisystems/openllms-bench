@@ -783,6 +783,12 @@ def main() -> int:
         help="Disable SSE streaming (default: stream=True so active thinking completions never trip idle read timeouts)",
     )
     ap.add_argument("--api-key", default="local", help="API key (default: local)")
+    ap.add_argument("--provider", default="local", help="Provider: local, openai, anthropic, google, xai, openrouter, openai-compat, cli-claude, cli-gemini, cli-codex, cli-custom")
+    ap.add_argument("--auth-mode", default="api_key", help="Auth mode: api_key, oauth_adc, bearer_oauth, cli_headless, none")
+    ap.add_argument("--api-key-env", default="", help="Optional env var name containing API key or OAuth bearer token")
+    ap.add_argument("--token-cmd", default="", help="Optional official CLI token helper command for OAuth bearer tokens")
+    ap.add_argument("--cli-concurrency", type=int, default=2, help="Max concurrency cap when using cli-* loopback bridge (default: 2)")
+    ap.add_argument("--progress-file", default="", help="Optional JSONL progress event path for live dashboard updates")
     ap.add_argument("--apps-n", type=int, default=30, help="APPS Competition sample count (default: 30)")
     ap.add_argument("--mmlu-n", type=int, default=200, help="MMLU-Pro stratified sample count (default: 200)")
     ap.add_argument("--bfcl-n", type=int, default=256, help="BFCL v3 stratified sample count (default: 256)")
@@ -799,8 +805,8 @@ def main() -> int:
     ap.add_argument("--from-eval-dir", default="", help="Reparse existing inspect .eval logs in this directory instead of running")
     args = ap.parse_args()
 
-    if not args.dry_run and not args.from_eval_dir and not args.url:
-        ap.error("--url is required unless --from-eval-dir or --dry-run is provided")
+    if not args.dry_run and not args.from_eval_dir and args.provider in ("local", "openai-compat") and not args.url:
+        ap.error("--url is required for provider=%r unless --from-eval-dir or --dry-run is provided" % args.provider)
     effort_sent = bool(args.send_effort and args.effort not in ("", "default"))
     if not args.dry_run and not args.from_eval_dir and args.effort not in ("", "default") and not effort_sent:
         print(
@@ -849,6 +855,16 @@ def main() -> int:
     forensics_by_id: dict[str, dict[str, Any]] = {}
     started_ts_list: list[datetime] = []
     finished_ts_list: list[datetime] = []
+    try:
+        from progress_bus import ProgressEmitter
+    except ImportError:
+        from benchmarks.progress_bus import ProgressEmitter
+    emitter = ProgressEmitter(args.progress_file)
+    total_target_items = sum(int(s["n_target"]) for s in specs)
+    provider_used = args.provider
+    auth_mode_used = args.auth_mode
+    transport_used = "http-v1"
+    bridge_ctx = None
 
     def record_result(spec: dict[str, Any], log: Any, wall_s: float, *, pipelined: bool = False) -> None:
         bid = spec["id"]
@@ -914,6 +930,19 @@ def main() -> int:
             f"tok={tel['total_tokens']:,} | leaks={tel['dsml_leaks']} empty={tel['empty_replies']} "
             f"cut={tel['truncations']} lim={tel['token_limit_kills']}",
             flush=True,
+        )
+        done_items_now = sum(int(r.get("n_scored") or 0) for r in benchmark_rows)
+        emitter.emit(
+            "iq_standard",
+            status="running",
+            pillar=bid,
+            completed=done_items_now,
+            total=total_target_items,
+            score_pct=acc,
+            tps=agg_tps,
+            leaks=sum(int(r.get("dsml_leaks") or 0) for r in benchmark_rows),
+            errors=sum(int(r.get("sample_errors") or 0) for r in benchmark_rows),
+            message=f"{bid}: {acc}% ({n_scored}/{spec['n_target']})",
         )
 
     tmp_log_ctx = None
@@ -999,18 +1028,48 @@ def main() -> int:
             finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             total_wall = round(sum(r["wall_clock_s"] for r in benchmark_rows), 2)
     else:
+        import threading
+        import zipfile
+        try:
+            from provider_router import apply_inspect_env, resolve_inspect_target
+            from cli_provider_bridge import BridgeHandle
+        except ImportError:
+            from benchmarks.provider_router import apply_inspect_env, resolve_inspect_target
+            from benchmarks.cli_provider_bridge import BridgeHandle
+
         if args.sandbox == "docker":
             os.environ.pop("INSPECT_EVAL_SANDBOX", None)
-        base_url = args.url.rstrip("/")
-        if not base_url.endswith("/v1"):
-            base_url = base_url + "/v1"
 
-        os.environ["LOCAL_BASE_URL"] = base_url
-        os.environ["LOCAL_API_KEY"] = args.api_key
+        target = resolve_inspect_target(
+            args.provider,
+            args.model,
+            url=args.url,
+            auth_mode=args.auth_mode,
+            api_key=args.api_key,
+            api_key_env=args.api_key_env,
+            token_cmd=args.token_cmd,
+        )
+        transport_used = target["transport"]
+        eff_concurrency = args.concurrency
+        if target["needs_bridge"]:
+            eff_concurrency = min(args.concurrency, max(1, args.cli_concurrency))
+            bridge_ctx = BridgeHandle(
+                target["bridge_mode"],
+                default_model=args.model,
+                max_concurrency=eff_concurrency,
+                timeout_s=args.timeout,
+                api_key_env=args.api_key_env,
+                auth_mode=args.auth_mode,
+                token_cmd=args.token_cmd,
+            )
+            b_url, b_tok = bridge_ctx.start()
+            target["base_url"] = b_url
+            target["api_key"] = b_tok
+        apply_inspect_env(args.provider, target)
 
         use_stream = not args.no_stream
         gen_kwargs: dict[str, Any] = {
-            "max_connections": args.concurrency,
+            "max_connections": eff_concurrency,
             "max_tokens": args.max_tokens,
             "timeout": args.timeout,
             "attempt_timeout": args.timeout,
@@ -1025,14 +1084,16 @@ def main() -> int:
             effort_map = {"off": "none"}
             gen_kwargs["reasoning_effort"] = effort_map.get(args.effort.lower(), args.effort)
 
-        model_obj = get_model(
-            f"openai-api/local/{args.model}",
-            base_url=base_url,
-            api_key=args.api_key,
-            stream=use_stream,
-            client_timeout=float(args.timeout),
-            config=GenerateConfig(**gen_kwargs),
-        )
+        model_kwargs: dict[str, Any] = {
+            "stream": use_stream,
+            "client_timeout": float(args.timeout),
+            "config": GenerateConfig(**gen_kwargs),
+        }
+        if target["base_url"]:
+            model_kwargs["base_url"] = target["base_url"]
+        if target["api_key"] and (target["model_spec"].startswith("openai-api/") or args.provider != "google" or args.auth_mode != "oauth_adc"):
+            model_kwargs["api_key"] = target["api_key"]
+        model_obj = get_model(target["model_spec"], **model_kwargs)
 
         if args.log_dir:
             log_dir = Path(args.log_dir)
@@ -1041,80 +1102,127 @@ def main() -> int:
             tmp_log_ctx = tempfile.TemporaryDirectory(prefix="openllms-iq-")
             log_dir = Path(tmp_log_ctx.name)
 
+        base_url_disp = target["base_url"] or f"provider://{args.provider}"
         print(
             f"=== OpenLLMs Intelligence Index (Tier {args.tier}) ===\n"
             f"Model: {args.model} | Pack: {args.pack or args.label} | Machine: {args.machine}\n"
-            f"URL: {base_url} | Concurrency: {args.concurrency} | Temp: {args.temperature} | MaxTok: {args.max_tokens}\n"
+            f"Target: {base_url_disp} | Provider: {args.provider} | Transport: {transport_used} | "
+            f"Concurrency: {eff_concurrency} | Temp: {args.temperature} | MaxTok: {args.max_tokens}\n"
             f"Benchmarks ({len(specs)}): {', '.join(s['id'] + '(' + str(s['n_target']) + ')' for s in specs)}",
             flush=True,
         )
+        emitter.emit(
+            "iq_standard",
+            status="running",
+            pillar="starting",
+            completed=0,
+            total=total_target_items,
+            message=f"tier={args.tier} transport={transport_used} c={eff_concurrency}",
+        )
 
-        # Stage A: Run Rush tasks solo so HumanEval Rush wall-clock is completely uncontended
-        rush_specs = [s for s in specs if s.get("is_rush")]
-        other_specs = [s for s in specs if not s.get("is_rush")]
+        stop_poll = threading.Event()
 
-        for spec in rush_specs:
-            bid = spec["id"]
-            print(f"\n>>> [Stage A · {bid}] Running {spec['name']} solo (c={args.concurrency}) ...", flush=True)
-            t0 = time.monotonic()
-            eval_kwargs: dict[str, Any] = {
-                "model": model_obj,
-                "display": "none",
-                "log_dir": str(log_dir),
-                "max_samples": args.concurrency,
-                "max_connections": args.concurrency,
-                "max_sandboxes": min(args.concurrency, 64),
-                "epochs": 1,
-                "fail_on_error": False,
-                "retry_on_error": 1,
-            }
-            logs = inspect_eval(spec["task"], **eval_kwargs)
-            record_result(spec, logs[0], round(time.monotonic() - t0, 2))
+        def _poll_eval_progress() -> None:
+            last_n = -1
+            while not stop_poll.wait(3.0):
+                try:
+                    n_done = 0
+                    for ef in log_dir.glob("*.eval"):
+                        if zipfile.is_zipfile(ef):
+                            with zipfile.ZipFile(ef, "r") as zf:
+                                n_done += sum(1 for nm in zf.namelist() if nm.startswith("samples/") and nm.endswith(".json"))
+                    if n_done > last_n:
+                        last_n = n_done
+                        emitter.emit(
+                            "iq_standard",
+                            status="running",
+                            pillar="active",
+                            completed=min(n_done, total_target_items),
+                            total=total_target_items,
+                            message=f"{n_done}/{total_target_items} samples written",
+                        )
+                except Exception:
+                    pass
 
-        # Stage B: Pipeline all remaining tasks concurrently so GPU slots stay 100% saturated (no tail idle!)
-        if other_specs:
-            if args.serial or len(other_specs) == 1:
-                for spec in other_specs:
-                    bid = spec["id"]
-                    print(f"\n>>> [{bid}] Running {spec['name']} (c={args.concurrency}) ...", flush=True)
-                    t0 = time.monotonic()
-                    eval_kwargs = {
-                        "model": model_obj,
-                        "display": "none",
-                        "log_dir": str(log_dir),
-                        "max_samples": args.concurrency,
-                        "max_connections": args.concurrency,
-                        "max_sandboxes": min(args.concurrency, 64),
-                        "epochs": 1,
-                        "fail_on_error": False,
-                        "retry_on_error": 1,
-                    }
-                    logs = inspect_eval(spec["task"], **eval_kwargs)
-                    record_result(spec, logs[0], round(time.monotonic() - t0, 2))
-            else:
-                print(
-                    f"\n>>> [Stage B · Pipelined] Running {len(other_specs)} benchmarks concurrently "
-                    f"(c={args.concurrency}, max_tasks={len(other_specs)}): "
-                    f"{', '.join(s['id'] + '(' + str(s['n_target']) + ')' for s in other_specs)} ...",
-                    flush=True,
-                )
+        poll_thread = None
+        if args.progress_file:
+            poll_thread = threading.Thread(target=_poll_eval_progress, daemon=True)
+            poll_thread.start()
+
+        try:
+            # Stage A: Run Rush tasks solo so HumanEval Rush wall-clock is completely uncontended
+            rush_specs = [s for s in specs if s.get("is_rush")]
+            other_specs = [s for s in specs if not s.get("is_rush")]
+
+            for spec in rush_specs:
+                bid = spec["id"]
+                print(f"\n>>> [Stage A · {bid}] Running {spec['name']} solo (c={eff_concurrency}) ...", flush=True)
+                emitter.emit("iq_standard", status="running", pillar=bid, completed=0, total=total_target_items, message=f"Stage A: {bid}")
                 t0 = time.monotonic()
-                stage_kwargs: dict[str, Any] = {
+                eval_kwargs: dict[str, Any] = {
                     "model": model_obj,
                     "display": "none",
                     "log_dir": str(log_dir),
-                    "max_tasks": len(other_specs),
-                    "max_samples": args.concurrency,
-                    "max_connections": args.concurrency,
-                    "max_sandboxes": min(args.concurrency, 64),
+                    "max_samples": eff_concurrency,
+                    "max_connections": eff_concurrency,
+                    "max_sandboxes": min(eff_concurrency, 64),
                     "epochs": 1,
                     "fail_on_error": False,
                     "retry_on_error": 1,
                 }
-                logs = inspect_eval([s["task"] for s in other_specs], **stage_kwargs)
-                stage_wall = round(time.monotonic() - t0, 2)
-                for spec, log in zip(other_specs, logs, strict=True):
-                    record_result(spec, log, stage_wall, pipelined=True)
+                logs = inspect_eval(spec["task"], **eval_kwargs)
+                record_result(spec, logs[0], round(time.monotonic() - t0, 2))
+
+            # Stage B: Pipeline all remaining tasks concurrently so GPU slots stay 100% saturated (no tail idle!)
+            if other_specs:
+                if args.serial or len(other_specs) == 1:
+                    for spec in other_specs:
+                        bid = spec["id"]
+                        print(f"\n>>> [{bid}] Running {spec['name']} (c={eff_concurrency}) ...", flush=True)
+                        t0 = time.monotonic()
+                        eval_kwargs = {
+                            "model": model_obj,
+                            "display": "none",
+                            "log_dir": str(log_dir),
+                            "max_samples": eff_concurrency,
+                            "max_connections": eff_concurrency,
+                            "max_sandboxes": min(eff_concurrency, 64),
+                            "epochs": 1,
+                            "fail_on_error": False,
+                            "retry_on_error": 1,
+                        }
+                        logs = inspect_eval(spec["task"], **eval_kwargs)
+                        record_result(spec, logs[0], round(time.monotonic() - t0, 2))
+                else:
+                    print(
+                        f"\n>>> [Stage B · Pipelined] Running {len(other_specs)} benchmarks concurrently "
+                        f"(c={eff_concurrency}, max_tasks={len(other_specs)}): "
+                        f"{', '.join(s['id'] + '(' + str(s['n_target']) + ')' for s in other_specs)} ...",
+                        flush=True,
+                    )
+                    t0 = time.monotonic()
+                    stage_kwargs: dict[str, Any] = {
+                        "model": model_obj,
+                        "display": "none",
+                        "log_dir": str(log_dir),
+                        "max_tasks": len(other_specs),
+                        "max_samples": eff_concurrency,
+                        "max_connections": eff_concurrency,
+                        "max_sandboxes": min(eff_concurrency, 64),
+                        "epochs": 1,
+                        "fail_on_error": False,
+                        "retry_on_error": 1,
+                    }
+                    logs = inspect_eval([s["task"] for s in other_specs], **stage_kwargs)
+                    stage_wall = round(time.monotonic() - t0, 2)
+                    for spec, log in zip(other_specs, logs, strict=True):
+                        record_result(spec, log, stage_wall, pipelined=True)
+        finally:
+            stop_poll.set()
+            if poll_thread is not None:
+                poll_thread.join(timeout=2.0)
+            if bridge_ctx is not None:
+                bridge_ctx.stop()
 
         total_wall = round(time.monotonic() - suite_t0, 2)
         finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1180,10 +1288,13 @@ def main() -> int:
         "effort": args.effort,
         "harness": f"inspect_ai {ia_ver} + inspect_evals {ie_ver}",
         "serving_config": (
-            {"source": "from_eval_dir", "sandbox": None}
+            {"source": "from_eval_dir", "sandbox": None, "provider": provider_used, "auth_mode": auth_mode_used, "transport": transport_used}
             if args.from_eval_dir
             else {
-                "concurrency": args.concurrency,
+                "provider": provider_used,
+                "auth_mode": auth_mode_used,
+                "transport": transport_used,
+                "concurrency": args.concurrency if provider_used == "local" else min(args.concurrency, args.cli_concurrency) if provider_used.startswith("cli-") else args.concurrency,
                 "temperature": args.temperature if args.temperature is not None else "server-default",
                 "top_p": args.top_p if args.top_p is not None else "server-default",
                 "max_tokens": args.max_tokens,
@@ -1247,6 +1358,18 @@ def main() -> int:
 
     if tmp_log_ctx is not None:
         tmp_log_ctx.cleanup()
+    emitter.emit(
+        "iq_standard",
+        status="done" if suite_status in ("complete", "partial_complete") else "failed",
+        pillar="summary",
+        completed=tot_scored,
+        total=total_target_items,
+        score_pct=composite,
+        tps=payload["summary"]["overall_comp_tps"],
+        leaks=tot_leaks,
+        errors=tot_err,
+        message=f"status={suite_status} composite={composite}",
+    )
     if suite_status not in ("complete", "partial_complete"):
         print(f"ERROR: Suite incomplete ({len(incomplete_reasons)} issue(s)): {'; '.join(incomplete_reasons)}", file=sys.stderr)
         return 1

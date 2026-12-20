@@ -6,3 +6,7 @@ results/
 thermal/macos_apple_silicon/sensors
 *.jsonl
 .DS_Store
+dashboard/local_rigs.json
+*.db
+*.db-wal
+*.db-shm

@@ -428,10 +428,19 @@ def main() -> int:
     ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
     ap.add_argument("--max-effort", default="max", help="reasoning_effort value for the max thinking mode (default: max; e.g. high on strict servers)")
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
+    ap.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     if args.reps < 1:
         ap.error("--reps must be >= 1")
+
+    emitter = None
+    if args.progress_file:
+        try:
+            from progress_bus import ProgressEmitter
+        except ImportError:
+            from benchmarks.progress_bus import ProgressEmitter
+        emitter = ProgressEmitter(args.progress_file)
 
     repo_ctx = build_repo_context_7k()
 
@@ -543,6 +552,9 @@ def main() -> int:
 
     summary: dict[str, Any] = {"model": args.model, "reps": args.reps, "workloads": {}}
     total_ok = 0
+    total_planned = len(workloads) * len(modes) * args.reps
+    done_runs = 0
+    total_leaks = 0
     for wname, wbase in workloads:
         if wname == "Agentic":
             # Pre-warm the ~7K Agentic repo prefix immediately before Agentic so cache stays hot
@@ -577,9 +589,22 @@ def main() -> int:
                     valid = validate_tool_calls(r["tool_calls"])
                 r["valid"] = valid
                 runs.append(r)
+                done_runs += 1
+                total_leaks += int(r["leak"])
                 wres["leaks"] += int(r["leak"])
                 wres["valid_count"] += int(valid)
                 wres["total_runs"] += 1
+                if emitter is not None:
+                    emitter.emit(
+                        "c1_5w",
+                        status="running",
+                        pillar=f"{wname}:{mname}",
+                        completed=done_runs,
+                        total=total_planned,
+                        tps=r.get("decode_tps"),
+                        leaks=total_leaks,
+                        errors=0 if r.get("ok") else 1,
+                    )
                 if r.get("ok") and r["ttft_ms"] is not None:
                     all_ttfts.append(r["ttft_ms"])
                 tps_str = f"{r['decode_tps']:6.1f}" if r["decode_tps"] is not None else "   n/a"
@@ -627,6 +652,16 @@ def main() -> int:
         fmt_tps = lambda v: f"{v:.1f}" if v is not None else "n/a"
         ttft_s = f"{ttft:.0f}" if ttft is not None else "n/a"
         print(f"| **{wname}** | {fmt_tps(off)} | {fmt_tps(low)} | {fmt_tps(mx)} | {ttft_s} | {val} |")
+    if emitter is not None:
+        emitter.emit(
+            "c1_5w",
+            status="done" if total_ok > 0 else "failed",
+            pillar="c1_5w",
+            completed=done_runs,
+            total=total_planned,
+            leaks=total_leaks,
+            errors=max(0, total_planned - total_ok),
+        )
     return 0 if total_ok > 0 else 1
 
 

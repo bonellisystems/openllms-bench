@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Unified provider, auth-mode, and secret-redaction router for OpenLLMs benchmarks.
+
+Supports:
+  - local          : OpenAI-compatible HTTP /v1 server (default; sends chat_template_kwargs)
+  - openai         : Official OpenAI API (OPENAI_API_KEY)
+  - anthropic      : Official Anthropic Messages API (ANTHROPIC_API_KEY)
+  - google         : Google Gemini API (GEMINI_API_KEY / GOOGLE_API_KEY) or Vertex AI ADC OAuth
+  - xai            : Official xAI API (XAI_API_KEY)
+  - openrouter     : OpenRouter unified gateway (OPENROUTER_API_KEY)
+  - openai-compat  : Custom OpenAI-compatible gateway URL with API key or bearer OAuth
+  - cli-claude     : Official Claude Code headless CLI via loopback bridge
+  - cli-gemini     : Official Gemini CLI headless mode via loopback bridge
+  - cli-codex      : Official Codex CLI exec mode via loopback bridge
+  - cli-custom     : Custom headless CLI argv template via loopback bridge
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import subprocess
+from typing import Any
+
+PROVIDERS: tuple[str, ...] = (
+    "local",
+    "openai",
+    "anthropic",
+    "google",
+    "xai",
+    "openrouter",
+    "openai-compat",
+    "cli-claude",
+    "cli-gemini",
+    "cli-codex",
+    "cli-custom",
+)
+
+CLI_PROVIDERS: tuple[str, ...] = ("cli-claude", "cli-gemini", "cli-codex", "cli-custom")
+
+AUTH_MODES: tuple[str, ...] = ("api_key", "oauth_adc", "bearer_oauth", "cli_headless", "none")
+
+DEFAULT_BASE_URLS: dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+    "google": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "xai": "https://api.x.ai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+
+DEFAULT_API_KEY_ENVS: dict[str, tuple[str, ...]] = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "xai": ("XAI_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "openai-compat": ("OPENLLMS_API_KEY", "OPENAI_API_KEY"),
+    "local": ("OPENLLMS_API_KEY", "OPENAI_API_KEY"),
+}
+
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}", re.IGNORECASE),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b"),
+    re.compile(r"\bsk-or-[A-Za-z0-9_\-]{12,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bxai-[A-Za-z0-9_\-]{12,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
+    re.compile(r"\bya29\.[0-9A-Za-z_\-.]{16,}\b"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Redact API keys and bearer tokens from error messages and log text."""
+    if not text:
+        return text
+    out = str(text)
+    for pat in _SECRET_PATTERNS:
+        if pat.groups:
+            out = pat.sub(r"\1[REDACTED]", out)
+        else:
+            out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def is_cli_provider(provider: str) -> bool:
+    return provider in CLI_PROVIDERS
+
+
+def is_cloud_or_strict_openai(provider: str) -> bool:
+    """Return True for any non-local provider so vLLM/SGLang chat_template_kwargs are omitted."""
+    return (provider or "local") != "local"
+
+
+def default_auth_mode_for(provider: str) -> str:
+    if is_cli_provider(provider):
+        return "cli_headless"
+    if provider == "local":
+        return "none"
+    return "api_key"
+
+
+def transport_for(provider: str, auth_mode: str = "") -> str:
+    p = provider or "local"
+    am = auth_mode or default_auth_mode_for(p)
+    if p == "local":
+        return "http-v1"
+    if is_cli_provider(p):
+        return "cli-headless"
+    if am == "oauth_adc":
+        return "oauth-adc"
+    if am == "bearer_oauth":
+        return "oauth-bearer"
+    return "api-native"
+
+
+def normalize_v1_url(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/messages"):
+        if u.endswith(suffix):
+            u = u[: -len(suffix)]
+            break
+    if not u:
+        return ""
+    if u.endswith("/v1") or u.endswith("/v1beta/openai"):
+        return u
+    return u + "/v1"
+
+
+def _fetch_token_via_cmd(token_cmd: str, timeout_s: int = 20) -> str:
+    argv = shlex.split(token_cmd, posix=(os.name != "nt"))
+    if not argv:
+        raise ValueError("Empty --token-cmd")
+    proc = subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        shell=False,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = redact_secrets((proc.stderr or proc.stdout or "").strip()[:240])
+        raise RuntimeError(f"Token command failed (rc={proc.returncode}): {err}")
+    tok = (proc.stdout or "").strip().splitlines()
+    if not tok or not tok[0].strip():
+        raise RuntimeError("Token command returned empty stdout")
+    return tok[0].strip()
+
+
+def _fetch_google_adc_token(timeout_s: int = 20) -> str:
+    """Resolve Google Application Default Credentials OAuth access token via official SDK or gcloud CLI."""
+    try:
+        import google.auth  # type: ignore
+        import google.auth.transport.requests  # type: ignore
+
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        creds.refresh(google.auth.transport.requests.Request())
+        if creds.token:
+            return str(creds.token)
+    except Exception:
+        pass
+
+    import shutil
+
+    gcloud = shutil.which("gcloud")
+    if not gcloud:
+        raise RuntimeError(
+            "Google ADC OAuth unavailable: install google-auth or gcloud CLI and run "
+            "'gcloud auth application-default login'."
+        )
+    proc = subprocess.run(
+        [gcloud, "auth", "application-default", "print-access-token"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        shell=False,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        err = redact_secrets((proc.stderr or "").strip()[:240])
+        raise RuntimeError(f"gcloud ADC token lookup failed (rc={proc.returncode}): {err}")
+    return proc.stdout.strip().splitlines()[0].strip()
+
+
+def resolve_api_key(
+    provider: str,
+    api_key: str = "",
+    api_key_env: str = "",
+    auth_mode: str = "api_key",
+    token_cmd: str = "",
+) -> str:
+    """Resolve an API key or OAuth bearer token without logging or leaking secrets."""
+    p = provider or "local"
+    am = auth_mode or default_auth_mode_for(p)
+    if is_cli_provider(p):
+        return api_key or "cli-bridge"
+    if am == "none":
+        return api_key or os.environ.get(api_key_env, "") if api_key_env else (api_key or "local")
+    if api_key and api_key not in ("", "local"):
+        return api_key
+    if am == "oauth_adc":
+        if p == "google":
+            return _fetch_google_adc_token()
+        if token_cmd:
+            return _fetch_token_via_cmd(token_cmd)
+        raise ValueError(f"auth_mode='oauth_adc' is only built-in for provider='google' (or supply --token-cmd)")
+    if am == "bearer_oauth":
+        if api_key_env and os.environ.get(api_key_env):
+            return os.environ[api_key_env].strip()
+        if token_cmd:
+            return _fetch_token_via_cmd(token_cmd)
+        for env_name in DEFAULT_API_KEY_ENVS.get(p, ()):
+            if os.environ.get(env_name):
+                return os.environ[env_name].strip()
+        raise ValueError(
+            f"Missing OAuth bearer token for provider={p!r}: set --api-key-env or supply --token-cmd"
+        )
+    # Standard api_key mode
+    if api_key_env:
+        val = os.environ.get(api_key_env, "").strip()
+        if val:
+            return val
+        if p != "local":
+            raise ValueError(f"Environment variable {api_key_env!r} is not set for provider={p!r}")
+    for env_name in DEFAULT_API_KEY_ENVS.get(p, ()):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return val
+    if p == "local":
+        return api_key or "local"
+    expected = api_key_env or " or ".join(DEFAULT_API_KEY_ENVS.get(p, ("API_KEY",)))
+    raise ValueError(f"Missing API key for provider={p!r}. Set {expected}.")
+
+
+def resolve_openai_compat_target(
+    provider: str,
+    model: str,
+    url: str = "",
+    auth_mode: str = "api_key",
+    api_key: str = "",
+    api_key_env: str = "",
+    token_cmd: str = "",
+    bridge_url: str = "",
+    bridge_token: str = "",
+) -> dict[str, Any]:
+    """Resolve an OpenAI-compatible HTTP endpoint target for mac_bench / quant_compare."""
+    p = provider or "local"
+    if p not in PROVIDERS:
+        raise ValueError(f"Unsupported provider {p!r}. Choose from {PROVIDERS}.")
+    am = auth_mode or default_auth_mode_for(p)
+    transport = transport_for(p, am)
+
+    if is_cli_provider(p):
+        if bridge_url:
+            return {
+                "base_url": normalize_v1_url(bridge_url),
+                "api_key": bridge_token or "cli-bridge",
+                "transport": "cli-headless",
+                "needs_bridge": False,
+                "bridge_mode": p,
+                "send_template_kwargs": False,
+            }
+        return {
+            "base_url": "",
+            "api_key": "cli-bridge",
+            "transport": "cli-headless",
+            "needs_bridge": True,
+            "bridge_mode": p,
+            "send_template_kwargs": False,
+        }
+
+    if p == "anthropic":
+        if bridge_url:
+            return {
+                "base_url": normalize_v1_url(bridge_url),
+                "api_key": bridge_token or "anthropic-bridge",
+                "transport": transport,
+                "needs_bridge": False,
+                "bridge_mode": "anthropic",
+                "send_template_kwargs": False,
+            }
+        return {
+            "base_url": normalize_v1_url(url) if url else DEFAULT_BASE_URLS["anthropic"],
+            "api_key": "",
+            "transport": transport,
+            "needs_bridge": True,
+            "bridge_mode": "anthropic",
+            "send_template_kwargs": False,
+        }
+
+    if p == "google" and am == "oauth_adc":
+        if bridge_url:
+            return {
+                "base_url": normalize_v1_url(bridge_url),
+                "api_key": bridge_token or "vertex-bridge",
+                "transport": "oauth-adc",
+                "needs_bridge": False,
+                "bridge_mode": "google-vertex",
+                "send_template_kwargs": False,
+            }
+        return {
+            "base_url": url or "",
+            "api_key": "",
+            "transport": "oauth-adc",
+            "needs_bridge": True,
+            "bridge_mode": "google-vertex",
+            "send_template_kwargs": False,
+        }
+
+    if p in ("local", "openai-compat"):
+        if not url:
+            raise ValueError(f"--url is required for provider={p!r}")
+        base_url = normalize_v1_url(url)
+    else:
+        base_url = normalize_v1_url(url) if url else DEFAULT_BASE_URLS[p]
+
+    key = resolve_api_key(p, api_key=api_key, api_key_env=api_key_env, auth_mode=am, token_cmd=token_cmd)
+    return {
+        "base_url": base_url,
+        "api_key": key,
+        "transport": transport,
+        "needs_bridge": False,
+        "bridge_mode": "",
+        "send_template_kwargs": not is_cloud_or_strict_openai(p),
+    }
+
+
+def resolve_inspect_target(
+    provider: str,
+    model: str,
+    url: str = "",
+    auth_mode: str = "api_key",
+    api_key: str = "",
+    api_key_env: str = "",
+    token_cmd: str = "",
+    bridge_url: str = "",
+    bridge_token: str = "",
+) -> dict[str, Any]:
+    """Resolve an inspect_ai get_model() spec for any local, cloud API, OAuth, or CLI target."""
+    p = provider or "local"
+    if p not in PROVIDERS:
+        raise ValueError(f"Unsupported provider {p!r}. Choose from {PROVIDERS}.")
+    am = auth_mode or default_auth_mode_for(p)
+    transport = transport_for(p, am)
+
+    if is_cli_provider(p):
+        b_url = normalize_v1_url(bridge_url) if bridge_url else ""
+        return {
+            "model_spec": f"openai-api/local/{model}",
+            "base_url": b_url,
+            "api_key": bridge_token or "cli-bridge",
+            "transport": "cli-headless",
+            "needs_bridge": not bool(b_url),
+            "bridge_mode": p,
+            "send_template_kwargs": False,
+        }
+
+    if p == "local":
+        if not url:
+            raise ValueError("--url is required for provider='local'")
+        key = resolve_api_key(p, api_key=api_key, api_key_env=api_key_env, auth_mode="none" if not api_key_env and (not api_key or api_key == "local") else am, token_cmd=token_cmd)
+        return {
+            "model_spec": f"openai-api/local/{model}",
+            "base_url": normalize_v1_url(url),
+            "api_key": key,
+            "transport": "http-v1",
+            "needs_bridge": False,
+            "bridge_mode": "",
+            "send_template_kwargs": True,
+        }
+
+    if p == "openai-compat":
+        if not url:
+            raise ValueError("--url is required for provider='openai-compat'")
+        key = resolve_api_key(p, api_key=api_key, api_key_env=api_key_env, auth_mode=am, token_cmd=token_cmd)
+        return {
+            "model_spec": f"openai-api/compat/{model}",
+            "base_url": normalize_v1_url(url),
+            "api_key": key,
+            "transport": transport,
+            "needs_bridge": False,
+            "bridge_mode": "",
+            "send_template_kwargs": False,
+        }
+
+    if p == "google" and am == "oauth_adc":
+        # Inspect natively supports Vertex AI via ADC when GOOGLE_CLOUD_PROJECT is configured.
+        key = ""
+        if token_cmd:
+            key = _fetch_token_via_cmd(token_cmd)
+        return {
+            "model_spec": f"vertexai/{model}",
+            "base_url": normalize_v1_url(url) if url else "",
+            "api_key": key,
+            "transport": "oauth-adc",
+            "needs_bridge": False,
+            "bridge_mode": "",
+            "send_template_kwargs": False,
+        }
+
+    key = resolve_api_key(p, api_key=api_key, api_key_env=api_key_env, auth_mode=am, token_cmd=token_cmd)
+    if p == "xai":
+        # Use openai-api/xai for broad inspect_ai version compatibility across xAI endpoints.
+        return {
+            "model_spec": f"openai-api/xai/{model}",
+            "base_url": normalize_v1_url(url) if url else DEFAULT_BASE_URLS["xai"],
+            "api_key": key,
+            "transport": transport,
+            "needs_bridge": False,
+            "bridge_mode": "",
+            "send_template_kwargs": False,
+        }
+    if p == "openrouter":
+        return {
+            "model_spec": f"openrouter/{model}",
+            "base_url": normalize_v1_url(url) if url else DEFAULT_BASE_URLS["openrouter"],
+            "api_key": key,
+            "transport": transport,
+            "needs_bridge": False,
+            "bridge_mode": "",
+            "send_template_kwargs": False,
+        }
+    return {
+        "model_spec": f"{p}/{model}",
+        "base_url": normalize_v1_url(url) if url else "",
+        "api_key": key,
+        "transport": transport,
+        "needs_bridge": False,
+        "bridge_mode": "",
+        "send_template_kwargs": False,
+    }
+
+
+def apply_inspect_env(provider: str, target: dict[str, Any]) -> None:
+    """Populate the exact environment variables expected by inspect_ai providers without logging values."""
+    spec = str(target.get("model_spec") or "")
+    key = str(target.get("api_key") or "")
+    base_url = str(target.get("base_url") or "")
+    if spec.startswith("openai-api/local/"):
+        os.environ["LOCAL_BASE_URL"] = base_url
+        os.environ["LOCAL_API_KEY"] = key or "local"
+    elif spec.startswith("openai-api/compat/"):
+        os.environ["COMPAT_BASE_URL"] = base_url
+        os.environ["COMPAT_API_KEY"] = key
+    elif spec.startswith("openai-api/xai/"):
+        os.environ["XAI_BASE_URL"] = base_url or DEFAULT_BASE_URLS["xai"]
+        if key:
+            os.environ["XAI_API_KEY"] = key
+    elif provider == "openai" and key:
+        os.environ["OPENAI_API_KEY"] = key
+    elif provider == "anthropic" and key:
+        os.environ["ANTHROPIC_API_KEY"] = key
+    elif provider == "google" and key and not spec.startswith("vertexai/"):
+        os.environ["GEMINI_API_KEY"] = key
+        os.environ["GOOGLE_API_KEY"] = key
+    elif provider == "openrouter" and key:
+        os.environ["OPENROUTER_API_KEY"] = key

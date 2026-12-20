@@ -226,8 +226,17 @@ def main() -> int:
     ap.add_argument("--slo-ttft-s", type=float, default=2.0)
     ap.add_argument("--slo-min-per-stream", type=float, default=15.0)
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", "openllms"))
+    ap.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
     ap.add_argument("--out", default="results/concurrency_slo.json")
     args = ap.parse_args()
+
+    emitter = None
+    if args.progress_file:
+        try:
+            from progress_bus import ProgressEmitter
+        except ImportError:
+            from benchmarks.progress_bus import ProgressEmitter
+        emitter = ProgressEmitter(args.progress_file)
 
     backends = [u.strip() for u in args.backends.split(",") if u.strip()]
     levels = [int(x) for x in args.levels.split(",") if x.strip()]
@@ -256,7 +265,7 @@ def main() -> int:
         )
 
     rows: list[dict[str, Any]] = []
-    for c in levels:
+    for level_idx, c in enumerate(levels, start=1):
         tasks = [(backends[i % len(backends)], i) for i in range(c)]
         barrier = threading.Barrier(c) if c > 1 else None
         t0 = time.perf_counter()
@@ -325,6 +334,17 @@ def main() -> int:
             f"p50={p50_s} p95={p95_s} | SLO={'PASS' if slo_ok else 'CLIFF/FAIL'}{err_note}",
             flush=True,
         )
+        if emitter is not None:
+            emitter.emit(
+                "concurrency_slo",
+                status="running",
+                pillar=f"c={c}",
+                completed=level_idx,
+                total=len(levels),
+                tps=agg,
+                errors=errs,
+                message=f"c={c} SLO={'PASS' if slo_ok else 'FAIL'}",
+            )
         if args.stop_on_all_error and len(ok_res) == 0:
             break
 
@@ -363,6 +383,17 @@ def main() -> int:
     )
     print(f"Summary: {json.dumps(summary)}", flush=True)
     print(f"Saved -> {out_path}", flush=True)
+    if emitter is not None:
+        emitter.emit(
+            "concurrency_slo",
+            status="done",
+            pillar="concurrency_slo",
+            completed=len(rows),
+            total=len(levels),
+            tps=summary["max_slo_agg_tok_s"] or summary["peak_agg_tok_s"],
+            errors=sum(r["errors"] for r in rows),
+            message=f"MAX SLO c={summary['max_slo_concurrency']}",
+        )
     return 0
 
 
