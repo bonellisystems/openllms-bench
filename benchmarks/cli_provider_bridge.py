@@ -302,15 +302,9 @@ def _kill_proc_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
-def _build_cli_env(mode: str) -> dict[str, str]:
+def _build_cli_env(mode: str, api_key_env: str = "") -> dict[str, str]:
     env = os.environ.copy()
-    keep: set[str] = set()
-    if mode == "cli-gemini":
-        keep = {"GEMINI_API_KEY", "GOOGLE_API_KEY"}
-    elif mode == "cli-codex":
-        keep = {"OPENAI_API_KEY"}
-    elif mode == "cli-claude":
-        keep = {"ANTHROPIC_API_KEY"}
+    keep = {api_key_env.strip()} if api_key_env and api_key_env.strip() else set()
     for var in _ALL_CLOUD_KEYS:
         if var not in keep:
             env.pop(var, None)
@@ -625,7 +619,7 @@ class _BridgeState:
                     "text": True,
                     "encoding": "utf-8",
                     "errors": "replace",
-                    "env": _build_cli_env(self.mode),
+                    "env": _build_cli_env(self.mode, api_key_env=self.api_key_env),
                     "shell": False,
                 }
                 if os.name != "nt":
