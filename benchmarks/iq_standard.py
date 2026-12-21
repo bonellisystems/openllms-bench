@@ -59,6 +59,21 @@ _MACOS_FORK_SITE = str(Path(__file__).resolve().parent / "_macos_fork_site")
 _WIN_COMPAT_SITE = str(Path(__file__).resolve().parent / "_win_compat")
 
 
+def _patch_windows_livebench_amps() -> None:
+    """Replace LiveBench AMPS_Hard's unpicklable nested timeout worker on Windows."""
+    if os.name != "nt":
+        return
+    if Path(_WIN_COMPAT_SITE).is_dir() and _WIN_COMPAT_SITE not in sys.path:
+        sys.path.insert(0, _WIN_COMPAT_SITE)
+    try:
+        import _openllms_win_amps
+        import livebench.process_results.math.AMPS_Hard.utils as _amps_utils
+
+        _amps_utils.run_with_timeout = _openllms_win_amps.run_with_timeout
+    except ImportError:
+        pass
+
+
 def _configure_windows_livebench_compat() -> None:
     """Enable narrow opt-in SIGALRM compatibility shim for LiveBench on Windows."""
     if os.name != "nt":
@@ -67,6 +82,8 @@ def _configure_windows_livebench_compat() -> None:
 
     os.environ["OPENLLMS_WIN_SIGALRM_SHIM"] = "1"
     if Path(_WIN_COMPAT_SITE).is_dir():
+        if _WIN_COMPAT_SITE not in sys.path:
+            sys.path.insert(0, _WIN_COMPAT_SITE)
         cur = os.environ.get("PYTHONPATH", "")
         parts = [p for p in cur.split(os.pathsep) if p] if cur else []
         if _WIN_COMPAT_SITE not in parts:
@@ -83,6 +100,7 @@ def _configure_windows_livebench_compat() -> None:
         signal.SIGALRM = fake_sigalrm  # type: ignore[attr-defined]
         signal.alarm = lambda _seconds=0: 0  # type: ignore[attr-defined]
         signal.signal = _win_signal  # type: ignore[assignment]
+    _patch_windows_livebench_amps()
 
 
 def _configure_macos_fork() -> None:
@@ -582,6 +600,7 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
         _ensure_nltk()
         try:
             from inspect_evals.livebench import livebench
+            _patch_windows_livebench_amps()
             lb_full = livebench()
         except (AssertionError, ImportError, ModuleNotFoundError) as exc:
             raise RuntimeError(
@@ -599,6 +618,12 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
             lb_task = slice_task(lb_full, lb_sub, f"livebench_{len(lb_sub)}")
         else:
             lb_task = lb_full
+        if args.temperature is None and getattr(lb_task, "config", None) is not None:
+            lb_cfg = lb_task.config
+            if hasattr(lb_cfg, "model_copy"):
+                lb_task.config = lb_cfg.model_copy(update={"temperature": None})
+            else:
+                lb_cfg.temperature = None
         return {
             "id": "livebench",
             "pillar": "LiveBench Contamination-Free",
@@ -1308,11 +1333,19 @@ def main() -> int:
                 gen_kwargs["extra_body"] = eb
                 gen_cfg = GenerateConfig(**gen_kwargs)
 
-            model_kwargs: dict[str, Any] = {
-                "stream": use_stream,
-                "client_timeout": float(args.timeout),
-                "config": gen_cfg,
-            }
+            model_spec = str(target["model_spec"])
+            model_kwargs: dict[str, Any] = {"config": gen_cfg}
+            if model_spec.startswith(("openai-api/", "openrouter/")):
+                model_kwargs["stream"] = use_stream
+                model_kwargs["client_timeout"] = float(args.timeout)
+            elif model_spec.startswith("openai/"):
+                model_kwargs["streaming"] = use_stream
+                model_kwargs["client_timeout"] = float(args.timeout)
+            elif model_spec.startswith(("anthropic/", "google/")):
+                model_kwargs["streaming"] = use_stream
+            else:
+                model_kwargs["stream"] = use_stream
+                model_kwargs["client_timeout"] = float(args.timeout)
             if target["base_url"]:
                 model_kwargs["base_url"] = target["base_url"]
             if target["api_key"] and (target["model_spec"].startswith("openai-api/") or args.provider != "google" or args.auth_mode != "oauth_adc"):

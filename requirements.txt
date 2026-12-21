@@ -1,6 +1,8 @@
 inspect-ai>=0.3.200
 inspect-evals>=0.30.0
 openai>=1.50.0
+anthropic>=0.40.0
+google-genai>=1.0.0
 httpx>=0.27.0
 numpy>=1.26.0
 nltk>=3.9.0

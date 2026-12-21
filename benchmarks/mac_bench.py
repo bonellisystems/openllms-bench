@@ -702,7 +702,7 @@ def main():
             cmd.add_argument("--settings", required=True)
             cmd.add_argument("--machine", default="mac-studio-m5-ultra")
             cmd.add_argument("--effort", default="off")
-            cmd.add_argument("--temperature", type=float, default=0)
+            cmd.add_argument("--temperature", type=float, default=None)
             cmd.add_argument("--top-p", type=float, default=1)
             cmd.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
@@ -749,9 +749,11 @@ def main():
     bridge_ctx = None
     try:
         if args.command == "run":
-            if not 0 <= args.temperature <= 2 or not 0 < args.top_p <= 1:
-                parser.error("Invalid sampling")
             provider = getattr(args, "provider", "local")
+            if args.temperature is None and provider == "local":
+                args.temperature = 0.0
+            if (args.temperature is not None and not 0 <= args.temperature <= 2) or not 0 < args.top_p <= 1:
+                parser.error("Invalid sampling")
             args.transport = "http-v1"
             if provider != "local":
                 try:

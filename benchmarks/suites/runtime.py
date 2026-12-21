@@ -851,7 +851,7 @@ class OpenAICompatClient:
         provider: str = "local",
         timeout_s: float = 180.0,
         effort: str = "off",
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens: int = 2048,
         explicit_max_tokens: bool = False,
         max_connections: int = 64,

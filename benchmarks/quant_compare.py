@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import collections
+import email.utils
 import json
 import math
 import os
+import random
+import re
 import statistics
 import time
 from datetime import datetime, timezone
@@ -36,6 +39,8 @@ def tokens(usage, name):
 
 
 BUDGET_FAILURES = {"cut", "timeout", "turn_limit", "case_timeout"}
+_OPENAI_REASONING_RE = re.compile(r"^(?:o1|o3|o4|gpt-5(?!-chat)|gpt-6)", re.IGNORECASE)
+_TRANSIENT_HTTP = frozenset({429, 500, 502, 503, 504, 529})
 
 
 def usage_counts(usage, max_tokens=None):
@@ -91,8 +96,18 @@ def outcome(item, row):
 
 
 def request_options(args):
-    payload = {"temperature": args.temperature, "top_p": args.top_p,
-               "max_tokens": args.max_tokens, "stream": False}
+    provider = getattr(args, "provider", "local")
+    model = str(getattr(args, "model", "") or "")
+    is_oai_reasoning = provider == "openai" and bool(_OPENAI_REASONING_RE.match(model))
+    payload = {"stream": False}
+    if is_oai_reasoning:
+        payload["max_completion_tokens"] = args.max_tokens
+    else:
+        if args.temperature is not None:
+            payload["temperature"] = args.temperature
+        if args.top_p is not None:
+            payload["top_p"] = args.top_p
+        payload["max_tokens"] = args.max_tokens
     if args.effort != "default":
         no_tk = bool(getattr(args, "no_template_kwargs", False))
         if not (no_tk and args.effort == "off"):
@@ -137,13 +152,46 @@ async def run(items, args, *, classify=outcome, on_progress=None):
     async def one(item):
         nonlocal done_count
         body = dict(payload, model=args.model, messages=[{"role": "user", "content": item["prompt"]}])
+        max_attempts = 4 if args.timeout >= 15 else 1
         async with limit:
             start = time.perf_counter()
+            deadline = time.monotonic() + args.timeout
             try:
                 async with asyncio.timeout(args.timeout):
-                    response = await client.post(url, json=body)
-                    response.raise_for_status()
-                    row = parse_reply(response.json(), args.max_tokens)
+                    for attempt in range(max_attempts):
+                        try:
+                            response = await client.post(url, json=body)
+                        except httpx.TimeoutException:
+                            raise
+                        except httpx.TransportError:
+                            rem = deadline - time.monotonic()
+                            if attempt + 1 >= max_attempts or rem <= 2.0:
+                                raise
+                            wait_s = min(60.0, (2 ** attempt) + random.uniform(0.1, 0.9), rem - 2.0)
+                            if wait_s <= 0:
+                                raise
+                            await asyncio.sleep(wait_s)
+                            continue
+                        if response.status_code in _TRANSIENT_HTTP and attempt + 1 < max_attempts:
+                            rem = deadline - time.monotonic()
+                            if rem > 2.0:
+                                ra = response.headers.get("Retry-After", "").strip()
+                                wait_s = min(60.0, (2 ** attempt) + random.uniform(0.1, 0.9))
+                                if ra:
+                                    try:
+                                        wait_s = max(0.5, float(ra))
+                                    except ValueError:
+                                        try:
+                                            wait_s = max(0.5, email.utils.parsedate_to_datetime(ra).timestamp() - time.time())
+                                        except Exception:
+                                            pass
+                                wait_s = min(wait_s, 60.0, rem - 2.0)
+                                if wait_s > 0:
+                                    await asyncio.sleep(wait_s)
+                                    continue
+                        response.raise_for_status()
+                        row = parse_reply(response.json(), args.max_tokens)
+                        break
             except (TimeoutError, httpx.TimeoutException):
                 row = {"finish": "timeout"}
             except httpx.HTTPStatusError as exc:
@@ -369,7 +417,8 @@ def main():
         print(f"{args.panel} | {len(items)} items | {PANELS[args.panel]}")
     elif args.command == "run":
         if (min(args.timeout, args.max_tokens, args.concurrency) <= 0
-                or not 0 <= args.temperature <= 2 or not 0 < args.top_p <= 1):
+                or (args.temperature is not None and not 0 <= args.temperature <= 2)
+                or not 0 < args.top_p <= 1):
             parser.error("Invalid budget, sampling or concurrency")
         spec = read(args.manifest)
         if spec["schema"] != VERSION:

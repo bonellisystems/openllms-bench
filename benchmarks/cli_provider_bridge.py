@@ -19,9 +19,11 @@ Security invariants:
 from __future__ import annotations
 
 import argparse
+import email.utils
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -45,6 +47,11 @@ except ImportError:
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 VALID_MODES = ("cli-claude", "cli-gemini", "cli-codex", "cli-custom", "anthropic", "google-vertex")
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+_ANTHROPIC_ADAPTIVE_THINKING_RE = re.compile(
+    r"claude-(?:(?:opus|sonnet|haiku|fable|mythos)-)?(?:(?:[5-9]|[1-9]\d)(?:[-.\s]|$)|4[-.](?:[7-9]|[1-9]\d)(?![0-9]))",
+    re.IGNORECASE,
+)
+_ANTHROPIC_TRANSIENT_HTTP = frozenset({429, 500, 502, 503, 504, 529})
 _CLI_MAX_STREAM_BYTES = 8 * 1024 * 1024
 _ALL_CLOUD_KEYS = (
     "OPENLLMS_BRIDGE_TOKEN",
@@ -849,13 +856,18 @@ class _BridgeState:
         if thinking_on:
             if forced_tool:
                 return 400, {"error": {"message": "Forced tool_choice ('required'/named) is incompatible with Anthropic extended thinking", "type": "invalid_request_error"}}
-            budgets = {"minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 12288, "max": 16384}
-            req_budget = budgets[effort]
-            if max_tok <= 1024:
-                return 400, {"error": {"message": f"max_tokens={max_tok} is too small for extended thinking (requires > 1024)", "type": "invalid_request_error"}}
-            reserve = 1024 if max_tok > 2048 else 512
-            eff_budget = min(req_budget, max(1024, max_tok - reserve))
-            payload["thinking"] = {"type": "enabled", "budget_tokens": eff_budget}
+            if _ANTHROPIC_ADAPTIVE_THINKING_RE.search(model):
+                adaptive_effort = "low" if effort == "minimal" else effort
+                payload["thinking"] = {"type": "adaptive"}
+                payload["output_config"] = {"effort": adaptive_effort}
+            else:
+                budgets = {"minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 12288, "max": 16384}
+                req_budget = budgets[effort]
+                if max_tok <= 1024:
+                    return 400, {"error": {"message": f"max_tokens={max_tok} is too small for extended thinking (requires > 1024)", "type": "invalid_request_error"}}
+                reserve = 1024 if max_tok > 2048 else 512
+                eff_budget = min(req_budget, max(1024, max_tok - reserve))
+                payload["thinking"] = {"type": "enabled", "budget_tokens": eff_budget}
         elif body.get("temperature") is not None:
             raw_temp = body["temperature"]
             if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)) or not math.isfinite(float(raw_temp)):
@@ -877,7 +889,9 @@ class _BridgeState:
         use_bearer = self.auth_mode in ("bearer_oauth", "oauth_adc")
         data: Any = None
         encoded = json.dumps(payload).encode("utf-8")
-        for attempt in range(2):
+        deadline = time.monotonic() + float(self.timeout_s)
+        auth_refreshed = False
+        for attempt in range(4):
             key = self._get_anthropic_auth_key()
             auth_headers = {"Authorization": f"Bearer {key}"} if use_bearer else {"x-api-key": key}
             req = urllib.request.Request(
@@ -886,14 +900,32 @@ class _BridgeState:
                 headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01", **auth_headers},
                 method="POST",
             )
+            remaining = max(1.0, deadline - time.monotonic())
             try:
-                with self.sem, urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                with self.sem, urllib.request.urlopen(req, timeout=remaining) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 break
             except urllib.error.HTTPError as exc:
                 err_body = redact_secrets(exc.read().decode("utf-8", errors="replace")[:400])
-                if exc.code == 401 and use_bearer and attempt == 0:
+                if exc.code == 401 and use_bearer and not auth_refreshed:
+                    auth_refreshed = True
                     self._invalidate_anthropic_auth_key(key)
+                    continue
+                rem_after = deadline - time.monotonic()
+                if exc.code in _ANTHROPIC_TRANSIENT_HTTP and attempt < 3 and rem_after > 2.0:
+                    ra = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
+                    wait_s = min(60.0, (2 ** attempt) + random.uniform(0.1, 0.9))
+                    if ra:
+                        try:
+                            wait_s = max(0.5, float(ra))
+                        except ValueError:
+                            try:
+                                wait_s = max(0.5, email.utils.parsedate_to_datetime(ra).timestamp() - time.time())
+                            except Exception:
+                                pass
+                    wait_s = min(wait_s, 60.0, rem_after - 1.0)
+                    if wait_s > 0:
+                        time.sleep(wait_s)
                     continue
                 return exc.code, {"error": {"message": err_body, "type": "upstream_http_error"}}
             except Exception as exc:

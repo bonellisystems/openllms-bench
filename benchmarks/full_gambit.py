@@ -59,7 +59,7 @@ def main() -> int:
     ap.add_argument("--token-cmd", default="")
     ap.add_argument("--cli-path", default="")
     ap.add_argument("--effort", default="default")
-    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--temperature", type=float, default=None)
     ap.add_argument("--max-tokens", type=int, default=None, help="Explicit hard completion token cap (unset = suite default)")
     ap.add_argument("--concurrency", type=int, default=4, help="Parallel item concurrency for supported suites")
     ap.add_argument("--visuals-dir", default="", help="Directory to save generated HTML/3D/Voxel visual artifacts")
@@ -105,7 +105,8 @@ def main() -> int:
         ap.error("--concurrency and --timeout must be >= 1")
     if args.max_tokens is not None and args.max_tokens < 1:
         ap.error("--max-tokens must be >= 1")
-    if not math.isfinite(args.temperature) or not (0.0 <= args.temperature <= 2.0):
+    eff_temp = 0.0 if (args.temperature is None and args.provider == "local") else args.temperature
+    if eff_temp is not None and (not math.isfinite(eff_temp) or not (0.0 <= eff_temp <= 2.0)):
         ap.error("--temperature must be finite and in [0.0, 2.0]")
     if bool(args.judge_url) != bool(args.judge_model) and (args.judge_provider in ("", "local", "openai-compat")):
         ap.error("Both --judge-url and --judge-model are required when configuring a local/openai-compat judge")
@@ -194,7 +195,7 @@ def main() -> int:
                 provider=args.provider,
                 timeout_s=float(eff_timeout),
                 effort=args.effort,
-                temperature=args.temperature,
+                temperature=eff_temp,
                 max_tokens=int(args.max_tokens) if args.max_tokens is not None else 2048,
                 explicit_max_tokens=(args.max_tokens is not None),
                 max_connections=max(16, eff_concurrency),
@@ -238,7 +239,7 @@ def main() -> int:
                 result["effort"] = args.effort
                 result["config"] = {
                     "effort": args.effort,
-                    "temperature": args.temperature,
+                    "temperature": eff_temp,
                     "max_tokens": args.max_tokens,
                     "explicit_max_tokens": args.max_tokens is not None,
                     "fast": bool(args.fast),

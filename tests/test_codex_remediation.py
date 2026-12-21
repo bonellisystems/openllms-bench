@@ -205,8 +205,21 @@ class TestProviderRouterAndBridge(unittest.TestCase):
         ):
             hdr = {"Authorization": f"Bearer {token}"}
             with httpx.Client(trust_env=False, timeout=10) as client:
-                # max_tokens=128 with high effort -> HTTP 400 (never bumped to 9216)
+                # Legacy budget-thinking models reject max_tokens=128 with high effort -> HTTP 400
                 r_bad = client.post(
+                    f"{base_url}/chat/completions",
+                    headers=hdr,
+                    json={
+                        "model": "claude-3-7-sonnet",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 128,
+                        "reasoning_effort": "high",
+                    },
+                )
+                self.assertEqual(r_bad.status_code, 400)
+
+                # Claude 5.5 adaptive thinking accepts max_tokens=128 and sends output_config.effort
+                r_adapt = client.post(
                     f"{base_url}/chat/completions",
                     headers=hdr,
                     json={
@@ -216,7 +229,9 @@ class TestProviderRouterAndBridge(unittest.TestCase):
                         "reasoning_effort": "high",
                     },
                 )
-                self.assertEqual(r_bad.status_code, 400)
+                self.assertEqual(r_adapt.status_code, 200)
+                self.assertEqual(sent_payloads[-1]["thinking"], {"type": "adaptive"})
+                self.assertEqual(sent_payloads[-1]["output_config"], {"effort": "high"})
 
                 # tool_choice="none", parallel_tool_calls=False, stop_reason="max_tokens" drops partial tool_calls
                 r_ok = client.post(
