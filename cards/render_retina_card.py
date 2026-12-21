@@ -20,6 +20,7 @@ import html as H
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -212,6 +213,15 @@ def validate_card_data(data: Any) -> list[str]:
                             f_pct = float("inf")
                         if not math.isfinite(f_pct) or not (0.0 <= f_pct <= 100.0):
                             errs.append(f"pillar {req!r} pct out of finite [0, 100]: {raw_pct}")
+                        else:
+                            disp = p.get("display_pct")
+                            if isinstance(disp, str):
+                                ds = disp.strip()
+                                if f_pct > 0.0 and ds.lower() in ("not run", "—", "-", "n/a", "none"):
+                                    errs.append(f"pillar {req!r} has pct={f_pct} but display_pct={disp!r}")
+                                m_disp = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*%?", ds)
+                                if m_disp and abs(float(m_disp.group(1)) - f_pct) > 1.0:
+                                    errs.append(f"pillar {req!r} display_pct={disp!r} diverges from pct={f_pct}")
 
     # Right column: 4 Engine wins + verification gate + 4 bottom badges
     eng = data.get("engine_column")
@@ -239,7 +249,9 @@ def _e(val: Any) -> str:
 
 
 def _pill_cls(tone: Any) -> str:
-    t = (tone if isinstance(tone, str) else "cyan").lower()
+    if tone is None or (isinstance(tone, str) and not tone.strip()):
+        return "slate"
+    t = (tone if isinstance(tone, str) else "cyan").strip().lower()
     return t if t in ("cyan", "green", "amber", "purple", "pink", "red", "slate") else "cyan"
 
 
@@ -298,7 +310,12 @@ def render_html(data: dict[str, Any]) -> str:
     for row in spd["slo_ladder"][:7]:
         status = str(row.get("status") if row.get("status") is not None else "—")
         su = status.upper()
-        st_cls = "st-cliff" if ("CLIFF" in su or "FAIL" in su) else ("st-max" if "MAX" in su else ("st-peak" if "PEAK" in su else "st-pass"))
+        st_cls = (
+            "st-cliff" if ("CLIFF" in su or "FAIL" in su)
+            else ("st-max" if "MAX" in su
+            else ("st-peak" if "PEAK" in su
+            else ("st-pass" if "PASS" in su else "st-muted")))
+        )
         hi_cls = " row-cliff" if ("CLIFF" in su or "FAIL" in su) else (" row-max" if "MAX" in su else "")
         slo_rows_html.append(
             f'<tr class="{hi_cls}">'
@@ -488,6 +505,7 @@ def render_html(data: dict[str, Any]) -> str:
   .hpill.tone-purple {{ border-color: rgba(167,139,250,0.42); }}
   .hpill.tone-pink {{ border-color: rgba(244,114,182,0.42); }}
   .hpill.tone-red {{ border-color: rgba(248,113,113,0.45); }}
+  .hpill.tone-slate {{ border-color: rgba(148,163,184,0.34); }}
   .hpill-v {{ font-size: 10.5px; font-weight: 800; font-family: ui-monospace, Consolas, monospace; color: #f1f5f9; }}
   .hpill.tone-cyan .hpill-v {{ color: #67e8f9; }}
   .hpill.tone-green .hpill-v {{ color: #6ee7b7; }}
@@ -495,6 +513,7 @@ def render_html(data: dict[str, Any]) -> str:
   .hpill.tone-purple .hpill-v {{ color: #c4b5fd; }}
   .hpill.tone-pink .hpill-v {{ color: #f9a8d4; }}
   .hpill.tone-red .hpill-v {{ color: #fca5a5; }}
+  .hpill.tone-slate .hpill-v {{ color: #cbd5e1; }}
   .hpill-l {{ font-size: 7.4px; color: #94a3b8; letter-spacing: 0.35px; margin-top: 1px; text-transform: uppercase; }}
 
   /* Top 4 KPIs */
@@ -510,6 +529,7 @@ def render_html(data: dict[str, Any]) -> str:
   .kpi.tone-amber {{ border-color: rgba(251,191,36,0.42); }}
   .kpi.tone-pink {{ border-color: rgba(244,114,182,0.4); }}
   .kpi.tone-red {{ border-color: rgba(248,113,113,0.45); }}
+  .kpi.tone-slate {{ border-color: rgba(148,163,184,0.34); }}
   .kpi-top {{ display: flex; justify-content: space-between; align-items: center; gap: 4px; }}
   .kpi-title {{ font-size: 8px; font-weight: 700; letter-spacing: 0.5px; color: #94a3b8; }}
   .badge {{
@@ -522,6 +542,7 @@ def render_html(data: dict[str, Any]) -> str:
   .badge.tone-purple {{ background: rgba(139,92,246,0.16); color: #c4b5fd; border-color: rgba(167,139,250,0.4); }}
   .badge.tone-pink {{ background: rgba(236,72,153,0.16); color: #f9a8d4; border-color: rgba(244,114,182,0.4); }}
   .badge.tone-red {{ background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(248,113,113,0.45); }}
+  .badge.tone-slate {{ background: rgba(148,163,184,0.16); color: #cbd5e1; border-color: rgba(148,163,184,0.38); }}
   .kpi-val {{
     font-size: 20px; font-weight: 800; line-height: 1.12;
     font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-variant-numeric: tabular-nums;
@@ -533,6 +554,7 @@ def render_html(data: dict[str, Any]) -> str:
   .kpi.tone-amber .kpi-val {{ color: #fcd34d; }}
   .kpi.tone-pink .kpi-val {{ color: #f9a8d4; }}
   .kpi.tone-red .kpi-val {{ color: #fca5a5; }}
+  .kpi.tone-slate .kpi-val {{ color: #cbd5e1; }}
   .kpi-unit {{ font-size: 11px; font-weight: 700; color: #cbd5e1; }}
   .kpi-sub {{ font-size: 8.1px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 
@@ -570,6 +592,7 @@ def render_html(data: dict[str, Any]) -> str:
   .st-max {{ color: #fbbf24; }}
   .st-peak {{ color: #38bdf8; }}
   .st-cliff {{ color: #fb7185; }}
+  .st-muted {{ color: #94a3b8; }}
 
   /* Left Column: Prefill Ladder */
   .sec-lbl {{ font-size: 7.6px; font-weight: 800; letter-spacing: 0.5px; color: #94a3b8; text-transform: uppercase; margin-top: 1px; }}
@@ -629,6 +652,7 @@ def render_html(data: dict[str, Any]) -> str:
   .mode-box.tone-purple {{ border-color: rgba(167,139,250,0.34); }}
   .mode-box.tone-pink {{ border-color: rgba(244,114,182,0.34); }}
   .mode-box.tone-red {{ border-color: rgba(248,113,113,0.38); }}
+  .mode-box.tone-slate {{ border-color: rgba(148,163,184,0.32); }}
   .mode-k {{ font-size: 6.9px; font-weight: 800; color: #94a3b8; letter-spacing: 0.3px; }}
   .mode-v {{ font-size: 10.6px; font-weight: 800; font-family: ui-monospace, Consolas, monospace; color: #67e8f9; margin-top: 1px; }}
   .mode-box.tone-green .mode-v {{ color: #6ee7b7; }}
@@ -636,6 +660,7 @@ def render_html(data: dict[str, Any]) -> str:
   .mode-box.tone-purple .mode-v {{ color: #c4b5fd; }}
   .mode-box.tone-pink .mode-v {{ color: #f9a8d4; }}
   .mode-box.tone-red .mode-v {{ color: #fca5a5; }}
+  .mode-box.tone-slate .mode-v {{ color: #cbd5e1; }}
   .mode-s {{ font-size: 6.9px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
   .voxel-strip {{
     background: rgba(15,23,42,0.84); border: 1px solid rgba(52,211,153,0.24);
@@ -655,12 +680,14 @@ def render_html(data: dict[str, Any]) -> str:
   .win-box.tone-purple {{ border-color: rgba(167,139,250,0.32); }}
   .win-box.tone-pink {{ border-color: rgba(244,114,182,0.32); }}
   .win-box.tone-red {{ border-color: rgba(248,113,113,0.36); }}
+  .win-box.tone-slate {{ border-color: rgba(148,163,184,0.32); }}
   .win-t {{ font-size: 7.5px; font-weight: 800; letter-spacing: 0.4px; color: #67e8f9; text-transform: uppercase; }}
   .win-box.tone-green .win-t {{ color: #6ee7b7; }}
   .win-box.tone-amber .win-t {{ color: #fcd34d; }}
   .win-box.tone-purple .win-t {{ color: #c4b5fd; }}
   .win-box.tone-pink .win-t {{ color: #f9a8d4; }}
   .win-box.tone-red .win-t {{ color: #fca5a5; }}
+  .win-box.tone-slate .win-t {{ color: #cbd5e1; }}
   .win-m {{ font-size: 10.6px; font-weight: 800; font-family: ui-monospace, Consolas, monospace; color: #f8fafc; }}
   .win-d {{ font-size: 7.3px; color: #94a3b8; line-height: 1.28; }}
 
@@ -678,6 +705,7 @@ def render_html(data: dict[str, Any]) -> str:
   .gate-v.tone-purple {{ color: #c4b5fd; }}
   .gate-v.tone-pink {{ color: #f9a8d4; }}
   .gate-v.tone-red {{ color: #fca5a5; }}
+  .gate-v.tone-slate {{ color: #94a3b8; }}
   .plat-note {{ font-size: 7.5px; color: #94a3b8; line-height: 1.32; }}
 
   /* Right Column: 4 Bottom Badges */
@@ -691,12 +719,14 @@ def render_html(data: dict[str, Any]) -> str:
   .bbadge.tone-purple {{ border-color: rgba(167,139,250,0.4); }}
   .bbadge.tone-pink {{ border-color: rgba(244,114,182,0.4); }}
   .bbadge.tone-red {{ border-color: rgba(248,113,113,0.45); }}
+  .bbadge.tone-slate {{ border-color: rgba(148,163,184,0.34); }}
   .bb-v {{ font-size: 11px; font-weight: 800; font-family: ui-monospace, Consolas, monospace; color: #67e8f9; }}
   .bbadge.tone-green .bb-v {{ color: #6ee7b7; }}
   .bbadge.tone-amber .bb-v {{ color: #fcd34d; }}
   .bbadge.tone-purple .bb-v {{ color: #c4b5fd; }}
   .bbadge.tone-pink .bb-v {{ color: #f9a8d4; }}
   .bbadge.tone-red .bb-v {{ color: #fca5a5; }}
+  .bbadge.tone-slate .bb-v {{ color: #cbd5e1; }}
   .bb-l {{ font-size: 6.7px; font-weight: 700; color: #94a3b8; letter-spacing: 0.35px; margin-top: 1px; text-transform: uppercase; }}
 
   /* Footer */
@@ -755,7 +785,7 @@ def render_html(data: dict[str, Any]) -> str:
         <div class="psub">{_e(eng.get("subtitle", "VERIFICATION GATE"))}</div>
       </div>
       <div class="wins-grid">{"".join(wins_html)}</div>
-      <div class="sec-lbl">ZERO-COMPROMISE VERIFICATION GATE</div>
+      <div class="sec-lbl">VERIFICATION &amp; FIDELITY GATE</div>
       <div class="gates">{"".join(gates_html)}</div>
       {plat_html}
       <div class="bbadges">{"".join(bot_html)}</div>
@@ -779,7 +809,8 @@ def optimize_png_under_1mb(png_path: Path, max_bytes: int = 980_000) -> int:
         return sz
     try:
         from PIL import Image
-        im = Image.open(png_path).convert("RGBA")
+        with Image.open(png_path) as raw_im:
+            im = raw_im.convert("RGBA")
         # Fast adaptive palette quantization keeps razor-sharp typography at ~350-550 KiB
         q = im.convert("RGB").quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
         import tempfile
@@ -812,8 +843,11 @@ def render_png_from_html(html_str: str, out_png: Path, *, max_bytes: int = 980_0
         ctx = browser.new_context(viewport={"width": 1200, "height": 600}, device_scale_factor=2)
         try:
             page = ctx.new_page()
-            page.set_content(html_str, wait_until="load")
-            page.screenshot(path=str(out_png), type="png")
+            try:
+                page.set_content(html_str, wait_until="load")
+                page.screenshot(path=str(out_png), type="png")
+            finally:
+                page.close()
         finally:
             ctx.close()
             browser.close()

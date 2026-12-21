@@ -311,12 +311,32 @@ class TestProviderRouterAndBridge(unittest.TestCase):
         )
         self.assertIsNotNone(bridge._parse_gemini_output("{}")[2])
 
-        def fake_empty_run(*args, **kwargs):
-            return mock.MagicMock(returncode=0, stdout="", stderr="")
+        def fake_empty_popen(*args, **kwargs):
+            import io
+
+            class _FakeEmptyProc:
+                pid = 99999
+                returncode = 0
+
+                def __init__(self) -> None:
+                    self.stdin = io.StringIO()
+                    self.stdout = io.StringIO("")
+                    self.stderr = io.StringIO("")
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def poll(self):
+                    return 0
+
+                def kill(self):
+                    return None
+
+            return _FakeEmptyProc()
 
         with (
             mock.patch.object(bridge.shutil, "which", return_value="claude"),
-            mock.patch.object(bridge.subprocess, "run", side_effect=fake_empty_run),
+            mock.patch.object(bridge.subprocess, "Popen", side_effect=fake_empty_popen),
             bridge.BridgeHandle("cli-claude", default_model="opus") as (base_url, token),
         ):
             with httpx.Client(trust_env=False, timeout=10) as client:

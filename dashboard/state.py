@@ -383,6 +383,22 @@ class DashboardStore:
             ).fetchall()
             return [self._row_to_run(row, []) for row in rows]
 
+    def list_all_receipt_keys(self) -> set[str]:
+        """Return canonical receipt_paths keys across ALL runs (no 500-row cap)."""
+        keys: set[str] = set()
+        with self._lock:
+            rows = self._conn.execute("SELECT summary_json FROM runs").fetchall()
+        for r in rows:
+            try:
+                summ = json.loads(r["summary_json"] or "{}")
+            except ValueError:
+                continue
+            rp = summ.get("receipt_paths") if isinstance(summ, dict) else {}
+            if not isinstance(rp, dict):
+                rp = {}
+            keys.add(json.dumps(rp, sort_keys=True))
+        return keys
+
     def append_event(self, kind: str, payload: dict[str, Any], *, run_id: str | None = None, stage: str = "") -> int:
         now = utc_now()
         with self._lock, self._conn:
@@ -437,7 +453,7 @@ class DashboardStore:
                     (err_msg, now, now, r["id"]),
                 )
                 self._conn.execute(
-                    "UPDATE stage_runs SET status = 'failed', message = 'Orphaned after restart', updated_at = ? WHERE run_id = ? AND status IN ('running', 'scoring')",
+                    "UPDATE stage_runs SET status = 'failed', message = 'Orphaned after restart', updated_at = ? WHERE run_id = ? AND status IN ('queued', 'running', 'scoring')",
                     (now, r["id"]),
                 )
                 recovered.append(str(r["id"]))

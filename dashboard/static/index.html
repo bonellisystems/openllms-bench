@@ -498,7 +498,7 @@
 </div>
 
 <script>
-let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all', sseReloadTimer: null };
+let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all', sseReloadTimer: null, reqSeq: { export: 0, leaderboard: 0, compare: 0, testRig: 0 } };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -721,8 +721,8 @@ async function importExisting() {
 
 function filteredLeaderboardRows() {
   let rows = STATE.leaderboard.slice();
-  if (STATE.filter === 'local') rows = rows.filter(r => r.provider === 'local' || (!r.is_frontier_baseline && r.transport === 'http-v1'));
-  if (STATE.filter === 'frontier') rows = rows.filter(r => r.is_frontier_baseline);
+  if (STATE.filter === 'local') rows = rows.filter(r => !r.is_frontier_baseline);
+  if (STATE.filter === 'frontier') rows = rows.filter(r => !!r.is_frontier_baseline);
   return rows;
 }
 
@@ -736,14 +736,17 @@ function setLeaderFilter(f) {
 }
 
 async function loadLeaderboard() {
+  const seq = ++STATE.reqSeq.leaderboard;
   try {
     const inc = document.getElementById('showAaRef').checked;
     const data = await api(`/api/leaderboard?include_aa_ref=${inc}`);
+    if (seq !== STATE.reqSeq.leaderboard) return;
     STATE.leaderboard = data.rows || [];
     STATE.aaRef = data.aa_reference || null;
     renderLeaderboard();
     renderScatter();
   } catch (e) {
+    if (seq !== STATE.reqSeq.leaderboard) return;
     notifyError('Leaderboard load failed', e);
   }
 }
@@ -754,7 +757,7 @@ function renderLeaderboard() {
   const p = (r, k) => r.pillars?.[k]?.score_pct;
   let html = rows.map(r => {
     const bfcl = r.pillars?.bfcl_v3 || r.pillars?.bfcl_smoke;
-    const bfclStr = bfcl ? `${fmtPct(bfcl.score_pct)} (${bfcl.dsml_leaks ?? 0})` : '—';
+    const bfclStr = bfcl ? `${fmtPct(bfcl.score_pct)} (${esc(bfcl.dsml_leaks ?? 0)})` : '—';
     const omni = r.pillars?.omniscience_all;
     const omniStr = omni ? `${fmtPct(omni.score_pct)}` : '—';
     return `<tr>
@@ -794,31 +797,44 @@ function renderLeaderboard() {
 
 function renderScatter() {
   const wrap = document.getElementById('scatterWrap');
-  const scoreY = r => r.headroom_v3 ?? r.headroom_det_5p ?? r.continuity_v2 ?? r.gambit_upstream;
-  const pts = filteredLeaderboardRows().filter(r => typeof scoreY(r) === 'number');
+  const scoreMeta = r => {
+    if (typeof r.headroom_v3 === 'number' && Number.isFinite(r.headroom_v3)) return { v: r.headroom_v3, lbl: 'Headroom v3' };
+    if (typeof r.headroom_det_5p === 'number' && Number.isFinite(r.headroom_det_5p)) return { v: r.headroom_det_5p, lbl: 'Det 5P' };
+    if (typeof r.continuity_v2 === 'number' && Number.isFinite(r.continuity_v2)) return { v: r.continuity_v2, lbl: 'IQ v2' };
+    if (typeof r.gambit_upstream === 'number' && Number.isFinite(r.gambit_upstream)) return { v: r.gambit_upstream, lbl: 'Gambit Upstream' };
+    return null;
+  };
+  const validTps = v => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  const pts = filteredLeaderboardRows().filter(r => scoreMeta(r) !== null);
   if (!pts.length) { wrap.innerHTML = '<div class="empty">Run or import scored assessments to render the scatter plot.</div>'; return; }
+  const localAll = pts.filter(p => !p.is_frontier_baseline);
+  const localPlotted = localAll.filter(p => validTps(p.solo_off_median_tps));
+  const omittedCount = localAll.length - localPlotted.length;
+  const labels = Array.from(new Set(pts.map(p => scoreMeta(p).lbl)));
+  const yLabel = labels.length === 1 ? `${labels[0]} (%)` : 'Composite Score (% · mixed tiers)';
   const W = 540, H = 260, P = 36;
-  const maxX = Math.max(20, ...pts.map(p => p.solo_off_median_tps || 0)) * 1.15;
-  const sx = v => P + (Math.min(maxX, v || 0) / maxX) * (W - 2 * P);
+  const maxX = Math.max(20, ...localPlotted.map(p => p.solo_off_median_tps)) * 1.15;
+  const sx = v => P + (Math.min(maxX, v) / maxX) * (W - 2 * P);
   const sy = v => H - P - (Math.max(0, Math.min(100, v)) / 100) * (H - 2 * P);
   const refs = pts.filter(p => p.is_frontier_baseline).map(p => {
-    const yv = scoreY(p);
+    const yv = scoreMeta(p).v;
     const yy = sy(yv);
     return `<line x1="${P}" y1="${yy}" x2="${W-P}" y2="${yy}" stroke="#f59e0b" stroke-dasharray="5,4" opacity="0.65"/>
             <text x="${W-P-2}" y="${yy-4}" text-anchor="end" fill="#fcd34d" font-size="10">${esc(p.pack)} ${yv.toFixed(1)}%</text>`;
   }).join('');
-  const dots = pts.filter(p => !p.is_frontier_baseline).map(p => {
-    const yv = scoreY(p);
-    return `<circle cx="${sx(p.solo_off_median_tps || 0)}" cy="${sy(yv)}" r="6" fill="#38bdf8" stroke="#0b1220" stroke-width="1.5"/>
-            <text x="${sx(p.solo_off_median_tps || 0)+8}" y="${sy(yv)+3}" fill="#e6ecf8" font-size="10">${esc(p.pack)}</text>`;
+  const dots = localPlotted.map(p => {
+    const yv = scoreMeta(p).v;
+    return `<circle cx="${sx(p.solo_off_median_tps)}" cy="${sy(yv)}" r="6" fill="#38bdf8" stroke="#0b1220" stroke-width="1.5"/>
+            <text x="${sx(p.solo_off_median_tps)+8}" y="${sy(yv)+3}" fill="#e6ecf8" font-size="10">${esc(p.pack)}</text>`;
   }).join('');
+  const note = omittedCount > 0 ? `<div class="muted" style="font-size:11px; margin-top:6px;">${omittedCount} run(s) omitted from scatter (missing Solo c=1 tok/s).</div>` : '';
   wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%; height:auto; background:#080d1a; border-radius:8px;">
     <line x1="${P}" y1="${H-P}" x2="${W-P}" y2="${H-P}" stroke="#334155"/>
     <line x1="${P}" y1="${P}" x2="${P}" y2="${H-P}" stroke="#334155"/>
     <text x="${W/2}" y="${H-8}" text-anchor="middle" fill="#8fa1c7" font-size="10">Solo c=1 Median tok/s</text>
-    <text x="12" y="${H/2}" transform="rotate(-90 12 ${H/2})" text-anchor="middle" fill="#8fa1c7" font-size="10">Score (%)</text>
+    <text x="12" y="${H/2}" transform="rotate(-90 12 ${H/2})" text-anchor="middle" fill="#8fa1c7" font-size="10">${esc(yLabel)}</text>
     ${refs}${dots}
-  </svg>`;
+  </svg>${note}`;
 }
 
 function populateRunSelects() {
@@ -833,6 +849,9 @@ function populateRunSelects() {
     const prev = el.value;
     el.innerHTML = opts;
     if (prev) el.value = prev;
+    if (id === 'expCur' && prev && el.value !== prev) {
+      invalidateExport();
+    }
   }
 }
 
@@ -939,8 +958,10 @@ async function runCompare() {
   const cand = document.getElementById('cmpCand').value;
   const out = document.getElementById('compareResult');
   if (!ref || !cand) { out.innerHTML = '<div class="muted">Pick both runs.</div>'; return; }
+  const seq = ++STATE.reqSeq.compare;
   try {
     const d = await api(`/api/compare?ref=${encodeURIComponent(ref)}&cand=${encodeURIComponent(cand)}`);
+    if (seq !== STATE.reqSeq.compare) return;
     const rows = Object.entries(d.pillar_deltas || {}).map(([k, v]) => {
       const dl = typeof v.delta_pp === 'number' ? ((v.delta_pp >= 0 ? '+' : '') + v.delta_pp.toFixed(2) + ' pp') : '—';
       return `<tr><td>${esc(k)}</td><td>${fmtPct(v.reference)}</td><td>${fmtPct(v.candidate)}</td><td><b>${dl}</b></td></tr>`;
@@ -953,7 +974,10 @@ async function runCompare() {
       ph = `<div class="pill red" style="display:inline-block; margin-bottom:8px;">Paired Holdout error: ${esc(d.paired_holdout.error)}</div>`;
     }
     out.innerHTML = ph + `<div class="table-wrap"><table><thead><tr><th>Pillar</th><th>Ref</th><th>Cand</th><th>Delta</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-  } catch (e) { out.innerHTML = `<span class="pill red">${esc(e.message)}</span>`; }
+  } catch (e) {
+    if (seq !== STATE.reqSeq.compare) return;
+    out.innerHTML = `<span class="pill red">${esc(e.message)}</span>`;
+  }
 }
 
 function setExportButtonsDisabled(disabled) {
@@ -979,6 +1003,7 @@ function invalidateExport() {
 async function generateExport(fmt) {
   const cur = document.getElementById('expCur').value;
   if (!cur) { alert('Select a Current Wave Run.'); return; }
+  const seq = ++STATE.reqSeq.export;
   invalidateExport();
   document.getElementById('exportPreview').textContent = 'Generating export...';
   try {
@@ -991,14 +1016,16 @@ async function generateExport(fmt) {
         format: fmt,
       }),
     });
+    if (seq !== STATE.reqSeq.export) return;
     const text = fmt === 'retina_json' ? JSON.stringify(res.card, null, 2) : res.markdown;
     const valErrs = Array.isArray(res.validation_errors) ? res.validation_errors : [];
+    const opsecCount = res.opsec_hit_count ?? 1;
     STATE.lastExportText = text;
     STATE.lastExportExt = fmt === 'retina_json' ? 'json' : 'md';
     document.getElementById('exportPreview').textContent = text;
     const badge = document.getElementById('opsecBadge');
-    badge.textContent = `OpSec Hits: ${res.opsec_hit_count}`;
-    badge.className = 'pill ' + (res.opsec_hit_count === 0 ? 'green' : 'red');
+    badge.textContent = `OpSec Hits: ${opsecCount}`;
+    badge.className = 'pill ' + (opsecCount === 0 ? 'green' : 'red');
     const errBox = document.getElementById('exportValidationErrors');
     if (errBox) {
       if (valErrs.length) {
@@ -1009,8 +1036,9 @@ async function generateExport(fmt) {
         errBox.classList.add('hidden');
       }
     }
-    setExportButtonsDisabled(valErrs.length > 0);
+    setExportButtonsDisabled(valErrs.length > 0 || opsecCount > 0);
   } catch (e) {
+    if (seq !== STATE.reqSeq.export) return;
     document.getElementById('exportPreview').textContent = 'Export failed: ' + e.message;
     notifyError('Export failed', e);
   }
@@ -1064,13 +1092,17 @@ function selectAllStages(checked) {
 function selectCompatibleStages() {
   const rigIds = Array.from(document.querySelectorAll('.lr-rig:checked')).map(cb => cb.value);
   const selectedRigs = rigIds.map(id => STATE.rigs.find(r => r.id === id)).filter(Boolean);
+  const hasCli = selectedRigs.some(r => r.kind === 'cli_headless');
   const noLocalEndpoint = selectedRigs.length > 0 && selectedRigs.some(r =>
     r.kind === 'cli_headless' ||
-    ((r.kind === 'cloud_api' || r.kind === 'local_rig') && !(r.base_url || '').trim())
+    (r.provider !== 'local' && r.provider !== 'openai-compat') ||
+    !(r.base_url || '').trim()
   );
   document.querySelectorAll('.lr-stage').forEach(cb => {
     const st = STATE.stages[cb.value] || {};
     if (st.requires_hf_token) {
+      cb.checked = false;
+    } else if (hasCli && st.modality === 'vision') {
       cb.checked = false;
     } else if (noLocalEndpoint && st.local_only) {
       cb.checked = false;
@@ -1132,7 +1164,7 @@ async function submitLaunch() {
   const presetKey = document.getElementById('launchPreset').value;
   const presetObj = STATE.presets[presetKey] || {};
   const presetStages = Array.isArray(presetObj.stages) ? presetObj.stages : [];
-  const matchesPreset = presetStages.length === stages.length && presetStages.every(s => stages.includes(s));
+  const matchesPreset = stages.length > 0 && presetStages.length > 0 && stages.every(s => presetStages.includes(s));
   const options = {
     effort: document.getElementById('launchEffort').value,
     temperature: rawTemp === '' ? null : parseFloat(rawTemp),
@@ -1310,14 +1342,17 @@ function readRigFormPayload() {
 }
 async function testRigForm() {
   const el = document.getElementById('cfgTestStatus');
+  const seq = ++STATE.reqSeq.testRig;
   el.style.color = '#8fa1c7';
   el.textContent = 'Probing...';
   try {
     const res = await api('/api/rigs/test', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(readRigFormPayload()) });
+    if (seq !== STATE.reqSeq.testRig) return;
     const h = res.health || {};
     el.style.color = (h.status === 'online' || h.status === 'configured' || h.status === 'ready') ? '#6ee7b7' : '#fcd34d';
     el.textContent = `${h.status}: ${h.detail || ''}`;
   } catch (e) {
+    if (seq !== STATE.reqSeq.testRig) return;
     el.style.color = '#fda4af';
     el.textContent = 'Test error: ' + e.message;
   }
@@ -1444,7 +1479,7 @@ function patchStageProgressInPlace(ev) {
   let st = run.stage_progress.find(x => x.stage === stage);
   if (!st) return false; // Fall back to debounced reload so new stage card appears.
   if (p.status) st.status = p.status;
-  if (typeof p.completed === 'number') st.completed = p.completed;
+  if (typeof p.completed === 'number') st.completed = Math.max(st.completed || 0, p.completed);
   if (typeof p.total === 'number' && p.total > 0) st.total = p.total;
   if (p.score_pct != null) st.score_pct = p.score_pct;
   if (p.tps != null) st.tps = p.tps;
@@ -1490,12 +1525,18 @@ function connectSSE() {
       if (!patchStageProgressInPlace(ev)) scheduleRunsReload();
       return;
     }
+    if (ev.kind === 'resync') {
+      scheduleRunsReload();
+      loadLeaderboard();
+      return;
+    }
     if (['run_queued', 'run_started', 'stage_done', 'run_finished', 'run_cancelled'].includes(ev.kind)) {
       if (ev.payload?.locks) {
         STATE.locks = ev.payload.locks;
         renderRigs();
       }
       scheduleRunsReload();
+      if (ev.kind === 'run_finished') loadLeaderboard();
     }
   };
 }

@@ -113,12 +113,39 @@ class TestCLIBridge(unittest.TestCase):
     def test_cli_claude_json_sse_and_tool_rejection(self) -> None:
         seen_calls: list[dict] = []
 
-        def fake_run(cmd, input=None, **kwargs):
-            seen_calls.append({"cmd": cmd, "stdin": input, "shell": kwargs.get("shell")})
-            out = json.dumps({"result": "Hello from Claude CLI", "is_error": False, "usage": {"input_tokens": 11, "output_tokens": 7}})
-            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        def fake_popen(cmd, **kwargs):
+            import io
 
-        with mock.patch.object(bridge.shutil, "which", return_value="claude"), mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+            call_rec = {"cmd": cmd, "stdin": "", "shell": kwargs.get("shell"), "env": kwargs.get("env") or {}}
+            seen_calls.append(call_rec)
+
+            class _CaptureStdin(io.StringIO):
+                def close(self) -> None:
+                    call_rec["stdin"] = self.getvalue()
+                    super().close()
+
+            class _FakeProc:
+                pid = 99998
+                returncode = 0
+
+                def __init__(self) -> None:
+                    out = json.dumps({"result": "Hello from Claude CLI", "is_error": False, "usage": {"input_tokens": 11, "output_tokens": 7}})
+                    self.stdin = _CaptureStdin()
+                    self.stdout = io.StringIO(out)
+                    self.stderr = io.StringIO("")
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def poll(self):
+                    return 0
+
+                def kill(self):
+                    return None
+
+            return _FakeProc()
+
+        with mock.patch.object(bridge.shutil, "which", return_value="claude"), mock.patch.object(bridge.subprocess, "Popen", side_effect=fake_popen):
             with bridge.BridgeHandle("cli-claude", default_model="opus", max_concurrency=2) as (base_url, token):
                 hdr = {"Authorization": f"Bearer {token}"}
                 with httpx.Client(trust_env=False, timeout=10) as client:

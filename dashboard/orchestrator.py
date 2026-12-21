@@ -101,6 +101,13 @@ _IQ_INDIVIDUAL: dict[str, tuple[str, str, str, int, str]] = {
     "iq_musr": ("MuSR Deductive (150)", "General Reasoning", "musr_murder_mysteries,musr_object_placements,musr_team_allocation", 150, "2"),
 }
 _ALL_IQ_KEYS = list(_IQ_INDIVIDUAL.keys())
+_FAST_IQ_KEYS = frozenset({"iq_humaneval", "iq_bfcl", "iq_bbeh", "iq_livebench"})
+_FAST_IQ_TOTALS: dict[str, int] = {
+    "iq_humaneval": 164,
+    "iq_bfcl": 64,
+    "iq_bbeh": 115,
+    "iq_livebench": 100,
+}
 _LEGACY_STAGE_EXPANSION: dict[str, list[str]] = {
     "iq_v2": _ALL_IQ_KEYS,
     "iq_fast": ["iq_humaneval", "iq_bfcl", "iq_bbeh", "iq_livebench"],
@@ -350,12 +357,15 @@ def _build_iq_command(
     cli_path = str(opts.get("cli_path") or rig.get("cli_path") or "")
 
     is_fast_opt = bool(opts.get("_iq_fast_tier") or opts.get("iq_tier") == "fast")
-    is_full_t2 = set(_ALL_IQ_KEYS).issubset(set(iq_stages)) and not is_fast_opt
-    tier = "fast" if is_fast_opt else "2"
+    tier = "fast" if (is_fast_opt and set(iq_stages).issubset(_FAST_IQ_KEYS)) else "2"
+    is_full_t2 = tier == "2" and set(_ALL_IQ_KEYS).issubset(set(iq_stages))
+    is_full_fast = tier == "fast" and set(iq_stages) == set(_FAST_IQ_KEYS)
     only_tokens: list[str] = []
-    if not is_full_t2 and not (is_fast_opt and set(iq_stages) == {"iq_humaneval", "iq_bfcl", "iq_bbeh", "iq_livebench"}):
+    if not is_full_t2 and not is_full_fast:
         for st in iq_stages:
             for tok in _IQ_INDIVIDUAL[st][2].split(","):
+                if tier == "fast" and st == "iq_bfcl" and tok == "bfcl_v3":
+                    tok = "bfcl_smoke"
                 if tok and tok not in only_tokens:
                     only_tokens.append(tok)
 
@@ -440,7 +450,8 @@ def build_stage_command(
             }
             suite_name, json_name = suite_map[stage]
         out_dir = run_dir / f"mac_{stage}"
-        temp_val = 0.0 if (temperature is None or temperature == "") else temperature
+        has_temp = temperature is not None and temperature != ""
+        temp_label = str(temperature) if has_temp else "default"
         cmd = [
             py, str(BENCH_DIR / "mac_bench.py"), "run",
             "--suite", suite_name,
@@ -449,15 +460,16 @@ def build_stage_command(
             "--machine", rig["id"],
             "--engine", str(opts.get("engine") or f"{provider}:{rig['id']}"),
             "--base-revision", str(opts.get("base_revision") or wave),
-            "--settings", str(opts.get("settings") or f"effort={effort},t={temp_val}"),
+            "--settings", str(opts.get("settings") or f"effort={effort},t={temp_label}"),
             "--effort", effort,
-            "--temperature", str(temp_val),
             "--concurrency", str(concurrency),
             "--provider", provider,
             "--auth-mode", auth_mode,
             "--progress-file", str(progress_file),
             "--out", str(out_dir),
         ]
+        if has_temp:
+            cmd.extend(["--temperature", str(temperature)])
         if url:
             cmd.extend(["--url", url])
         if api_key_env:
@@ -480,7 +492,7 @@ def build_stage_command(
             gambit_c = 1
         else:
             gambit_c = min(max(1, concurrency), 16)
-        temp_val = 0.0 if (temperature is None or temperature == "") else temperature
+        has_temp = temperature is not None and temperature != ""
         cmd = [
             py, str(BENCH_DIR / "full_gambit.py"),
             "--suite", stage,
@@ -488,12 +500,13 @@ def build_stage_command(
             "--provider", provider,
             "--auth-mode", auth_mode,
             "--effort", effort,
-            "--temperature", str(temp_val),
             "--concurrency", str(gambit_c),
             "--visuals-dir", str(run_dir / "visuals"),
             "--progress-file", str(progress_file),
             "--out", str(out_path),
         ]
+        if has_temp:
+            cmd.extend(["--temperature", str(temperature)])
         if url:
             cmd.extend(["--url", url])
         if api_key_env:
@@ -650,7 +663,10 @@ def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, 
     )
     run_dir = Path(run_rec["run_dir"])
     if run_dir.is_dir():
-        (run_dir / "frontier_scorecard.json").write_text(json.dumps(sc, indent=2) + "\n", encoding="utf-8")
+        (run_dir / "frontier_scorecard.json").write_text(
+            json.dumps(_sanitize_non_finite(sc), indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
     return {
         "scorecard_summary": sc["summary"],
         "pillars": sc["pillars"],
@@ -776,7 +792,7 @@ class Orchestrator:
 
     def shutdown(self, timeout_s: float = 10.0) -> None:
         """Disable dispatch, cancel active workers, terminate subprocesses, and join threads before DB close."""
-        with self._state_lock:
+        with self._dispatch_lock, self._state_lock:
             self._shutting_down = True
             evs = list(self._cancel_events.values())
             procs = list(self._active_procs.values())
@@ -846,11 +862,15 @@ class Orchestrator:
             ev_name = str(opts.get(env_field) or "").strip()
             if ev_name and not _ENV_NAME_RE.match(ev_name):
                 raise ValueError(f"Invalid {env_field} {ev_name!r}; pass an env var name (A-Z, 0-9, _), never a raw key")
+        if is_cli_provider(provider) or rig.get("kind") == "cli_headless":
+            bad_vis = [s for s in stages if STAGES[s].get("modality") == "vision"]
+            if bad_vis:
+                raise ValueError(f"Vision stage(s) {bad_vis} are not supported on CLI headless target {rig_id!r} ({provider})")
         eff_url = str(opts.get("url") or rig.get("base_url") or "").strip()
-        if is_cli_provider(provider) or (rig.get("kind") == "cloud_api" and not eff_url) or (rig.get("kind") == "local_rig" and not eff_url):
+        if is_cli_provider(provider) or not eff_url or provider not in ("local", "openai-compat"):
             bad_local = [s for s in stages if STAGES[s].get("local_only")]
             if bad_local:
-                raise ValueError(f"Stage(s) {bad_local} require a usable HTTP /v1 URL and cannot run on {rig_id!r} ({provider})")
+                raise ValueError(f"Stage(s) {bad_local} require a local/openai-compat HTTP /v1 URL and cannot run on {rig_id!r} ({provider})")
 
         # Validate numeric launch options up front before persisting or acquiring locks.
         if opts.get("concurrency") not in (None, ""):
@@ -871,9 +891,14 @@ class Orchestrator:
             opts["temperature"] = t_val
         if preset in PRESETS and PRESETS[preset].get("iq_tier") and "iq_tier" not in opts:
             preset_stages = list(PRESETS[preset].get("stages") or [])
-            if not spec.get("stages") or set(stages) == set(preset_stages):
+            if not spec.get("stages") or (stages and set(stages).issubset(set(preset_stages))):
                 opts["iq_tier"] = PRESETS[preset]["iq_tier"]
 
+        opts["_rig_snapshot"] = {
+            "members": list(rig.get("members") or []),
+            "base_url": str(rig.get("base_url") or ""),
+            "kind": str(rig.get("kind") or ""),
+        }
         if rig.get("base_url") and not opts.get("url"):
             opts["url"] = rig["base_url"]
         if rig.get("api_key_env") and not opts.get("api_key_env"):
@@ -962,12 +987,21 @@ class Orchestrator:
                     continue
                 if not self.locks.acquire(rig, rec["id"]):
                     continue
-                if not self.store.claim_queued_run(rec["id"], utc_now()):
-                    self.locks.release(rig["id"], rec["id"])
-                    continue
                 cancel_ev = threading.Event()
                 with self._state_lock:
                     self._cancel_events[rec["id"]] = cancel_ev
+                try:
+                    claimed = self.store.claim_queued_run(rec["id"], utc_now())
+                except Exception:
+                    with self._state_lock:
+                        self._cancel_events.pop(rec["id"], None)
+                    self.locks.release(rig["id"], rec["id"])
+                    raise
+                if not claimed:
+                    with self._state_lock:
+                        self._cancel_events.pop(rec["id"], None)
+                    self.locks.release(rig["id"], rec["id"])
+                    continue
                 t = threading.Thread(target=self._run_worker, args=(rec["id"], rig, cancel_ev), daemon=True)
                 with self._state_lock:
                     self._workers[rec["id"]] = t
@@ -1108,7 +1142,12 @@ class Orchestrator:
                     offset = self._drain_progress_file(progress_file, offset, on_event)
                     time.sleep(0.4)
                 offset = self._drain_progress_file(progress_file, offset, on_event, allow_eof=True)
-                rc = proc.returncode if proc.returncode is not None else 0
+                if proc.returncode is None:
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                rc = proc.returncode if proc.returncode is not None else -1
                 return rc, artifact_path, ("" if rc == 0 else f"Stage {stage_label} exited with code {rc}")
             finally:
                 if proc.poll() is None:
@@ -1229,6 +1268,9 @@ class Orchestrator:
             return offset
 
     def _stage_expected_total(self, stage: str, opts: dict[str, Any]) -> int:
+        is_fast_iq = bool(opts.get("_iq_fast_tier") or opts.get("iq_tier") == "fast")
+        if is_fast_iq and stage in _FAST_IQ_TOTALS:
+            return _FAST_IQ_TOTALS[stage]
         meta = STAGES.get(stage) or {}
         if opts.get("fast_mode") and meta.get("fast_total"):
             return int(meta["fast_total"])
@@ -1273,7 +1315,7 @@ class Orchestrator:
                         clean_ev = _sanitize_progress_event(ev)
                         pillar = str(clean_ev.get("pillar") or "")
                         mapped = _IQ_PILLAR_TO_STAGE.get(pillar)
-                        target_st = mapped if (mapped and mapped in _iqs) else _iqs[0]
+                        target_st = mapped if (mapped and mapped in _iqs) else _gk
                         try:
                             comp = int(clean_ev.get("completed") or 0)
                             tot = int(clean_ev.get("total") or 0)
@@ -1304,18 +1346,57 @@ class Orchestrator:
                         final_status = "cancelled"
                         final_error = "Cancelled by user"
                         break
-                    if rc != 0 or _read_json_safe(art_path) is None:
-                        err_text = redact_secrets(err) if rc != 0 else f"Missing or invalid artifact JSON: {art_path}"
+                    art_doc = _read_json_safe(art_path)
+                    if rc != 0 or not art_doc:
+                        err_text = redact_secrets(err) if rc != 0 else f"Missing or empty artifact JSON: {art_path}"
                         for st in iq_stages_in_run:
                             self.store.upsert_stage(run_id, st, status="failed", errors=1, message=err_text, artifact_path=art_path)
                         final_status = "failed"
                         final_error = err_text
                         break
                     stage_artifacts[group_key] = art_path
+                    benches = art_doc.get("benchmarks") if isinstance(art_doc.get("benchmarks"), list) else []
+                    rows_by_stage: dict[str, list[dict[str, Any]]] = {st: [] for st in iq_stages_in_run}
+                    for b in benches:
+                        if isinstance(b, dict):
+                            mapped_st = _IQ_PILLAR_TO_STAGE.get(str(b.get("id") or ""))
+                            if mapped_st and mapped_st in rows_by_stage:
+                                rows_by_stage[mapped_st].append(b)
                     for st in iq_stages_in_run:
                         tot_st = self._stage_expected_total(st, opts)
-                        self.store.upsert_stage(run_id, st, status="done", completed=tot_st, total=tot_st, artifact_path=art_path, message="Completed")
-                        self._broadcast("stage_done", {"stage": st, "status": "done", "artifact": Path(art_path).name, "total": tot_st, "completed": tot_st}, run_id=run_id, stage=st)
+                        srows = rows_by_stage.get(st) or []
+                        if srows:
+                            comp_st = sum(int(b.get("n_scored") or 0) for b in srows)
+                            tot_meas = sum(int(b.get("n_target") or 0) for b in srows)
+                            if tot_meas > 0:
+                                tot_st = tot_meas
+                            sc_pairs = [
+                                (float(b["score_pct"]), max(1, int(b.get("n_scored") or b.get("n_target") or 1)))
+                                for b in srows
+                                if isinstance(b.get("score_pct"), (int, float)) and not isinstance(b.get("score_pct"), bool) and math.isfinite(b["score_pct"])
+                            ]
+                            sp_st = round(sum(s * w for s, w in sc_pairs) / sum(w for _, w in sc_pairs), 2) if sc_pairs else None
+                            tps_vals = [
+                                float(b["agg_completion_tps"])
+                                for b in srows
+                                if isinstance(b.get("agg_completion_tps"), (int, float)) and not isinstance(b.get("agg_completion_tps"), bool) and math.isfinite(b["agg_completion_tps"])
+                            ]
+                            tps_st = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else None
+                            leaks_st = sum(int(b.get("dsml_leaks") or 0) for b in srows)
+                            errs_st = sum(int(b.get("sample_errors") or 0) for b in srows)
+                            st_status = "done" if all(str(b.get("status") or "success") in ("success", "done", "complete") for b in srows) else "failed"
+                        else:
+                            comp_st, sp_st, tps_st, leaks_st, errs_st, st_status = tot_st, None, None, 0, 0, "done"
+                        self.store.upsert_stage(
+                            run_id, st, status=st_status, completed=comp_st, total=tot_st,
+                            score_pct=sp_st, tps=tps_st, leaks=leaks_st, errors=errs_st,
+                            artifact_path=art_path, message="Completed" if st_status == "done" else "Incomplete",
+                        )
+                        self._broadcast(
+                            "stage_done",
+                            {"stage": st, "status": st_status, "artifact": Path(art_path).name, "total": tot_st, "completed": comp_st, "score_pct": sp_st},
+                            run_id=run_id, stage=st,
+                        )
                     continue
 
                 default_total = self._stage_expected_total(stage, opts)
@@ -1355,8 +1436,8 @@ class Orchestrator:
                     final_status = "failed"
                     final_error = redact_secrets(err)
                     break
-                if self._stage_executor is None and _read_json_safe(art_path) is None:
-                    err_text = f"Stage {stage} exited 0 without producing valid JSON artifact: {art_path}"
+                if self._stage_executor is None and not _read_json_safe(art_path):
+                    err_text = f"Stage {stage} exited 0 without producing valid non-empty JSON artifact: {art_path}"
                     self.store.upsert_stage(run_id, stage, status="failed", errors=1, message=err_text, artifact_path=art_path)
                     final_status = "failed"
                     final_error = err_text
@@ -1372,6 +1453,16 @@ class Orchestrator:
             if cancel_ev.is_set() and final_status == "done":
                 final_status = "cancelled"
                 final_error = "Cancelled by user"
+            if final_status in ("cancelled", "failed"):
+                cur_after = self.store.get_run(run_id) or {}
+                for sp in cur_after.get("stage_progress") or []:
+                    if sp.get("status") == "queued":
+                        self.store.upsert_stage(
+                            run_id,
+                            str(sp["stage"]),
+                            status="cancelled",
+                            message="Cancelled before start",
+                        )
             rec_now = self.store.get_run(run_id)
             if rec_now and stage_artifacts and final_status == "done":
                 self.store.update_run(run_id, status="scoring")
@@ -1407,25 +1498,55 @@ class Orchestrator:
 
     def import_existing_results(self, scan_dir: str | Path, *, allowed_roots: tuple[Path, ...] | None = None) -> list[dict[str, Any]]:
         """Scan saved benchmark JSON receipts safely inside repo results/ or machines/."""
-        target = Path(scan_dir).resolve()
+        p_in = Path(scan_dir)
+        target = (p_in if p_in.is_absolute() else (REPO_ROOT / p_in)).resolve()
         roots = allowed_roots or ((REPO_ROOT / "results").resolve(), (REPO_ROOT / "machines").resolve())
         if not any(target == r or r in target.parents for r in roots):
             raise ValueError("Import path must stay inside results/ or machines/")
         if not target.is_dir():
             raise FileNotFoundError(f"Directory not found: {target}")
 
+        def _filter_receipt_paths(raw_rp: Any, fallback_file: Path) -> dict[str, str]:
+            if not isinstance(raw_rp, dict):
+                return {"scorecard": str(fallback_file)}
+            safe: dict[str, str] = {}
+            for k, v in raw_rp.items():
+                if not isinstance(v, str) or not v.strip():
+                    continue
+                vp = Path(v)
+                try:
+                    vres = (vp if vp.is_absolute() else (fallback_file.parent / vp)).resolve()
+                except OSError:
+                    continue
+                if any(vres == r or r in vres.parents for r in roots):
+                    safe[str(k)] = str(vres)
+            return safe or {"scorecard": str(fallback_file)}
+
         imported: list[dict[str, Any]] = []
-        existing_receipts = {
-            json.dumps(r.get("summary", {}).get("receipt_paths", {}), sort_keys=True)
-            for r in self.store.list_runs(limit=500)
-        }
+        existing_receipts = self.store.list_all_receipt_keys()
         for jf in sorted(target.rglob("*.json")):
-            doc = _read_json_safe(jf)
+            if jf.is_symlink():
+                continue
+            try:
+                jres = jf.resolve()
+            except OSError:
+                continue
+            if not jres.is_relative_to(target):
+                continue
+            if jres.is_relative_to(self.runs_root):
+                continue
+            doc = _read_json_safe(jres)
             if not doc:
                 continue
             schema = str(doc.get("schema") or "")
             if schema.startswith("openllms-frontier-scorecard/3."):
-                rec_key = json.dumps(doc.get("receipt_paths") or {"scorecard": str(jf)}, sort_keys=True)
+                if str(doc.get("status") or "").lower() in ("failed", "cancelled", "invalid"):
+                    continue
+                summ_doc = doc.get("summary") or {}
+                if not isinstance(summ_doc, dict) or str(summ_doc.get("suite_status") or "").lower() == "failed":
+                    continue
+                rp = _filter_receipt_paths(doc.get("receipt_paths"), jres)
+                rec_key = json.dumps(rp, sort_keys=True)
                 if rec_key in existing_receipts:
                     continue
                 existing_receipts.add(rec_key)
@@ -1445,24 +1566,29 @@ class Orchestrator:
                         "status": "done",
                         "is_frontier_baseline": bool(doc.get("is_frontier_baseline")),
                         "summary": {
-                            "scorecard_summary": doc.get("summary") or {},
+                            "scorecard_summary": summ_doc,
                             "pillars": doc.get("pillars") or {},
                             "speed": doc.get("speed") or {},
-                            "receipt_paths": doc.get("receipt_paths") or {"scorecard": str(jf)},
+                            "receipt_paths": rp,
                         },
-                        "run_dir": str(jf.parent),
+                        "run_dir": str(jres.parent),
                         "started_at": doc.get("started_at"),
                         "finished_at": doc.get("finished_at") or utc_now(),
                     }
                 )
                 imported.append(rec)
             elif schema.startswith("openllms-iq-standard/"):
-                rp = {"iq_json": str(jf)}
+                iq_sum = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+                if str(iq_sum.get("suite_status") or "").lower() == "failed":
+                    continue
+                rp = {"iq_json": str(jres)}
                 rec_key = json.dumps(rp, sort_keys=True)
                 if rec_key in existing_receipts:
                     continue
-                existing_receipts.add(rec_key)
                 sc = aggregate_artifacts(iq_doc=doc, receipt_paths=rp)
+                if not sc.get("pillars") and not sc.get("speed"):
+                    continue
+                existing_receipts.add(rec_key)
                 run_id = f"imp-{uuid.uuid4().hex[:10]}"
                 rec = self.store.create_run(
                     {
@@ -1483,7 +1609,7 @@ class Orchestrator:
                             "speed": sc["speed"],
                             "receipt_paths": rp,
                         },
-                        "run_dir": str(jf.parent),
+                        "run_dir": str(jres.parent),
                         "started_at": doc.get("started_at"),
                         "finished_at": doc.get("finished_at") or utc_now(),
                     }
@@ -1522,6 +1648,7 @@ def build_leaderboard(store: DashboardStore) -> list[dict[str, Any]]:
         speed = summ.get("speed") or {}
         if not pillars and not speed:
             continue
+        opts = r.get("options") or {}
         rows.append(
             {
                 "id": r["id"],
@@ -1532,6 +1659,9 @@ def build_leaderboard(store: DashboardStore) -> list[dict[str, Any]]:
                 "model": r["model"],
                 "pack": r["pack"],
                 "wave": r["wave"],
+                "effort": opts.get("effort"),
+                "iq_tier": opts.get("iq_tier"),
+                "fast_mode": bool(opts.get("fast_mode")),
                 "status": r["status"],
                 "is_frontier_baseline": r["is_frontier_baseline"],
                 "headroom_v3": sc_sum.get("headroom_v3_composite"),

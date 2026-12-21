@@ -91,9 +91,17 @@ def _compare_runs(store: DashboardStore, ref: str, cand: str) -> tuple[int, dict
         except Exception as exc:
             paired_holdout = {"error": str(exc)}
 
+    r_opts = r_doc.get("options") or {}
+    c_opts = c_doc.get("options") or {}
     return 200, {
-        "reference": {"id": r_doc["id"], "model": r_doc["model"], "pack": r_doc["pack"], "transport": r_doc["transport"]},
-        "candidate": {"id": c_doc["id"], "model": c_doc["model"], "pack": c_doc["pack"], "transport": c_doc["transport"]},
+        "reference": {
+            "id": r_doc["id"], "model": r_doc["model"], "pack": r_doc["pack"], "transport": r_doc["transport"],
+            "effort": r_opts.get("effort"), "iq_tier": r_opts.get("iq_tier"), "fast_mode": bool(r_opts.get("fast_mode")),
+        },
+        "candidate": {
+            "id": c_doc["id"], "model": c_doc["model"], "pack": c_doc["pack"], "transport": c_doc["transport"],
+            "effort": c_opts.get("effort"), "iq_tier": c_opts.get("iq_tier"), "fast_mode": bool(c_opts.get("fast_mode")),
+        },
         "pillar_deltas": pillar_deltas,
         "paired_holdout": paired_holdout,
     }
@@ -244,15 +252,18 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
         def _handle_sse(self) -> None:
             self.close_connection = True
             q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=256)
+            resync_flag = threading.Event()
 
             def _cb(msg: dict[str, Any]) -> None:
                 try:
                     q.put_nowait(msg)
                 except queue.Full:
-                    pass
+                    resync_flag.set()
 
             orch.subscribe(_cb)
             try:
+                if hasattr(self, "connection") and self.connection is not None:
+                    self.connection.settimeout(15.0)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -262,13 +273,17 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 self.wfile.write(f"data: {hello}\n\n".encode("utf-8"))
                 self.wfile.flush()
                 while not state.shutdown_event.is_set():
+                    if resync_flag.is_set():
+                        resync_flag.clear()
+                        self.wfile.write(b'data: {"kind": "resync"}\n\n')
+                        self.wfile.flush()
                     try:
                         msg = q.get(timeout=1.0)
                         self.wfile.write(f"data: {json.dumps(msg, allow_nan=False)}\n\n".encode("utf-8"))
                     except queue.Empty:
                         self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError, ValueError):
                 pass
             finally:
                 orch.unsubscribe(_cb)
@@ -474,12 +489,17 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/rigs/test":
                 try:
-                    known = {str(r.get("id")) for r in registry.list_rigs()} | {str(body.get("id") or "").strip()}
+                    all_rigs = registry.list_rigs()
+                    known = {str(r.get("id")) for r in all_rigs} | {str(body.get("id") or "").strip()}
                     clean = validate_rig(body, known_ids=known)
                 except (ValueError, TypeError) as exc:
                     self._send_json(400, {"detail": str(exc)})
                     return
-                health = asyncio.run(probe_single_rig(clean))
+                member_of = [
+                    str(r["id"]) for r in all_rigs
+                    if r.get("kind") == "local_cluster" and clean["id"] in (r.get("members") or [])
+                ]
+                health = asyncio.run(probe_single_rig(clean, member_of_clusters=member_of or None))
                 self._send_json(200, {"health": health})
                 return
 
@@ -566,6 +586,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                     return
                 self._send_json(200, {"rig": saved})
                 return
+            self.close_connection = True
             self._send_json(404, {"detail": "Not found"})
 
         def do_DELETE(self) -> None:  # noqa: N802
@@ -577,13 +598,16 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 try:
                     ok = registry.delete_rig(parts[2])
                 except ValueError as exc:
+                    self.close_connection = True
                     self._send_json(400, {"detail": str(exc)})
                     return
                 if not ok:
+                    self.close_connection = True
                     self._send_json(404, {"detail": "Rig not found"})
                     return
                 self._send_json(200, {"deleted": parts[2]})
                 return
+            self.close_connection = True
             self._send_json(404, {"detail": "Not found"})
 
     return DashboardHandler

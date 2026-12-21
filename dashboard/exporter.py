@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -64,14 +65,18 @@ def _scrub_obj(obj: Any) -> Any:
     return obj
 
 
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
 def _fmt_num(val: Any, suffix: str = "") -> str:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return f"{val:.2f}{suffix}"
+    if _is_finite_num(val):
+        return f"{float(val):.2f}{suffix}"
     return "—"
 
 
 def _fmt_delta(cur: Any, ref: Any, suffix: str = " pp") -> str:
-    if isinstance(cur, (int, float)) and not isinstance(cur, bool) and isinstance(ref, (int, float)) and not isinstance(ref, bool):
+    if _is_finite_num(cur) and _is_finite_num(ref):
         diff = float(cur) - float(ref)
         sign = "+" if diff >= 0 else ""
         return f"{sign}{diff:.2f}{suffix}"
@@ -84,7 +89,7 @@ def _pillar_pct(run: dict[str, Any] | None, pid: str) -> float | None:
     summ = run.get("summary") or {}
     pillars = summ.get("pillars") or {}
     p = pillars.get(pid)
-    if isinstance(p, dict) and isinstance(p.get("score_pct"), (int, float)):
+    if isinstance(p, dict) and _is_finite_num(p.get("score_pct")):
         return float(p["score_pct"])
     return None
 
@@ -94,7 +99,40 @@ def _composite(run: dict[str, Any] | None, key: str) -> float | None:
         return None
     summ = (run.get("summary") or {}).get("scorecard_summary") or (run.get("summary") or {})
     val = summ.get(key)
-    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+    return float(val) if _is_finite_num(val) else None
+
+
+def _extract_prefill_entry(pf_depths: Any, labels: tuple[str, ...], depth_ints: tuple[int, ...]) -> dict[str, str] | None:
+    """Parse both flat prefill_depths maps and nested standard_bench prefill formats."""
+    if not isinstance(pf_depths, dict):
+        return None
+    # Nested standard_bench format: {"off": {"depths": [{"depth_requested": 4096, "ok": True, "cold": {...}}]}}
+    for mode_key in ("off", "on"):
+        mode_obj = pf_depths.get(mode_key)
+        if isinstance(mode_obj, dict) and isinstance(mode_obj.get("depths"), list):
+            for entry in mode_obj["depths"]:
+                if not isinstance(entry, dict) or not entry.get("ok"):
+                    continue
+                d_req = entry.get("depth_requested")
+                if d_req in depth_ints:
+                    cold = entry.get("cold") if isinstance(entry.get("cold"), dict) else {}
+                    ptps = cold.get("prefill_tps") if cold.get("prefill_tps") is not None else cold.get("prefill_tok_s")
+                    if _is_finite_num(ptps):
+                        ttft = cold.get("ttft_s")
+                        ttft_s = f"{float(ttft):.2f}s" if _is_finite_num(ttft) else "—"
+                        return {"tok_s": _fmt_num(ptps), "note": f"TTFT {ttft_s}"}
+    # Flat format: {"4k": {"prefill_tok_s": ...}} or {"4096": 12345.0}
+    for k in (*labels, *(str(d) for d in depth_ints)):
+        entry = pf_depths.get(k)
+        if isinstance(entry, dict):
+            ptps = entry.get("prefill_tok_s") if entry.get("prefill_tok_s") is not None else entry.get("prefill_tps")
+            if _is_finite_num(ptps):
+                ttft = entry.get("ttft_s")
+                ttft_s = f"{float(ttft):.2f}s" if _is_finite_num(ttft) else "—"
+                return {"tok_s": _fmt_num(ptps), "note": f"TTFT {ttft_s}"}
+        if _is_finite_num(entry):
+            return {"tok_s": _fmt_num(entry), "note": "measured"}
+    return None
 
 
 def export_wave_markdown(
@@ -120,30 +158,34 @@ def export_wave_markdown(
     cur_speed = (current_run.get("summary") or {}).get("speed") or {}
     c1_off = cur_speed.get("c1_off_tps") or {}
     if c1_off:
-        prev_off = ((prev_run or {}).get("summary") or {}).get("speed", {}).get("c1_off_tps") or {}
-        base_off = ((baseline_run or {}).get("summary") or {}).get("speed", {}).get("c1_off_tps") or {}
+        prev_speed = ((prev_run or {}).get("summary") or {}).get("speed") or {}
+        base_speed = ((baseline_run or {}).get("summary") or {}).get("speed") or {}
+        prev_off = prev_speed.get("c1_off_tps") or {}
+        base_off = base_speed.get("c1_off_tps") or {}
         lines.append("### 1. Solo `c=1` Decode (Sorted Slowest → Fastest, Thinking OFF)")
         lines.append("| Rank | Workload | Baseline (`tok/s`) | Prev (`tok/s`) | Current (`tok/s`) | Delta (vs Prev · vs Base) |")
         lines.append("|---:|---|---:|---:|---:|---|")
-        ordered = sorted(c1_off.items(), key=lambda kv: float(kv[1]) if isinstance(kv[1], (int, float)) else 1e9)
+        ordered = sorted(c1_off.items(), key=lambda kv: float(kv[1]) if _is_finite_num(kv[1]) else 1e9)
         for rank, (wname, cur_tps) in enumerate(ordered, start=1):
             p_tps = prev_off.get(wname)
             b_tps = base_off.get(wname)
-            mult = f" ({cur_tps / b_tps:.2f}×)" if isinstance(cur_tps, (int, float)) and isinstance(b_tps, (int, float)) and b_tps > 0 else ""
+            mult = f" ({float(cur_tps) / float(b_tps):.2f}×)" if _is_finite_num(cur_tps) and _is_finite_num(b_tps) and float(b_tps) > 0 else ""
             lines.append(
                 f"| {rank} | **{_md_cell(wname)}** | {_fmt_num(b_tps)} | {_fmt_num(p_tps)} | {_fmt_num(cur_tps)} | "
                 f"{_fmt_delta(cur_tps, p_tps, ' tok/s')} · {_fmt_delta(cur_tps, b_tps, ' tok/s')}{mult} |"
             )
         lines.append("")
 
-    if cur_speed.get("max_slo_concurrency") is not None or cur_speed.get("peak_agg_tok_s") is not None:
+    max_slo_v = cur_speed.get("max_slo_concurrency")
+    cliff_v = cur_speed.get("cliff_concurrency")
+    if max_slo_v is not None or cur_speed.get("peak_agg_tok_s") is not None:
         lines.append("### 2. Concurrency & Goodput SLO Summary")
         lines.append("| Metric | Current |")
         lines.append("|---|---:|")
-        lines.append(f"| **MAX GOODPUT SLO Concurrency** | `{cur_speed.get('max_slo_concurrency', '—')}` |")
+        lines.append(f"| **MAX GOODPUT SLO Concurrency** | `{max_slo_v if max_slo_v is not None else '—'}` |")
         lines.append(f"| **MAX SLO Aggregate `tok/s`** | `{_fmt_num(cur_speed.get('max_slo_agg_tok_s'))}` |")
         lines.append(f"| **Peak Aggregate `tok/s`** | `{_fmt_num(cur_speed.get('peak_agg_tok_s'))}` |")
-        lines.append(f"| **Exact SLO Cliff** | `{cur_speed.get('cliff_concurrency', '—')}` |")
+        lines.append(f"| **Exact SLO Cliff** | `{cliff_v if cliff_v is not None else '—'}` |")
         lines.append("")
 
     lines.append("### 4. Intelligence, Headroom & Parity Scorecard")
@@ -214,18 +256,15 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
 
     pf_depths = speed.get("prefill_depths") if isinstance(speed.get("prefill_depths"), dict) else {}
 
-    def _pf_row(label: str, keys: tuple[str, ...]) -> dict[str, str]:
-        for k in keys:
-            entry = pf_depths.get(k)
-            if isinstance(entry, dict) and isinstance(entry.get("prefill_tok_s"), (int, float)):
-                return {"depth": label, "tok_s": _fmt_num(entry["prefill_tok_s"]), "note": f"TTFT {entry.get('ttft_s', '—')}s"}
-            if isinstance(entry, (int, float)):
-                return {"depth": label, "tok_s": _fmt_num(entry), "note": "measured"}
+    def _pf_row(label: str, keys: tuple[str, ...], depth_ints: tuple[int, ...]) -> dict[str, str]:
+        hit = _extract_prefill_entry(pf_depths, keys, depth_ints)
+        if hit:
+            return {"depth": label, **hit}
         return {"depth": label, "tok_s": "—", "note": "Run standard_prefill" if not pf_depths else "not measured"}
 
-    pf_4k = _pf_row("4K Cold", ("4k", "4K", "4096"))
-    pf_128k = _pf_row("128K Cold", ("128k", "128K", "131072"))
-    pf_1m = _pf_row("1M Cold", ("1m", "1M", "1048576"))
+    pf_4k = _pf_row("4K Cold", ("4k", "4K"), (4096,))
+    pf_128k = _pf_row("128K Cold", ("128k", "128K"), (131072,))
+    pf_1m = _pf_row("1M Cold", ("1m", "1M"), (1024000, 1048576))
 
     def _p(name: str, pid: str) -> dict[str, Any]:
         val = _pillar_pct(run, pid)
@@ -239,18 +278,26 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
         val = c1_off.get(k1)
         if val is None and k2:
             val = c1_off.get(k2)
-        return f"{float(val):.1f}" if isinstance(val, (int, float)) and not isinstance(val, bool) else "—"
+        return f"{float(val):.1f}" if _is_finite_num(val) else "—"
 
     max_slo_c = speed.get("max_slo_concurrency")
     cliff_c = speed.get("cliff_concurrency")
+    dsml_leaks = sc_sum.get("dsml_leaks")
+    sample_errors = sc_sum.get("sample_errors")
+    hdr_model = str(run.get("model") or "").strip() or "model"
+    hdr_rig = str(run.get("rig_id") or "").strip() or "rig"
+    hdr_wave = str(run.get("wave") or "").strip() or "Wave"
+    hdr_engine = str(run.get("transport") or "").strip() or "http-v1"
+    hdr_pack = str(run.get("pack") or "").strip() or hdr_model
+    hdr_prov = str(run.get("provider") or "").strip() or "local"
     card: dict[str, Any] = {
         "schema": schema,
         "header": {
-            "model": str(run.get("model") or "model"),
-            "rig": str(run.get("rig_id") or "rig"),
-            "wave": str(run.get("wave") or "Wave"),
-            "engine_badge": str(run.get("transport") or "http-v1"),
-            "subtitle": f"{run.get('pack') or run.get('model')} · {run.get('provider', 'local')} ({run.get('transport', 'http-v1')})",
+            "model": hdr_model,
+            "rig": hdr_rig,
+            "wave": hdr_wave,
+            "engine_badge": hdr_engine,
+            "subtitle": f"{hdr_pack} · {hdr_prov} ({hdr_engine})",
             "pills": [
                 {"label": "HEADROOM v3", "value": _fmt_num(headroom, "%")},
                 {"label": "DET 5-PILLAR", "value": _fmt_num(det, "%")},
@@ -332,8 +379,8 @@ def export_retina_card_json(run: dict[str, Any], *, schema: str = "openllms-card
             "kernel_wins": [
                 {"title": "Transport", "metric": str(run.get("transport") or "http-v1"), "detail": "Verified path"},
                 {"title": "Provider", "metric": str(run.get("provider") or "local"), "detail": str(run.get("auth_mode") or "none")},
-                {"title": "DSML Leaks", "metric": str(sc_sum.get("dsml_leaks", "—")), "detail": "All receipts"},
-                {"title": "Errors", "metric": str(sc_sum.get("sample_errors", "—")), "detail": "All receipts"},
+                {"title": "DSML Leaks", "metric": str(dsml_leaks if dsml_leaks is not None else "—"), "detail": "All receipts"},
+                {"title": "Errors", "metric": str(sample_errors if sample_errors is not None else "—"), "detail": "All receipts"},
             ],
             "verification_gates": [
                 {"label": "Headroom v3 (6P)", "value": _fmt_num(headroom, "%"), "tone": "green" if headroom is not None else "amber"},
