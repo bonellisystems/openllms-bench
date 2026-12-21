@@ -19,14 +19,16 @@ RUN python -c "import cadquery,trimesh;print(cadquery.__version__)"
 
 # Both programs below run in disposable containers. Only the first gets the submission.
 EXPORT = """
-import base64, cadquery as cq, json, os, sys
+import base64, cadquery as cq, json, math, os, sys
 from pathlib import Path
 
 source = json.load(sys.stdin)
 scope = {"show_object": lambda *args, **kwargs: None, "__name__": "__main__"}
 dest = Path("/tmp/object.step")
 output = os.dup(1)
-os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+_devnull = os.open(os.devnull, os.O_WRONLY)
+os.dup2(_devnull, 1)
+os.close(_devnull)
 try:
     exec(compile(source, "submission.py", "exec"), scope)
     cq.exporters.export(scope["result"], str(dest))
@@ -41,7 +43,7 @@ with os.fdopen(output, 'w') as out:
 
 # Prefix this code with the checksum-verified upstream scoring module inside the verifier.
 VERIFY = """
-import base64, cadquery as cq, json, os, sys
+import base64, cadquery as cq, json, math, os, sys
 _out_fd = os.dup(1)
 _devnull = os.open(os.devnull, os.O_WRONLY)
 os.dup2(_devnull, 1)
@@ -63,7 +65,7 @@ if iou_step_vs_step(target, target) != 1:
     raise ValueError("Grader failed target self-comparison")
 original, _ = load('original')
 baseline = iou_step_vs_step(original, target)
-if not 0 < baseline < 1:
+if not math.isfinite(baseline) or not 0 < baseline < 1:
     raise ValueError("Original part failed calibration")
 out = {'target_svg':preview, 'baseline':baseline, 'iou':0, 'improvement':0, 'status':'invalid_shape'}
 if data['predicted']:
@@ -71,6 +73,8 @@ if data['predicted']:
         prediction, drawing = load('predicted')
         iou = iou_step_vs_step(prediction, target)
         score = norm_iou(iou, baseline)
+        if not (math.isfinite(iou) and math.isfinite(score)):
+            raise ValueError("Non-finite IoU score")
     except Exception:
         pass
     else:
@@ -98,7 +102,7 @@ def worker(image, script, data):
         proc = subprocess.run(cmd, input=json.dumps(data).encode(), capture_output=True, timeout=90)
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        return None
+        return {"_timed_out": True}
     except BaseException:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         raise
@@ -117,21 +121,40 @@ def worker(image, script, data):
 @lru_cache(maxsize=10)
 def original_step(image, source):
     value = worker(image, EXPORT, source)
-    if not value:
+    if not value or isinstance(value, dict):
         raise ValueError("Original CAD program failed on this worker")
     return value
 
 
 def grade(item, answer, image, cache):
     program = _extract_code(answer)
-    predicted = worker(image, EXPORT, program) if answer.strip() else None
+    predicted_raw = worker(image, EXPORT, program) if answer.strip() else None
+    predicted = None if isinstance(predicted_raw, dict) else predicted_raw
     scorer = asset("cad_iou", cache).read_text("utf8")
     orig = original_step(image, item["original"])
     result = worker(image, scorer + "\n" + VERIFY, {"target": item["target"], "predicted": predicted,
                                                     "original": orig})
+    if isinstance(result, dict) and result.get("_timed_out"):
+        return {
+            "baseline": item["baseline"],
+            "iou": 0,
+            "improvement": 0,
+            "status": "timeout",
+            "instruction": item["instruction"],
+            "dataset_baseline": item["baseline"],
+        }
     if result is None and predicted is not None:
         result = worker(image, scorer + "\n" + VERIFY, {"target": item["target"], "predicted": None,
                                                         "original": orig})
+    if isinstance(result, dict) and result.get("_timed_out"):
+        return {
+            "baseline": item["baseline"],
+            "iou": 0,
+            "improvement": 0,
+            "status": "timeout",
+            "instruction": item["instruction"],
+            "dataset_baseline": item["baseline"],
+        }
     if result is None:
         raise RuntimeError("CAD verifier failed on target/original")
     return dict(result, instruction=item["instruction"], dataset_baseline=item["baseline"])

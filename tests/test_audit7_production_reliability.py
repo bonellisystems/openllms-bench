@@ -242,7 +242,7 @@ class TestStandardBenchAndC1Reliability(unittest.TestCase):
         def fake_run(cmd, **kwargs):
             if cmd[0] == "docker":
                 return subprocess.CompletedProcess(cmd, 125, b"", b"permission denied while trying to connect to the Docker daemon socket")
-            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return subprocess.CompletedProcess(cmd, 0, f"__OPENLLMS_PASS_{cmd[-1]}__\n".encode(), b"")
 
         with (
             mock.patch.object(standard_bench.sys, "platform", "linux"),

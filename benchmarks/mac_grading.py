@@ -36,39 +36,48 @@ except (SyntaxError, ValueError, RecursionError):
     sys.exit(0)
 deadline = time.monotonic() + 180.0
 results = []
-for inp in data['inputs']:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        results.append(['case_timeout', ''])
-        break
-    with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout:
-        fin.write(inp.encode())
-        fin.seek(0)
-        p = subprocess.Popen(
-            [sys.executable, '-I', '-B', '-c', data['code']],
-            stdin=fin, stdout=fout, stderr=subprocess.DEVNULL,
-            start_new_session=True, close_fds=True, preexec_fn=limit_child,
-        )
-        try:
-            rc = p.wait(timeout=min(4.0, remaining))
-        except subprocess.TimeoutExpired:
+with tempfile.NamedTemporaryFile('w', suffix='.py', delete=False, encoding='utf-8') as sf:
+    sf.write(data['code'])
+    sol_path = sf.name
+try:
+    for inp in data['inputs']:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            results.append(['case_timeout', ''])
+            break
+        with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout:
+            fin.write(inp.encode())
+            fin.seek(0)
+            p = subprocess.Popen(
+                [sys.executable, '-I', '-B', '-X', 'utf8', sol_path],
+                stdin=fin, stdout=fout, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True, preexec_fn=limit_child,
+            )
+            try:
+                rc = p.wait(timeout=min(4.0, remaining))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.wait()
+                results.append(['case_timeout', ''])
+                break
             try:
                 os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            p.wait()
-            results.append(['case_timeout', ''])
-            break
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        if rc:
-            results.append(['runtime_error', ''])
-            break
-        fout.seek(0)
-        output = fout.read(257)
-        results.append(['ok', output.decode(errors='replace') if len(output) <= 256 else ''])
+            if rc:
+                results.append(['runtime_error', ''])
+                break
+            fout.seek(0)
+            output = fout.read(65537)
+            results.append(['ok', output.decode(errors='replace') if len(output) <= 65536 else ''])
+finally:
+    try:
+        os.unlink(sol_path)
+    except OSError:
+        pass
 emit(results)
 """
 
@@ -111,6 +120,14 @@ def _extract_code(answer):
     return untagged[-1] if untagged else answer
 
 
+def _norm_case_stdout(text):
+    norm = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.rstrip() for ln in norm.split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+
 def code_grade(item, answer):
     program = _extract_code(answer)
     cases = item["target"]
@@ -125,11 +142,16 @@ def code_grade(item, answer):
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         return {"status": "case_timeout", "first_failed_case": -1, "wall_timeout": True}
+    except OSError as exc:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        return {"status": "error", "first_failed_case": -1, "error": f"Docker unavailable: {exc}"[:200]}
     except BaseException:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         raise
     if proc.returncode in (134, 135, 136, 137, 139):
         return {"status": "runtime_error", "first_failed_case": -1}
+    if proc.returncode == 125 or proc.returncode == 127:
+        return {"status": "error", "first_failed_case": -1, "error": ("Docker grader failed: " + proc.stderr[-200:])}
     if proc.returncode:
         raise RuntimeError("Docker grader failed: " + proc.stderr[-300:])
     try:
@@ -144,7 +166,7 @@ def code_grade(item, answer):
             return {"status": status, "first_failed_case": i}
         if status != "ok":
             raise ValueError("Unexpected worker status")
-        if output.strip().casefold() != case["output"].strip().casefold():
+        if _norm_case_stdout(output) != _norm_case_stdout(case["output"]):
             return {"status": "wrong", "first_failed_case": i}
     if len(cases) != len(results):
         raise ValueError("Missing LiveCodeBench results")
@@ -160,17 +182,21 @@ def instruction_grade(item, answer):
     trim = ["\n".join(part).strip() for part in (lines[1:], lines[:-1], lines[1:-1])]
     variants = [answer, answer.replace("*", ""), *trim, *(v.replace("*", "") for v in trim)]
     scores = []
-    for loose in (False, True):
-        random.seed(0)
-        constraints = []
-        for name, params in copy.deepcopy(item["target"]):
-            instruction = INSTRUCTION_DICT[name](name)
-            instruction.build_description(**{k: v for k, v in params.items() if v is not None})
-            if "prompt" in (instruction.get_instruction_args() or {}):
-                instruction.build_description(prompt=item["prompt"])
-            constraints.append(any(v.strip() and instruction.check_following(v)
-                                   for v in (variants if loose else [answer])))
-        scores.append(all(constraints))
+    py_state = random.getstate()
+    try:
+        for loose in (False, True):
+            random.seed(0)
+            constraints = []
+            for name, params in copy.deepcopy(item["target"]):
+                instruction = INSTRUCTION_DICT[name](name)
+                instruction.build_description(**{k: v for k, v in params.items() if v is not None})
+                if "prompt" in (instruction.get_instruction_args() or {}):
+                    instruction.build_description(prompt=item["prompt"])
+                constraints.append(any(v.strip() and instruction.check_following(v)
+                                       for v in (variants if loose else [answer])))
+            scores.append(all(constraints))
+    finally:
+        random.setstate(py_state)
     return {"strict": scores[0], "loose": scores[1], "status": "pass" if scores[1] else "wrong"}
 
 
@@ -183,9 +209,15 @@ def cad_grade(item, response):
     expected = float(item["target"])
     a, b = abs(pred), abs(expected)
     ratio = round(min(a, b) / max(a, b), 4) if b else float(a < 1e-6)
-    # The release rounds numeric keys to at most four places. Keep the sign
-    # for our local binary metric and the upstream magnitude ratio separately.
-    correct = abs(pred - expected) <= 0.000050000001 if b else a < 1e-6
+    # The release rounds numeric keys to at most four places. Require matching sign on nonzero targets
+    # and bound small-target tolerance so passing rows never violate the 0.99 ratio check unexpectedly.
+    if b == 0:
+        correct = a < 1e-6
+    elif b < 0.01:
+        tol = min(0.000050000001, 0.01 * b)
+        correct = (pred * expected >= 0) and (abs(pred - expected) <= tol)
+    else:
+        correct = (pred * expected >= 0) and (abs(pred - expected) <= 0.000050000001)
     return {"ratio": ratio, "status": "pass" if correct else "wrong"}
 
 

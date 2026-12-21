@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -98,6 +99,14 @@ def main() -> int:
         ap.error("--out (or --out-dir) is required")
     if len(stage_ids) > 1 and args.out:
         ap.error("Use --out-dir instead of --out when running multiple suites")
+    if len(stage_ids) > 1 and not args.out_dir:
+        ap.error("--out-dir is required when running multiple suites")
+    if args.concurrency < 1 or args.timeout < 1:
+        ap.error("--concurrency and --timeout must be >= 1")
+    if args.max_tokens is not None and args.max_tokens < 1:
+        ap.error("--max-tokens must be >= 1")
+    if not math.isfinite(args.temperature) or not (0.0 <= args.temperature <= 2.0):
+        ap.error("--temperature must be finite and in [0.0, 2.0]")
     if bool(args.judge_url) != bool(args.judge_model) and (args.judge_provider in ("", "local", "openai-compat")):
         ap.error("Both --judge-url and --judge-model are required when configuring a local/openai-compat judge")
     if args.judge_url and not args.judge_model:
@@ -176,13 +185,14 @@ def main() -> int:
                 )
             )
 
+        eff_timeout = max(int(args.timeout), 300) if "aa_lcr" in stage_ids else int(args.timeout)
         client = stack.enter_context(
             OpenAICompatClient(
                 base_url,
                 args.model,
                 api_key=api_key,
                 provider=args.provider,
-                timeout_s=float(args.timeout),
+                timeout_s=float(eff_timeout),
                 effort=args.effort,
                 temperature=args.temperature,
                 max_tokens=int(args.max_tokens) if args.max_tokens is not None else 2048,
@@ -225,6 +235,18 @@ def main() -> int:
                 result["model"] = args.model
                 result["provider"] = args.provider
                 result["transport"] = tgt["transport"]
+                result["effort"] = args.effort
+                result["config"] = {
+                    "effort": args.effort,
+                    "temperature": args.temperature,
+                    "max_tokens": args.max_tokens,
+                    "explicit_max_tokens": args.max_tokens is not None,
+                    "fast": bool(args.fast),
+                    "concurrency": eff_concurrency,
+                    "timeout_s": eff_timeout,
+                    "judge_provider": (args.judge_provider or ("openai-compat" if args.judge_url else "local")) if args.judge_model else "",
+                    "judge_model": args.judge_model,
+                }
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.stem}_", suffix=".tmp")
                 try:

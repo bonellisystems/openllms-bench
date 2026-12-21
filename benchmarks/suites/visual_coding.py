@@ -33,15 +33,16 @@ VOXEL_WORLD_TASKS: list[dict[str, Any]] = [
 ]
 
 _STUB_COMMENT_RE = re.compile(
-    r"//[^\n]*\b(?:TODO|FIXME|PLACEHOLDER)\b|<!--[^>]*\b(?:TODO|FIXME|PLACEHOLDER)\b",
+    r"(?<!:)//[^\n]*\b(?:TODO|FIXME|PLACEHOLDER)\b|/\*[\s\S]*?\b(?:TODO|FIXME|PLACEHOLDER)\b[\s\S]*?\*/|<!--[^>]*\b(?:TODO|FIXME|PLACEHOLDER)\b",
     re.IGNORECASE,
 )
 _THREE_IMPORT_RE = re.compile(
-    r"(?:three(?:\.min|\.module)?\.js|from\s+['\"]three['\"]|\"three\"\s*:)",
+    r"(?:three(?:\.min|\.module)?\.js|from\s+['\"](?:three|https?://esm\.sh/three[^'\"]*)['\"]|\"three\"\s*:)",
     re.IGNORECASE,
 )
 _LEGACY_THREE_R150_RE = re.compile(r"three@0\.1[5-9]\d(?:\.\d+)?/examples/js/", re.IGNORECASE)
 _INLINE_SCRIPT_RE = re.compile(r"<script(?P<attrs>[^>]*)>(?P<body>.*?)</script>", re.IGNORECASE | re.DOTALL)
+_JS_COMMENT_RE = re.compile(r"(?<!:)//[^\n]*|/\*[\s\S]*?\*/")
 _REQUIRED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Scene", re.compile(r"\bScene\b")),
     ("Camera", re.compile(r"\b(?:Perspective|Orthographic)Camera\b")),
@@ -55,22 +56,30 @@ _REQUIRED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_JS_MIME_TYPES = {
+    "text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript", "module",
+}
 
 
-def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str]:
+def _extract_script_type(attrs: str) -> str:
+    m = re.search(r"\btype\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))", attrs, re.I)
+    if not m:
+        return ""
+    return (m.group(1) or m.group(2) or m.group(3) or "").strip().lower().split(";", 1)[0].strip()
+
+
+def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str, bool]:
+    """Return (ok, reason, is_infra_error)."""
     node_bin = shutil.which("node")
     if not node_bin:
-        return False, "node_missing"
+        return False, "node_missing", True
     checked = 0
     for idx, (attrs, body) in enumerate(scripts):
         if not body.strip():
             continue
         checked += 1
-        is_module = bool(
-            re.search(r"type\s*=\s*['\"]module['\"]", attrs, re.I)
-            or re.search(r"^\s*import\s+", body, re.M)
-        )
-        suffix = ".mjs" if is_module else ".js"
+        stype = _extract_script_type(attrs)
+        suffix = ".mjs" if stype == "module" else ".js"
         with tempfile.NamedTemporaryFile("w", suffix=suffix, encoding="utf-8", delete=False) as tf:
             tf.write(body)
             tmp_path = Path(tf.name)
@@ -79,53 +88,62 @@ def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str]:
                 [node_bin, "--check", str(tmp_path)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5.0,
                 check=False,
             )
             if proc.returncode != 0:
                 msg = (proc.stderr or proc.stdout or "syntax error").strip().splitlines()
-                return False, f"js_syntax_error script#{idx}: {(msg[0] if msg else 'error')[:160]}"
+                first = (msg[0] if msg else "error").replace(str(tmp_path), f"<script#{idx}>")
+                return False, f"js_syntax_error script#{idx}: {first[:160]}", False
         except subprocess.TimeoutExpired:
-            return False, f"js_syntax_timeout script#{idx}"
+            return False, f"js_syntax_timeout script#{idx}", True
         finally:
             tmp_path.unlink(missing_ok=True)
     if checked == 0:
-        return False, "empty_inline_script"
-    return True, ""
+        return False, "empty_inline_script", False
+    return True, "", False
 
 
 def _check_voxel_world(text: str) -> tuple[bool, str]:
-    """Deterministically verify single-file Three.js voxel HTML (comments stripped, executable script checked)."""
+    ok, reason, _ = _check_voxel_world_detailed(text)
+    return ok, reason
+
+
+def _check_voxel_world_detailed(text: str) -> tuple[bool, str, bool]:
+    """Deterministically verify single-file Three.js voxel HTML (comments stripped, executable JS checked)."""
     html_doc = extract_html_document(text)
     low = html_doc.casefold()
     if len(html_doc) < 500 or "<html" not in low or "</html>" not in low:
-        return False, "incomplete_html"
-    if _STUB_COMMENT_RE.search(html_doc):
-        return False, "stub_comment"
+        return False, "incomplete_html", False
     # Strip HTML comments so commented-out code cannot satisfy structural checks.
     no_comments = _HTML_COMMENT_RE.sub("", html_doc)
+    if _STUB_COMMENT_RE.search(html_doc):
+        return False, "stub_comment", False
     if not _THREE_IMPORT_RE.search(no_comments):
-        return False, "missing_three_import"
+        return False, "missing_three_import", False
     if _LEGACY_THREE_R150_RE.search(no_comments):
-        return False, "legacy_three_r150_path"
+        return False, "legacy_three_r150_path", False
 
     inline_scripts: list[tuple[str, str]] = []
     for m in _INLINE_SCRIPT_RE.finditer(no_comments):
         attrs = m.group("attrs") or ""
         if re.search(r"\bsrc\s*=", attrs, re.I):
             continue
-        if re.search(r"type\s*=\s*['\"]importmap['\"]", attrs, re.I):
+        stype = _extract_script_type(attrs)
+        if stype and stype not in _JS_MIME_TYPES:
             continue
         body = m.group("body") or ""
         if body.strip():
             inline_scripts.append((attrs, body))
     if not inline_scripts:
-        return False, "missing_inline_script"
-    # Check required Three.js patterns strictly inside executable inline script bodies.
-    exec_js = "\n".join(body for _, body in inline_scripts)
+        return False, "missing_inline_script", False
+    # Strip JS comments before checking required Three.js patterns inside executable JS bodies.
+    exec_js = _JS_COMMENT_RE.sub("", "\n".join(body for _, body in inline_scripts))
     for label, pat in _REQUIRED_PATTERNS:
         if not pat.search(exec_js):
-            return False, f"missing_{label.lower()}"
+            return False, f"missing_{label.lower()}", False
     return _check_js_syntax(inline_scripts)
 
 
@@ -150,7 +168,11 @@ def run_voxel_worlds_re(
 ) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["voxel_worlds_re"]
     selected = VOXEL_WORLD_TASKS[: (meta["fast_n"] if fast else len(VOXEL_WORLD_TASKS))]
-    stage_vis_dir = (Path(visuals_dir) / "voxel_worlds_re") if visuals_dir is not None else None
+    if visuals_dir is not None:
+        vp = Path(visuals_dir)
+        stage_vis_dir = vp if vp.name == "voxel_worlds_re" else (vp / "voxel_worlds_re")
+    else:
+        stage_vis_dir = None
     t0 = time.perf_counter()
     passed = errors = leaks = 0
 
@@ -161,12 +183,12 @@ def run_voxel_worlds_re(
                 max_tokens=client.effective_max_tokens(4096),
             )
             html_doc = extract_html_document(rep["content"])
-            ok, reason = _check_voxel_world(html_doc)
+            ok, reason, is_infra = _check_voxel_world_detailed(html_doc)
             row: dict[str, Any] = {
                 "id": t["id"],
                 "title": t["title"],
                 "theme": t["theme"],
-                "status": "pass" if ok else "wrong",
+                "status": "pass" if ok else ("error" if is_infra else "wrong"),
                 "completion_tokens": rep["completion_tokens"],
                 "leaks": rep["leaks"],
             }

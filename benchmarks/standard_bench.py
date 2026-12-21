@@ -307,6 +307,16 @@ def sign_test_two_sided(a_wins, b_wins):
     if n == 0:
         return 1.0
     k = min(a_wins, b_wins)
+    if n > 500:
+        log_n_fact = math.lgamma(n + 1)
+        log_denom = n * math.log(2.0)
+        log_terms = [
+            log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) - log_denom
+            for i in range(k + 1)
+        ]
+        m = max(log_terms)
+        tail = math.exp(m) * sum(math.exp(lt - m) for lt in log_terms)
+        return min(1.0, 2.0 * tail)
     tail = sum(math.comb(n, i) for i in range(k + 1)) / (2 ** n)
     return min(1.0, 2.0 * tail)
 
@@ -383,18 +393,22 @@ def stream_chat(
     tool_calls = {}
     lp_items = []
     finish_reason = None
+    served_model = None
     usage = {}
     in_think_tag = False
     think_tag_buf = ""
-    think_decided = not bool(thinking)
+    think_decided = False
     think_probe = ""
 
     saw_sse = False
     non_sse_lines = []
+    deadline = t0 + max(float(timeout), 0.1)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             http_status = resp.status
             for raw in resp:
+                if time.perf_counter() > deadline:
+                    raise TimeoutError(f"stream exceeded {timeout}s deadline")
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
                     if not saw_sse and line and len(non_sse_lines) < 16:
@@ -402,14 +416,18 @@ def stream_chat(
                     continue
                 saw_sse = True
                 payload = line[5:].strip()
-                if not payload or payload == "[DONE]":
+                if not payload:
                     continue
+                if payload == "[DONE]":
+                    break
                 try:
                     obj = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
                 if not isinstance(obj, dict):
                     continue
+                if isinstance(obj.get("model"), str) and obj["model"].strip():
+                    served_model = obj["model"].strip()
                 if obj.get("error") is not None:
                     return {
                         "ok": False,
@@ -417,7 +435,7 @@ def stream_chat(
                         "error": str(obj["error"])[:400],
                         "wall_s": time.perf_counter() - t0,
                     }
-                if obj.get("usage"):
+                if isinstance(obj.get("usage"), dict) and obj["usage"]:
                     usage = obj["usage"]
                 choices = obj.get("choices") or []
                 if not choices:
@@ -448,29 +466,45 @@ def stream_chat(
                     if first_ans_t is None:
                         first_ans_t = now
                     for tc in tc_list:
+                        if not isinstance(tc, dict):
+                            continue
                         raw_idx = tc.get("index")
-                        idx = int(raw_idx) if type(raw_idx) is int and raw_idx >= 0 else 0
+                        if type(raw_idx) is int and raw_idx >= 0:
+                            idx = raw_idx
+                        else:
+                            idx = max(tool_calls.keys(), default=-1) + 1
                         slot = tool_calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
                         if tc.get("id"):
                             slot["id"] = tc["id"]
                         fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["function"]["arguments"] += fn["arguments"]
+                        if isinstance(fn, dict):
+                            if fn.get("name"):
+                                slot["function"]["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                slot["function"]["arguments"] += fn["arguments"]
                 if c_txt:
-                    # Handle inline <think>...</think> even when split across SSE chunks or leading whitespace.
+                    # Handle inline <think>...</think> and prompt-prefilled bare </think> in BOTH ON/OFF modes.
                     if not think_decided and not reasoning_parts and not content_parts:
                         think_probe += c_txt
                         stripped = think_probe.lstrip()
                         if not stripped:
+                            continue
+                        if "</think>" in stripped and not stripped.startswith("<think>"):
+                            pre, post = stripped.split("</think>", 1)
+                            reasoning_parts.append(pre)
+                            think_decided = True
+                            think_probe = ""
+                            if post.strip():
+                                if first_ans_t is None:
+                                    first_ans_t = now
+                                content_parts.append(post)
                             continue
                         if stripped.startswith("<think>"):
                             in_think_tag = True
                             think_decided = True
                             c_txt = stripped
                             think_probe = ""
-                        elif "<think>".startswith(stripped):
+                        elif "<think>".startswith(stripped) or len(stripped) < 16:
                             continue
                         else:
                             think_decided = True
@@ -489,9 +523,19 @@ def stream_chat(
                                     first_ans_t = now
                                 content_parts.append(post)
                     else:
-                        if first_ans_t is None and c_txt:
-                            first_ans_t = now
-                        content_parts.append(c_txt)
+                        if "</think>" in c_txt and not reasoning_parts:
+                            pre, post = c_txt.split("</think>", 1)
+                            reasoning_parts.append("".join(content_parts) + pre)
+                            content_parts.clear()
+                            if post.strip():
+                                first_ans_t = now
+                                content_parts.append(post)
+                            else:
+                                first_ans_t = None
+                        else:
+                            if first_ans_t is None and c_txt:
+                                first_ans_t = now
+                            content_parts.append(c_txt)
         t_end = time.perf_counter()
     except urllib.error.HTTPError as e:
         err_body = ""
@@ -509,21 +553,34 @@ def stream_chat(
         return {"ok": False, "http_status": None, "error": str(e)[:400], "wall_s": time.perf_counter() - t0}
 
     if think_probe:
-        if first_ans_t is None and last_tok_t is not None:
-            first_ans_t = last_tok_t
-        content_parts.append(think_probe)
+        if "</think>" in think_probe:
+            pre, post = think_probe.split("</think>", 1)
+            reasoning_parts.append(pre.replace("<think>", "", 1))
+            if post.strip():
+                if first_ans_t is None and last_tok_t is not None:
+                    first_ans_t = last_tok_t
+                content_parts.append(post)
+        else:
+            if first_ans_t is None and last_tok_t is not None:
+                first_ans_t = last_tok_t
+            content_parts.append(think_probe)
     if in_think_tag and think_tag_buf:
         reasoning_parts.append(think_tag_buf.replace("<think>", "", 1))
 
     reasoning_text = "".join(reasoning_parts)
     content_text = "".join(content_parts)
     ordered_tc = [tool_calls[k] for k in sorted(tool_calls)]
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
-    ptd = usage.get("prompt_tokens_details") or {}
-    cached_tokens = int(ptd.get("cached_tokens") or 0)
-    ctd = usage.get("completion_tokens_details") or {}
-    reasoning_tokens = ctd.get("reasoning_tokens")
+    try:
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        ptd = usage.get("prompt_tokens_details")
+        cached_tokens = int((ptd.get("cached_tokens") if isinstance(ptd, dict) else 0) or 0)
+        ctd = usage.get("completion_tokens_details")
+        rt_raw = ctd.get("reasoning_tokens") if isinstance(ctd, dict) else None
+        reasoning_tokens = int(rt_raw) if (rt_raw is not None and not isinstance(rt_raw, bool)) else None
+    except (TypeError, ValueError):
+        prompt_tokens = completion_tokens = cached_tokens = 0
+        reasoning_tokens = None
 
     if completion_tokens == 0:
         completion_tokens = max(len(chunk_times), 1 if (content_text or reasoning_text or ordered_tc) else 0)
@@ -533,8 +590,8 @@ def stream_chat(
         for tc in ordered_tc
     )
     ans_chars = len(content_text) + tc_chars
-    # Estimate reasoning vs answer tokens when server doesn't report completion_tokens_details
-    if reasoning_tokens is None:
+    # Estimate reasoning vs answer tokens when server omits completion_tokens_details or reports 0 with reasoning text.
+    if reasoning_tokens is None or (reasoning_tokens == 0 and reasoning_text):
         if reasoning_text and ans_chars:
             r_share = len(reasoning_text) / max(len(reasoning_text) + ans_chars, 1)
             reasoning_tokens = int(round(completion_tokens * r_share))
@@ -574,12 +631,15 @@ def stream_chat(
         else:
             err_msg = f"non-SSE response: {raw_body}"
         return {"ok": False, "http_status": http_status, "error": err_msg[:400], "wall_s": wall_s}
+    if saw_sse and not finish_reason and not (content_text or reasoning_text or ordered_tc):
+        return {"ok": False, "http_status": http_status, "error": "truncated SSE stream without finish_reason or content", "wall_s": wall_s}
     if completion_tokens == 0 and not ordered_tc:
         return {"ok": False, "http_status": http_status, "error": "empty completion / context limit", "wall_s": wall_s}
 
     return {
         "ok": True,
         "http_status": http_status,
+        "served_model": served_model,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "cache_hit_rate": round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0,
@@ -740,6 +800,7 @@ def run_concurrency_sweep(args, thinking, sampling):
     max_toks = args.conc_tokens_on if thinking else args.conc_tokens_off
     results = []
     oom_or_limit = None
+    auth_or_rate_limit = None
 
     for n in levels:
         nonce = f"c{n}_{'on' if thinking else 'off'}_{int(time.time())}"
@@ -835,7 +896,9 @@ def run_concurrency_sweep(args, thinking, sampling):
         )
 
         if len(fail) > 0:
-            oom_or_limit = {
+            fail_statuses = {r.get("http_status") for r in fail}
+            is_auth_or_rl = bool(fail_statuses) and fail_statuses.issubset({401, 403, 429})
+            event_info = {
                 "kind": "concurrency",
                 "streams": n,
                 "thinking": thinking,
@@ -843,6 +906,10 @@ def run_concurrency_sweep(args, thinking, sampling):
                 "errors": rec["errors"],
                 "memory": mem,
             }
+            if is_auth_or_rl:
+                auth_or_rate_limit = event_info
+            else:
+                oom_or_limit = event_info
             break
         if args.stop_on_degrade and n >= 16 and per_stream_wall < 15.0:
             break
@@ -860,7 +927,7 @@ def run_concurrency_sweep(args, thinking, sampling):
             "ttft_p95_ms": top["ttft"]["p95_ms"],
         }
 
-    return {"levels": results, "goodput_slo_ttft2s_ps15": best_goodput, "oom_or_limit": oom_or_limit}
+    return {"levels": results, "goodput_slo_ttft2s_ps15": best_goodput, "oom_or_limit": oom_or_limit, "auth_or_rate_limit": auth_or_rate_limit}
 
 
 def run_depth_sweep(args, thinking, sampling):
@@ -868,6 +935,7 @@ def run_depth_sweep(args, thinking, sampling):
     depths = [int(x) for x in raw_depths.split(",") if x.strip()]
     results = []
     oom_threshold = None
+    auth_or_rate_limit = None
 
     for d in depths:
         if args.max_context and d > args.max_context - 512:
@@ -894,7 +962,11 @@ def run_depth_sweep(args, thinking, sampling):
         mem_cold = mm.summary()
 
         if not r_cold.get("ok"):
-            oom_threshold = {"depth_requested": d, "error": r_cold.get("error"), "memory": mem_cold}
+            ev_info = {"depth_requested": d, "error": r_cold.get("error"), "memory": mem_cold}
+            if r_cold.get("http_status") in (401, 403, 429):
+                auth_or_rate_limit = ev_info
+            else:
+                oom_threshold = ev_info
             print(f"[depth {'ON ' if thinking else 'OFF'} d={d}] FAILED: {r_cold.get('error')}", flush=True)
             results.append({"depth_requested": d, "ok": False, "error": r_cold.get("error"), "memory": mem_cold})
             break
@@ -957,7 +1029,7 @@ def run_depth_sweep(args, thinking, sampling):
             flush=True,
         )
 
-    return {"depths": results, "oom_or_limit": oom_threshold}
+    return {"depths": results, "oom_or_limit": oom_threshold, "auth_or_rate_limit": auth_or_rate_limit}
 
 
 # ---------------------------------------------------------------------------
@@ -968,7 +1040,7 @@ def load_mmlu_subset(n):
     p4k = DATA / "mmlu-pro-shuffled-4000.json"
     if not p4k.exists():
         return []
-    rows = json.loads(p4k.read_text())[:n]
+    rows = json.loads(p4k.read_text(encoding="utf-8"))[:n]
     return rows
 
 
@@ -988,11 +1060,20 @@ def mmlu_grade(r, text):
         text,
         re.M,
     )
-    got = m[-1] if m else None
+    if m:
+        got = m[-1]
+    else:
+        mb = re.findall(r"\\boxed\{\s*(?:\\text\{)?([A-J])\}?\s*\}", text)
+        got = mb[-1] if mb else None
     return got == r["answer"], got, r["answer"]
 
 
 def run_thinking_overhead(args, modes, sampling):
+    if not _SEND_TEMPLATE_KWARGS and (True in modes and False in modes):
+        print(
+            "[think-overhead] WARNING: --no-template-kwargs is set; Thinking ON vs OFF cannot toggle chat_template_kwargs.",
+            file=sys.stderr,
+        )
     solo_prompts = [
         "A store sells apples for $1.20 each or 5 for $5.00. What is the minimum cost to buy 23 apples? End with 'Answer: $<amount>'.",
         "Write a Python function `longest_increasing_subseq(nums)` that returns the length of the strictly longest increasing subsequence in O(n log n) time.",
@@ -1081,31 +1162,37 @@ def run_thinking_overhead(args, modes, sampling):
             with ThreadPoolExecutor(max_workers=conc) as ex:
                 out = list(ex.map(ask, items))
             wall = time.perf_counter() - t0
-            correct = sum(1 for x in out if x["correct"])
-            cut = sum(1 for x in out if x["finish"] == "length")
-            error_count = sum(1 for x in out if not x["ok_req"])
-            mean_think = sum(x["reasoning_tokens"] for x in out) / len(out)
-            mean_ans = sum(x["answer_tokens"] for x in out) / len(out)
-            mean_wall = sum(x["wall_s"] or 0.0 for x in out) / len(out)
-            ttfats = [x["ttfat_s"] for x in out if x["ttfat_s"] is not None]
-            ttfts = [x["ttft_s"] for x in out if x["ttft_s"] is not None]
+            ok_out = [x for x in out if x["ok_req"]]
+            error_count = len(out) - len(ok_out)
+            correct = sum(1 for x in ok_out if x["correct"])
+            cut = sum(1 for x in ok_out if x["finish"] == "length")
+            mean_think = (sum(x["reasoning_tokens"] for x in ok_out) / len(ok_out)) if ok_out else None
+            mean_ans = (sum(x["answer_tokens"] for x in ok_out) / len(ok_out)) if ok_out else None
+            mean_wall = (sum(x["wall_s"] or 0.0 for x in ok_out) / len(ok_out)) if ok_out else None
+            ttfats = [x["ttfat_s"] for x in ok_out if x["ttfat_s"] is not None]
+            ttfts = [x["ttft_s"] for x in ok_out if x["ttft_s"] is not None]
+            acc_pct = round(100.0 * correct / len(ok_out), 2) if ok_out else None
             mmlu_res[key] = {
-                "n": len(out),
+                "n": len(ok_out),
+                "attempted": len(out),
                 "correct": correct,
                 "error_count": error_count,
-                "accuracy_pct": round(100.0 * correct / len(out), 2),
+                "accuracy_pct": acc_pct,
                 "cut_at_cap": cut,
                 "wall_total_s": round(wall, 2),
-                "mean_wall_per_q_s": round(mean_wall, 3),
+                "mean_wall_per_q_s": round(mean_wall, 3) if mean_wall is not None else None,
                 "mean_ttft_s": round(sum(ttfts) / len(ttfts), 4) if ttfts else None,
                 "mean_ttfat_s": round(sum(ttfats) / len(ttfats), 4) if ttfats else None,
-                "mean_thinking_tokens": round(mean_think, 1),
-                "mean_answer_tokens": round(mean_ans, 1),
-                "per_id": {str(x["id"]): x["correct"] for x in out},
+                "mean_thinking_tokens": round(mean_think, 1) if mean_think is not None else None,
+                "mean_answer_tokens": round(mean_ans, 1) if mean_ans is not None else None,
+                "per_id": {str(x["id"]): x["correct"] for x in ok_out},
             }
+            acc_s = f"{acc_pct:.2f}%" if acc_pct is not None else "n/a"
+            think_s = f"{mean_think:.0f}" if mean_think is not None else "n/a"
+            ans_s = f"{mean_ans:.0f}" if mean_ans is not None else "n/a"
             print(
-                f"[think-mmlu {'ON ' if mode_on else 'OFF'} n={len(out)}] acc={mmlu_res[key]['accuracy_pct']:.2f}% "
-                f"({correct}/{len(out)}, cut={cut}) think_tok={mean_think:.0f} ans_tok={mean_ans:.0f} "
+                f"[think-mmlu {'ON ' if mode_on else 'OFF'} n={len(ok_out)}/{len(out)}] acc={acc_s} "
+                f"({correct}/{len(ok_out)}, err={error_count}, cut={cut}) think_tok={think_s} ans_tok={ans_s} "
                 f"wall={wall:.1f}s",
                 flush=True,
             )
@@ -1140,6 +1227,10 @@ def grade_ruler_multi_needle(txt_mn, needles):
     """Verify each needle key maps to its own passkey (rejects swapped key-value mappings)."""
     parsed = extract_json(txt_mn or "")
     if isinstance(parsed, dict):
+        if not any(k in parsed for k, _ in needles) and len(parsed) == 1:
+            inner = next(iter(parsed.values()))
+            if isinstance(inner, dict):
+                parsed = inner
         hits = sum(
             1 for k, v in needles
             if str(parsed.get(k, "")).strip() == str(v)
@@ -1244,41 +1335,46 @@ def run_ruler(args, sampling):
         )
         r_qa = stream_chat(args.url, args.model, [{"role": "user", "content": pr_qa}], 128, thinking=False, sampling=sampling, timeout=args.timeout)
         txt_qa = r_qa.get("content_text", "") if r_qa.get("ok") else ""
-        qa_ok = bool(r_qa.get("ok")) and bool(re.search(rf"\b{re.escape(city)}\b", txt_qa, re.I))
+        qa_match = bool(re.search(rf"\b{re.escape(city)}\b", txt_qa, re.I))
+        qa_negated = bool(re.search(rf"\b(?:not|never|isn't|aren't|neither|no\s+longer)\b[^.\n]{{0,20}}\b{re.escape(city)}\b", txt_qa, re.I))
+        qa_ok = bool(r_qa.get("ok")) and qa_match and not qa_negated
 
-        overall = round((mn_score + ag_score + (1.0 if qa_ok else 0.0)) / 3.0 * 100.0, 1)
+        all_ok = bool(r_mn.get("ok")) and bool(r_ag.get("ok")) and bool(r_qa.get("ok"))
+        overall = round((mn_score + ag_score + (1.0 if qa_ok else 0.0)) / 3.0 * 100.0, 1) if all_ok else None
         rec = {
             "depth": d,
             "prompt_tokens_mn": r_mn.get("prompt_tokens"),
             "multi_needle": {
                 "ok": bool(r_mn.get("ok")),
                 "error": r_mn.get("error"),
-                "hits": hits_mn,
+                "hits": hits_mn if r_mn.get("ok") else None,
                 "of": len(needles),
-                "pct": round(mn_score * 100.0, 1),
+                "pct": round(mn_score * 100.0, 1) if r_mn.get("ok") else None,
             },
             "aggregation": {
                 "ok": bool(r_ag.get("ok")),
                 "error": r_ag.get("error"),
-                "exact": ag_exact,
-                "within_1": ag_near,
+                "exact": ag_exact if r_ag.get("ok") else None,
+                "within_1": ag_near if r_ag.get("ok") else None,
                 "of": len(tags),
-                "pct": round(ag_score * 100.0, 1),
+                "pct": round(ag_score * 100.0, 1) if r_ag.get("ok") else None,
                 "parsed": parsed,
             },
             "multihop_qa": {
                 "ok": bool(r_qa.get("ok")),
                 "error": r_qa.get("error"),
-                "pass": qa_ok,
+                "pass": qa_ok if r_qa.get("ok") else None,
                 "expected": city,
                 "got": txt_qa.strip()[:120],
             },
             "overall_pct": overall,
         }
         results.append(rec)
+        mn_s = f"{mn_score*100:.0f}%" if r_mn.get("ok") else "ERR"
+        ov_s = f"{overall:.1f}%" if overall is not None else "ERR"
         print(
-            f"[RULER d={d:>7}] MN={hits_mn}/4 ({mn_score*100:.0f}%) AGG={ag_exact}/3 (near {ag_near}/3) "
-            f"QA={'PASS' if qa_ok else 'FAIL'} overall={overall:.1f}%",
+            f"[RULER d={d:>7}] MN={hits_mn}/4 ({mn_s}) AGG={ag_exact}/3 (near {ag_near}/3) "
+            f"QA={'PASS' if qa_ok else ('ERR' if not r_qa.get('ok') else 'FAIL')} overall={ov_s}",
             flush=True,
         )
     return results
@@ -1346,7 +1442,13 @@ def compare_logprob_sequences(base_rows, cand_rows):
     first_token_agree = 0
     n_passages = 0
     prefix_lengths = []
-    for b_row, c_row in zip(base_rows, cand_rows):
+    if all("idx" in r for r in base_rows) and all("idx" in r for r in cand_rows):
+        b_map = {r["idx"]: r for r in base_rows}
+        c_map = {r["idx"]: r for r in cand_rows}
+        pairs = [(b_map[k], c_map[k]) for k in sorted(set(b_map) & set(c_map))]
+    else:
+        pairs = list(zip(base_rows, cand_rows))
+    for b_row, c_row in pairs:
         b_lps = b_row.get("logprobs") or []
         c_lps = c_row.get("logprobs") or []
         if not b_lps or not c_lps:
@@ -1384,6 +1486,11 @@ def compare_logprob_sequences(base_rows, cand_rows):
 
 def run_ppl_kl(args, sampling):
     """Evaluate self-generation NLL & prefix-aligned top-k KL divergence via logprobs (if supported)."""
+    if args.save_logprobs and args.baseline_logprobs:
+        if Path(args.save_logprobs).resolve() == Path(args.baseline_logprobs).resolve():
+            raise ValueError("--save-logprobs and --baseline-logprobs must be distinct paths")
+    ppl_sampling = dict(sampling or {})
+    ppl_sampling["temperature"] = 0.0
     passages = [
         "Continue this technical explanation accurately: In modern GPU architectures, warp-level matrix multiply-accumulate instructions",
         "Complete this Python implementation cleanly:\n```python\ndef dijkstra(graph, start):\n",
@@ -1395,7 +1502,7 @@ def run_ppl_kl(args, sampling):
     for idx, pr in enumerate(passages):
         r = stream_chat(
             args.url, args.model, [{"role": "user", "content": pr}], 128,
-            thinking=False, sampling=sampling, logprobs=True, top_logprobs=5, timeout=args.timeout,
+            thinking=False, sampling=ppl_sampling, logprobs=True, top_logprobs=5, timeout=args.timeout,
         )
         lps = r.get("logprobs") or []
         if lps:
@@ -1435,10 +1542,10 @@ def run_ppl_kl(args, sampling):
 
     if args.save_logprobs:
         Path(args.save_logprobs).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.save_logprobs).write_text(json.dumps({"model": args.model, "label": args.label, "rows": rows}))
+        Path(args.save_logprobs).write_text(json.dumps({"model": args.model, "label": args.label, "rows": rows}, allow_nan=False), encoding="utf-8")
 
     if supported and args.baseline_logprobs and Path(args.baseline_logprobs).exists():
-        base = json.loads(Path(args.baseline_logprobs).read_text())
+        base = json.loads(Path(args.baseline_logprobs).read_text(encoding="utf-8"))
         cmp = compare_logprob_sequences(base.get("rows", []), rows)
         out.update(cmp)
 
@@ -1516,15 +1623,19 @@ def validate_schema_3(obj):
     return isinstance(obj.get("currency"), str) and bool(re.fullmatch(r"[A-Z]{3}", obj["currency"], re.ASCII))
 
 
+def _reject_non_finite_const(val):
+    raise ValueError(f"Non-finite JSON constant: {val}")
+
+
 def extract_json(text):
     text = (text or "").strip()
     m = re.search(r"```(?:json)?[ \t]*\r?\n(.*?)```", text, re.S | re.I)
     if m:
         text = m.group(1).strip()
     try:
-        return json.loads(text)
+        return json.loads(text, parse_constant=_reject_non_finite_const)
     except Exception:
-        decoder = json.JSONDecoder()
+        decoder = json.JSONDecoder(parse_constant=_reject_non_finite_const)
         pos = text.find("{")
         while pos != -1:
             try:
@@ -1699,7 +1810,7 @@ def eval_python_sandbox(code_text, test_snippet, sandbox_mode="auto"):
     ]
     untagged_blocks = [blk for lang, blk in blocks if not lang]
     cand_blocks = py_blocks or untagged_blocks
-    code = max(cand_blocks, key=len) if cand_blocks else code_text
+    code = cand_blocks[-1] if cand_blocks else code_text
     safe_env = {
         k: v for k, v in os.environ.items()
         if k in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "LANG", "LC_ALL")
@@ -1710,32 +1821,61 @@ def eval_python_sandbox(code_text, test_snippet, sandbox_mode="auto"):
             docker_env[dk] = os.environ[dk]
     d = os.path.realpath(tempfile.mkdtemp(prefix="stdbench-"))
     cname = None
+    sentinel_tok = uuid.uuid4().hex
+    sentinel_line = f"__OPENLLMS_PASS_{sentinel_tok}__"
+    harness_src = (
+        "import importlib.util, os, sys\n"
+        "here = os.path.dirname(os.path.abspath(__file__))\n"
+        "tok = sys.argv[1]\n"
+        "spec = importlib.util.spec_from_file_location('submission_mod', os.path.join(here, 'sol.py'))\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "try:\n"
+        "    spec.loader.exec_module(mod)\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "ns = {k: v for k, v in vars(mod).items() if not k.startswith('__')}\n"
+        "with open(os.path.join(here, '_tests.py'), 'r', encoding='utf-8') as _tf:\n"
+        "    exec(compile(_tf.read(), '_tests.py', 'exec'), ns)\n"
+        "print(f'__OPENLLMS_PASS_{tok}__', flush=True)\n"
+    )
 
-    def _run_local(path):
-        p = subprocess.run([sys.executable, "-I", path], cwd=d, env=safe_env, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
-        return p.returncode == 0, (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1][:120]
+    def _check_proc(p):
+        out_txt = (p.stdout or b"").decode(errors="replace")
+        err_lines = (p.stderr or b"").decode(errors="replace").strip().splitlines()
+        ok = p.returncode == 0 and sentinel_line in out_txt
+        note = "" if ok else ((err_lines[-1][:120] if err_lines else "missing completion sentinel"))
+        return ok, note
+
+    def _run_local(hpath):
+        p = subprocess.run([sys.executable, "-I", "-X", "utf8", hpath, sentinel_tok], cwd=d, env=safe_env, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+        return _check_proc(p)
 
     try:
-        path = os.path.join(d, "sol.py")
-        Path(path).write_text(code + "\n\n" + test_snippet + "\n", encoding="utf-8")
+        sol_path = os.path.join(d, "sol.py")
+        tests_path = os.path.join(d, "_tests.py")
+        harness_path = os.path.join(d, "_harness.py")
+        Path(sol_path).write_text(code + "\n", encoding="utf-8")
+        Path(tests_path).write_text(test_snippet + "\n", encoding="utf-8")
+        Path(harness_path).write_text(harness_src, encoding="utf-8")
         if sandbox_mode == "local":
-            return _run_local(path)
+            return _run_local(harness_path)
         if sandbox_mode == "auto" and sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec"):
-            cmd = ["/usr/bin/sandbox-exec", "-p", SANDBOX_PROFILE.format(dir=d), sys.executable, "-I", path]
+            cmd = ["/usr/bin/sandbox-exec", "-p", SANDBOX_PROFILE.format(dir=d), sys.executable, "-I", "-X", "utf8", harness_path, sentinel_tok]
             p = subprocess.run(cmd, cwd=d, env=safe_env, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
-            return p.returncode == 0, (p.stderr.decode(errors="replace").strip().splitlines() or [""])[-1][:120]
+            return _check_proc(p)
         if shutil.which("docker"):
             cname = f"stdbench-{uuid.uuid4().hex}"
+            mount_src = Path(d).as_posix() if os.name == "nt" else d
             docker_cmd = [
                 "docker", "run", "--name", cname, "--rm", "--network=none", "--read-only",
                 "--cap-drop=ALL", "--pids-limit=64", "--memory=512m",
-                "-v", f"{d}:/work:ro", "-w", "/work",
-                "python:3.12-slim", "python", "-I", "/work/sol.py",
+                "-v", f"{mount_src}:/work:ro", "-w", "/work",
+                "python:3.12-slim", "python", "-I", "-X", "utf8", "/work/_harness.py", sentinel_tok,
             ]
             p = subprocess.run(docker_cmd, env=docker_env, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
             stderr_lines = p.stderr.decode(errors="replace").strip().splitlines()
             low_err = "\n".join(stderr_lines).lower()
-            docker_unavail = p.returncode != 0 and any(
+            docker_unavail = p.returncode in (125, 126, 127) and any(
                 tok in low_err for tok in (
                     "cannot connect to the docker daemon",
                     "error during connect",
@@ -1746,11 +1886,11 @@ def eval_python_sandbox(code_text, test_snippet, sandbox_mode="auto"):
             )
             if docker_unavail:
                 if sandbox_mode == "auto":
-                    return _run_local(path)
+                    return _run_local(harness_path)
                 return False, f"sandbox_unavailable: {(stderr_lines or ['docker unavailable'])[-1][:90]}"
-            return p.returncode == 0, (stderr_lines or [""])[-1][:120]
+            return _check_proc(p)
         if sandbox_mode == "auto":
-            return _run_local(path)
+            return _run_local(harness_path)
         return False, "sandbox_unavailable: docker not found"
     except subprocess.TimeoutExpired:
         if cname:
@@ -1771,7 +1911,7 @@ def check_degeneration(text, *, allow_short=False):
     words = re.findall(r"\S+", text)
     n_words = len(words)
     if n_words < 100 and not allow_short:
-        return {"degenerate": True, "reason": "too_short", "words": n_words, "repeat16_ratio": 0.0, "max_consec_line": 0, "tail_200_repeats": 0, "max_sub64_repeats": 0}
+        return {"degenerate": True, "too_short": True, "reason": "too_short", "words": n_words, "repeat16_ratio": 0.0, "max_consec_line": 0, "tail_200_repeats": 0, "max_sub64_repeats": 0}
 
     # 16-word n-gram repeat fraction
     if n_words >= 16:
@@ -1781,30 +1921,30 @@ def check_degeneration(text, *, allow_short=False):
     else:
         rep16 = 0.0
 
-    # Max consecutive identical non-empty lines
+    # Max consecutive identical non-empty alphanumeric lines (ignore ====/----/**** banners)
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     max_consec = 1
     cur = 1
     for a, b in zip(lines, lines[1:]):
-        if a == b and len(a) >= 4:
+        if a == b and len(a) >= 4 and re.search(r"[A-Za-z0-9]", a):
             cur += 1
             max_consec = max(max_consec, cur)
         else:
             cur = 1
 
-    # Trailing cycle check: does the last 200 chars repeat 3+ times in the last 1200 chars?
-    tail = text[-1200:]
+    # Trailing cycle check over expanded 4000-char tail (catches P > 500 loops)
+    tail = text[-4000:]
     tail_chunk = text[-200:] if len(text) >= 200 else ""
     tail_reps = tail.count(tail_chunk) if tail_chunk.strip() else 0
 
-    # 64-char repeated substring check inside the last 1600 chars
-    sub_window = text[-1600:]
+    # 64-char repeated substring check inside the last 8000 chars
+    sub_window = text[-8000:]
     max_sub64 = 0
     if len(sub_window) >= 256:
         counts = {}
         for i in range(0, len(sub_window) - 63, 16):
             chunk = sub_window[i:i + 64]
-            if chunk.strip():
+            if chunk.strip() and re.search(r"[A-Za-z0-9]", chunk):
                 counts[chunk] = counts.get(chunk, 0) + 1
         if counts:
             max_sub64 = max(counts.values())
@@ -1812,6 +1952,7 @@ def check_degeneration(text, *, allow_short=False):
     degen = (rep16 > 0.35) or (max_consec >= 6) or (tail_reps >= 3) or (max_sub64 >= 4)
     out = {
         "degenerate": degen,
+        "too_short": n_words < 100,
         "words": n_words,
         "repeat16_ratio": round(rep16, 4),
         "max_consec_line": max_consec,
@@ -1872,7 +2013,7 @@ def run_spot_and_long_output(args, modes, sampling):
         for name, pr, gold in math_spots:
             r = stream_chat(args.url, args.model, [{"role": "user", "content": pr}], max_toks, thinking=mode_on, sampling=sampling, timeout=args.timeout)
             txt = r.get("content_text", "") if r.get("ok") else ""
-            m = re.findall(r"(?:\*\*Answer:\*\*|\*\*Answer\*\*:|Answer:)\s*(?:\*\*)?(-?\d+)", txt)
+            m = re.findall(r"(?:\*\*Answer:\*\*|\*\*Answer\*\*:|Answer:)\s*(?:\*\*)?(?<![\d.])(-?\d+)(?![\d.])", txt)
             got = m[-1] if m else None
             checks.append({"name": name, "kind": "reasoning", "pass": (got == gold), "got": got, "gold": gold})
         passed = sum(1 for c in checks if c["pass"])
@@ -1935,7 +2076,7 @@ def render_markdown(report):
     lines.append("")
     lines.append("## 1. Run Configuration")
     lines.append(f"- **Timestamp**: {cfg['timestamp']}")
-    lines.append(f"- **Device**: {hw.get('gpu_model')} ({hw.get('gpu_cores')}-core GPU, {hw.get('unified_memory_gib')} GiB unified memory, macOS {hw.get('macos_version')})")
+    lines.append(f"- **Device**: {hw.get('gpu_model')} ({hw.get('gpu_cores')}-core GPU, {hw.get('unified_memory_gib')} GiB unified memory, OS {hw.get('macos_version') or hw.get('os_version') or 'unknown'})")
     eg = cfg.get("engine_git") or {}
     lines.append(f"- **Engine**: `{cfg.get('engine_bin')}` (branch `{eg.get('branch', '?')}` @ `{eg.get('commit', '?')}`{' dirty' if eg.get('dirty') else ''})")
     mc = cfg.get("model_config") or {}
@@ -2099,7 +2240,12 @@ def aggregate_memory(report):
             for v in obj:
                 walk(v)
 
-    walk(report)
+    # Scope memory aggregation strictly to telemetry sections so RULER model JSON cannot pollute peaks.
+    if isinstance(report, dict) and any(k in report for k in ("section2_speed", "section3_thinking", "section5_quality")):
+        walk(report.get("section2_speed"))
+        walk(report.get("section3_thinking"))
+    else:
+        walk(report)
     return {
         "peak_gpu_in_use_gib": max(peaks_in) if peaks_in else None,
         "peak_gpu_alloc_gib": max(peaks_alloc) if peaks_alloc else None,
@@ -2198,7 +2344,7 @@ def main():
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     print(f"Wrote JSON report: {out_path}", flush=True)
 
     md_path = Path(args.md) if args.md else out_path.with_suffix(".md")

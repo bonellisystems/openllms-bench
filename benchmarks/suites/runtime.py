@@ -43,10 +43,10 @@ def detect_dsml_leak(text: str) -> int:
     return len(DSML_LEAK_RE.findall(text or ""))
 
 
-def _extract_last_boxed_only(text: str) -> str | None:
-    """Return the last balanced \\boxed{...} or unbraced \\boxed <num> without falling back to prose."""
+def _extract_last_boxed_pos(text: str) -> tuple[int, str] | None:
+    """Return (start_pos, value) for the last balanced \\boxed{...} or unbraced \\boxed <num>."""
     raw = str(text or "")
-    last_val: str | None = None
+    best_braced: tuple[int, str] | None = None
     for m in re.finditer(r"\\boxed\s*\{", raw):
         pos = m.end()
         depth = 1
@@ -64,13 +64,21 @@ def _extract_last_boxed_only(text: str) -> str | None:
                 out.append(ch)
             pos += 1
         if depth == 0:
-            last_val = "".join(out).strip()
-    if last_val is not None:
-        return last_val
-    unbraced = re.findall(r"\\boxed\s+([+-]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?:/\d+)?|\\[A-Za-z]+)", raw)
-    if unbraced:
-        return unbraced[-1].strip()
-    return None
+            best_braced = (m.start(), "".join(out).strip())
+    best_unbraced: tuple[int, str] | None = None
+    for mu in re.finditer(
+        r"\\boxed\s+([+-]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:/\d+)?|\\[A-Za-z]+)",
+        raw,
+    ):
+        best_unbraced = (mu.start(), mu.group(1).strip())
+    if best_braced and best_unbraced:
+        return best_braced if best_braced[0] >= best_unbraced[0] else best_unbraced
+    return best_braced or best_unbraced
+
+
+def _extract_last_boxed_only(text: str) -> str | None:
+    hit = _extract_last_boxed_pos(text)
+    return hit[1] if hit is not None else None
 
 
 def extract_boxed(text: str) -> str:
@@ -79,27 +87,108 @@ def extract_boxed(text: str) -> str:
     boxed = _extract_last_boxed_only(raw)
     if boxed is not None:
         return boxed
-    matches = re.findall(r"(?:final\s+answer|answer)\s*(?:is\s+|[:=]\s*)([^\n]+)", raw, re.IGNORECASE)
+    matches = re.findall(r"(?:final\s+answer|answer)\s*(?:is\s*:?\s*|[:=]\s*)([^\n]+)", raw, re.IGNORECASE)
     if matches:
-        return matches[-1].strip().rstrip(".")
+        cand = matches[-1].strip().rstrip(".")
+        cand = re.sub(r"^\*\*([^*]+)\*\*$", r"\1", cand).strip()
+        return cand
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    return lines[-1].strip().rstrip(".") if lines else ""
+    if not lines:
+        return ""
+    last = lines[-1].strip().rstrip(".")
+    return re.sub(r"^\*\*([^*]+)\*\*$", r"\1", last).strip()
 
 
-def _normalize_math(expr: str) -> str:
+def _balanced_group(s: str, start: int) -> tuple[str, int] | None:
+    if start >= len(s) or s[start] != "{":
+        return None
+    depth = 1
+    pos = start + 1
+    out: list[str] = []
+    while pos < len(s) and depth > 0:
+        ch = s[pos]
+        if ch == "{":
+            depth += 1
+            out.append(ch)
+        elif ch == "}":
+            depth -= 1
+            if depth > 0:
+                out.append(ch)
+        else:
+            out.append(ch)
+        pos += 1
+    return ("".join(out), pos) if depth == 0 else None
+
+
+def _replace_frac_commands(s: str) -> str:
+    out: list[str] = []
+    i = 0
+    pat = re.compile(r"\\(?:d|t)?frac")
+    while i < len(s):
+        m = pat.match(s, i)
+        if not m:
+            out.append(s[i])
+            i += 1
+            continue
+        j = m.end()
+        while j < len(s) and s[j].isspace():
+            j += 1
+        num_g = _balanced_group(s, j)
+        if num_g is not None:
+            num, j = num_g
+        elif j < len(s) and (s[j].isdigit() or s[j].isalpha()):
+            num, j = s[j], j + 1
+        else:
+            out.append(s[i])
+            i += 1
+            continue
+        while j < len(s) and s[j].isspace():
+            j += 1
+        den_g = _balanced_group(s, j)
+        if den_g is not None:
+            den, j = den_g
+        elif j < len(s) and (s[j].isdigit() or s[j].isalpha()):
+            den, j = s[j], j + 1
+        else:
+            out.append(s[i])
+            i += 1
+            continue
+        out.append(f"({_replace_frac_commands(num)})/({_replace_frac_commands(den)})")
+        i = j
+    return "".join(out)
+
+
+def _normalize_latex_wrappers(expr: str) -> str:
     s = str(expr or "").strip()
+    s = s.replace("\\$", "").replace("\\%", "%")
     s = s.replace("$", "").replace("\\left", "").replace("\\right", "")
-    s = s.replace("\\,", "").replace("\\!", "").replace("\\;", "").replace(" ", "")
+    s = s.replace("\\,", "").replace("\\!", "").replace("\\;", "").replace("\\:", "").replace("\\ ", "")
     s = s.replace("\u2212", "-").replace("\\cdot", "*").replace("\\times", "*")
     s = re.sub(r"\^\{?\\circ\}?|°", "", s)
     s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
-    for _ in range(3):
-        nxt = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
-        if nxt == s:
-            break
-        s = nxt
+    s = re.sub(r"\\sqrt\s*(\d)(?!\d|\{)", r"\\sqrt{\1}", s)
+    s = _replace_frac_commands(s)
+    # Strip spaces around operators/delimiters while preserving digit-digit spaces ("1 2" != "12").
+    s = re.sub(r"\s*([+\-*/=(),\[\]{}])\s*", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
     s = s.rstrip(".,;")
     return s
+
+
+def _normalize_math(expr: str) -> str:
+    return _normalize_latex_wrappers(expr)
+
+
+def _parens_balanced(s: str) -> bool:
+    depth = 0
+    for ch in s:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
 
 
 def _strip_matching_parens(s: str) -> str:
@@ -147,7 +236,8 @@ _MAX_EXACT_DIGITS = 100
 
 
 def _try_strip_thousands(raw: str) -> str | None:
-    s = str(raw or "").strip().replace("$", "").replace("\\left", "").replace("\\right", "").replace("\\,", "").replace("\\!", "").replace("\\;", "")
+    s = str(raw or "").strip().replace("\\$", "").replace("\\%", "%")
+    s = s.replace("$", "").replace("\\left", "").replace("\\right", "").replace("\\,", "").replace("\\!", "").replace("\\;", "").replace("\\:", "").replace("\\ ", "")
     s = s.replace("\u2212", "-").rstrip(".,;")
     s = re.sub(r"\^\{?\\circ\}?|°", "", s).strip()
     if "," in s:
@@ -166,8 +256,10 @@ def _try_parse_exact_fraction(s: str) -> Fraction | None:
     if pre is None:
         return None
     ns = _normalize_math(pre)
+    if not _parens_balanced(ns):
+        return None
     ns = _strip_matching_parens(ns)
-    if not ns or "," in ns:
+    if not ns or "," in ns or " " in ns:
         return None
     # Reject absurdly long digit sequences before int/Fraction conversion.
     if any(len(tok) > _MAX_EXACT_DIGITS for tok in re.findall(r"\d+", ns)):
@@ -197,6 +289,11 @@ def _try_parse_exact_fraction(s: str) -> Fraction | None:
     return None
 
 
+def _is_symbolic_math(s: str) -> bool:
+    ns = _normalize_math(s)
+    return ("\\sqrt" in ns) or ("\\pi" in ns)
+
+
 def _try_parse_number(s: str) -> float | None:
     exact = _try_parse_exact_fraction(s)
     if exact is not None:
@@ -209,8 +306,10 @@ def _try_parse_number(s: str) -> float | None:
     if pre is None:
         return None
     ns = _normalize_math(pre)
+    if not _parens_balanced(ns):
+        return None
     ns = _strip_matching_parens(ns)
-    if not ns or "," in ns:
+    if not ns or "," in ns or " " in ns:
         return None
     if any(len(tok) > _MAX_EXACT_DIGITS for tok in re.findall(r"\d+", ns)):
         return None
@@ -239,25 +338,32 @@ def _try_parse_number(s: str) -> float | None:
                 sign = -1.0 if m_pi2.group(1) == "-" else 1.0
                 denom = float(m_pi2.group(2)) if m_pi2.group(2) else 1.0
                 return (sign * math.pi / denom) if denom != 0 else None
-        m_pi_mult = re.fullmatch(r"\(?([+-]?\d+(?:\.\d+)?)\*?\\pi\)?(?:/\(?([+-]?\d+(?:\.\d+)?)\)?)?", ns)
+        m_pi_mult = re.fullmatch(r"([+-]?)\(?([+-]?\d+(?:\.\d+)?)\*?\\pi\)?(?:/\(?([+-]?\d+(?:\.\d+)?)\)?)?", ns)
         if m_pi_mult:
-            num = float(m_pi_mult.group(1))
-            denom = float(m_pi_mult.group(2)) if m_pi_mult.group(2) else 1.0
-            return (num * math.pi / denom) if denom != 0 else None
+            sign = -1.0 if m_pi_mult.group(1) == "-" else 1.0
+            num = float(m_pi_mult.group(2))
+            denom = float(m_pi_mult.group(3)) if m_pi_mult.group(3) else 1.0
+            return (sign * num * math.pi / denom) if denom != 0 else None
     except (ValueError, OverflowError):
         return None
     return None
 
 
-def _is_explicit_tuple(raw: str) -> bool:
-    s = str(raw or "").strip().replace("$", "").replace("\\left", "").replace("\\right", "").strip()
+def _tuple_delims(raw: str) -> tuple[str, str, str] | None:
+    s = _normalize_latex_wrappers(raw)
     if "," not in s:
-        return False
-    if s.startswith("(") and s.endswith(")"):
-        return True
+        return None
+    if s.startswith("\\{") and s.endswith("\\}"):
+        return ("{", "}", s[2:-2])
+    if len(s) >= 2 and s[0] in "([" and s[-1] in ")]":
+        return (s[0], s[-1], s[1:-1])
     if _THOUSANDS_RE.fullmatch(s):
-        return False
-    return True
+        return None
+    return ("", "", s)
+
+
+def _is_explicit_tuple(raw: str) -> bool:
+    return _tuple_delims(raw) is not None
 
 
 def math_answers_match(pred: str, target: str, *, rel_tol: float = 1e-4, abs_tol: float = 0.0) -> bool:
@@ -265,23 +371,24 @@ def math_answers_match(pred: str, target: str, *, rel_tol: float = 1e-4, abs_tol
     t_raw = str(target or "").strip()
     if not p_raw or not t_raw:
         return False
-    # Exact string equality after stripping LaTeX wrappers/delimiters ONLY (keep word boundaries & case for plain text).
     p_norm = _normalize_math(p_raw)
     t_norm = _normalize_math(t_raw)
     if not p_norm or not t_norm:
         return False
-    p_no_dollar = re.sub(r"\s+", " ", p_raw.replace("$", "").strip()).rstrip(".,;")
-    t_no_dollar = re.sub(r"\s+", " ", t_raw.replace("$", "").strip()).rstrip(".,;")
+    p_no_dollar = re.sub(r"\s+", " ", p_raw.replace("\\$", "").replace("\\%", "%").replace("$", "").strip()).rstrip(".,;")
+    t_no_dollar = re.sub(r"\s+", " ", t_raw.replace("\\$", "").replace("\\%", "%").replace("$", "").strip()).rstrip(".,;")
     if p_no_dollar == t_no_dollar:
         return True
-    # Classify tuple vs scalar BEFORE stripping spaces/commas so "1,234" != "(1,234)" and "1, 234" != "1234".
-    p_tup = _is_explicit_tuple(p_raw)
-    t_tup = _is_explicit_tuple(t_raw)
-    if p_tup or t_tup:
-        if not (p_tup and t_tup):
+    # Classify tuple/interval/set vs scalar AFTER normalizing LaTeX spacing/minus/wrappers.
+    p_td = _tuple_delims(p_raw)
+    t_td = _tuple_delims(t_raw)
+    if p_td is not None or t_td is not None:
+        if p_td is None or t_td is None:
             return False
-        p_parts = _split_top_level_commas(_strip_matching_parens(p_norm))
-        t_parts = _split_top_level_commas(_strip_matching_parens(t_norm))
+        if (p_td[0], p_td[1]) != (t_td[0], t_td[1]):
+            return False
+        p_parts = _split_top_level_commas(p_td[2])
+        t_parts = _split_top_level_commas(t_td[2])
         if len(p_parts) >= 2 and len(p_parts) == len(t_parts):
             return all(math_answers_match(a, b, rel_tol=rel_tol, abs_tol=abs_tol) for a, b in zip(p_parts, t_parts))
         return False
@@ -292,11 +399,14 @@ def math_answers_match(pred: str, target: str, *, rel_tol: float = 1e-4, abs_tol
     p_num = _try_parse_number(p_raw)
     t_num = _try_parse_number(t_raw)
     if p_num is not None and t_num is not None:
+        eff_rel = rel_tol
+        if _is_symbolic_math(p_raw) != _is_symbolic_math(t_raw):
+            # Reject rough decimal approximations (e.g., 1.4142 for sqrt(2), 6.2832 for 2*pi).
+            eff_rel = min(rel_tol, 1e-6)
         if t_num == 0.0:
             return p_num == 0.0 if abs_tol == 0.0 else abs(p_num) <= abs_tol
-        return math.isclose(p_num, t_num, rel_tol=rel_tol, abs_tol=abs_tol)
-    # For non-numeric expressions, preserve case and token boundaries (reject "1 2" == "12" and "X" == "x").
-    return p_no_dollar.replace("\\left", "").replace("\\right", "") == t_no_dollar.replace("\\left", "").replace("\\right", "")
+        return math.isclose(p_num, t_num, rel_tol=eff_rel, abs_tol=abs_tol)
+    return p_norm == t_norm
 
 
 def numbers_match(pred: Any, target: Any, *, rel_tol: float = 1e-3, abs_tol: float = 1e-4) -> bool:
@@ -319,37 +429,42 @@ def extract_mcq(text: str, letters: str = "ABCDEFGHIJ") -> str | None:
     if re.fullmatch(rf"\**\(?([{allowed}])\)?[\.\)]?\**", raw, re.IGNORECASE):
         return re.sub(r"[^A-Za-z]", "", raw).upper()
     boxed = _extract_last_boxed_only(raw)
-    if boxed is not None and re.fullmatch(rf"[{allowed}]", boxed, re.IGNORECASE):
-        return boxed.upper()
+    if boxed is not None:
+        b_clean = re.sub(r"^\\text\{([^{}]+)\}$", r"\1", boxed.strip()).strip()
+        if re.fullmatch(rf"[{allowed}]", b_clean, re.IGNORECASE):
+            return b_clean.upper()
     # Final standalone line takes precedence over an earlier prose remark.
-    last_line = next((ln.strip() for ln in reversed(raw.splitlines()) if ln.strip()), "")
+    non_empty_lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    last_line = non_empty_lines[-1] if non_empty_lines else ""
     m_end = re.fullmatch(rf"\**\(?([{allowed}])\)?[\.\):]?\**", last_line, re.IGNORECASE)
     if m_end:
         return m_end.group(1).upper()
-    # Reject ambiguous alternatives like "B or C" / "B/C" and prose articles like "The answer is a prime number."
+    # Reject ambiguous alternatives like "B or C", "B & C", "A, B" and prose articles/pronouns like "a prime" or "I am".
     ul = re.escape(letters.upper() + letters.lower())
     up = re.escape(letters.upper())
     lo = re.escape(letters.lower())
     phrase_re = re.compile(
-        rf"(?i:final\s+answer|correct\s+(?:answer|option)|answer|choice|option|respuesta|r[eé]ponse|antwort|答案|答え|정답)"
-        rf"\s*(?:(?i:is|es|est|ist)\s+|[:=\-：]\s*)"
-        rf"(?:(\*\*)([{ul}])\.?\*\*|(\()([{ul}])\.?\)|([{up}])|([{lo}])(?=\s*[\.\)]?\s*$))"
-        rf"(?![A-Za-z0-9]|(?:\s*/\s*|\s+(?i:or|and|o|y)\s+)(?:\*\*|\()?[{ul}](?:\*\*|\))?(?![A-Za-z0-9]))"
+        rf"(?i:final\s+answer|correct\s+(?:answer|option)|answer|choice|option|respuesta|resposta|risposta|r[eé]ponse|antwort|jawabannya|jawaban|答案是|答案|答えは|答え|정답은|정답)"
+        rf"\**\s*(?:(?i:is\s*:?|es|est|ist)\s+|[:=\-：]\s*)?\**\s*"
+        rf"(?:(\*\*)(\()([{ul}])\.?(\))\*\*|(\*\*)([{ul}])\.?\*\*|(\()([{ul}])\.?\)|([{up}])|([{lo}])(?=\s*[\.\)]?\s*$))"
+        rf"(?![A-Za-z0-9]|(?:\s*/\s*|\s*,\s*|\s*&\s*|\s+(?i:or|and|o|y)\s+)(?:\*\*|\()?[{ul}](?:\*\*|\))?(?![A-Za-z0-9]))"
     )
+    # Require either a label separator or bold/parenthesized wrapping so "answer I gave" is ignored.
+    label_sep_re = re.compile(r"(?i:is|es|est|ist|[:=\-：]|答案是|答えは|정답은|jawabannya)")
     matches = list(phrase_re.finditer(raw))
     if matches:
         last_m = matches[-1]
-        # Avoid English article "a" matching lowercase prose unless wrapped or end-of-line.
-        wrapped = bool(last_m.group(1) or last_m.group(3))
-        letter = last_m.group(2) or last_m.group(4) or last_m.group(5) or last_m.group(6)
-        if letter:
-            tail = raw[last_m.end():].lstrip()
-            if letter.islower() and not wrapped and tail and not tail.startswith((".", ")")):
-                return None
-            return letter.upper()
-    m_lead = re.match(rf"^\**([{allowed.upper()}])\.\s+\S", last_line)
-    if m_lead:
-        return m_lead.group(1).upper()
+        seg = last_m.group(0)
+        wrapped = bool(last_m.group(1) or last_m.group(5) or last_m.group(7))
+        if wrapped or label_sep_re.search(seg):
+            letter = last_m.group(3) or last_m.group(6) or last_m.group(8) or last_m.group(9) or last_m.group(10)
+            if letter:
+                tail = raw[last_m.end():].lstrip()
+                if letter.upper() == "I" and not wrapped and re.match(r"^[a-z'\u2019]", tail):
+                    return None
+                if letter.islower() and not wrapped and tail and not tail.startswith((".", ")")):
+                    return None
+                return letter.upper()
     return None
 
 
@@ -399,18 +514,22 @@ def extract_json_block(text: str) -> Any:
     if not raw:
         return None
     try:
-        return json.loads(raw)
+        parsed_raw = json.loads(raw)
+        if isinstance(parsed_raw, (dict, list)):
+            return parsed_raw
     except ValueError:
         pass
     cand = extract_code_block(raw, lang="json")
     if cand and cand != raw:
         try:
-            return json.loads(cand)
+            parsed_cand = json.loads(cand)
+            if isinstance(parsed_cand, (dict, list)):
+                return parsed_cand
         except ValueError:
             pass
     dec = json.JSONDecoder()
-    last_obj: Any = None
-    found = False
+    last_dict: dict[str, Any] | None = None
+    last_list: list[Any] | None = None
     pos = 0
     while pos < len(raw):
         m = re.search(r"[\{\[]", raw[pos:])
@@ -419,41 +538,40 @@ def extract_json_block(text: str) -> Any:
         start = pos + m.start()
         try:
             obj, end = dec.raw_decode(raw, start)
-            if isinstance(obj, (dict, list)):
-                last_obj = obj
-                found = True
+            if isinstance(obj, dict):
+                last_dict = obj
+            elif isinstance(obj, list):
+                last_list = obj
             pos = max(start + 1, end)
         except ValueError:
             pos = start + 1
-    return last_obj if found else None
+    return last_dict if last_dict is not None else last_list
 
 
 def extract_html_document(text: str) -> str:
-    """Extract a standalone HTML document from fenced (even unclosed) markdown or raw output."""
+    """Extract a standalone HTML document using case-insensitive regex on original text (no casefold slicing)."""
+    def _slice_html(s: str) -> str | None:
+        m_doc = re.search(r"<!doctype\s+html\b", s, re.IGNORECASE)
+        m_html = re.search(r"<html\b", s, re.IGNORECASE)
+        if not m_html:
+            return None
+        start = m_doc.start() if (m_doc and m_doc.start() < m_html.start()) else m_html.start()
+        ends = list(re.finditer(r"</html>", s, re.IGNORECASE))
+        if ends and ends[-1].end() > start:
+            return s[start : ends[-1].end()].strip()
+        return s.strip()
+
     raw = str(text or "")
     cand = extract_code_block(raw, lang="html")
-    # Strip any unclosed opening/closing markdown fence lines left behind
     cleaned_lines = [ln for ln in cand.splitlines() if not re.match(r"^[ \t]*`{3,}[A-Za-z0-9_-]*[ \t]*$", ln)]
     cleaned = "\n".join(cleaned_lines).strip()
-    low_c = cleaned.casefold()
-    if "<html" in low_c:
-        start = low_c.find("<!doctype html")
-        if start == -1:
-            start = low_c.find("<html")
-        end = low_c.rfind("</html>")
-        if start != -1 and end > start:
-            return cleaned[start : end + len("</html>")].strip()
-        return cleaned
+    sliced = _slice_html(cleaned)
+    if sliced is not None:
+        return sliced
     raw_lines = [ln for ln in raw.splitlines() if not re.match(r"^[ \t]*`{3,}[A-Za-z0-9_-]*[ \t]*$", ln)]
     raw_clean = "\n".join(raw_lines)
-    low = raw_clean.casefold()
-    start = low.find("<!doctype html")
-    if start == -1:
-        start = low.find("<html")
-    end = low.rfind("</html>")
-    if start != -1 and end > start:
-        return raw_clean[start : end + len("</html>")].strip()
-    return raw_clean.strip()
+    sliced_raw = _slice_html(raw_clean)
+    return sliced_raw if sliced_raw is not None else raw_clean.strip()
 
 
 def run_parallel(
@@ -542,6 +660,7 @@ def run_isolated_python(
     stdin: str = "",
     cwd: Path | None = None,
     timeout_s: float = 8.0,
+    stdout_limit_bytes: int = _STDOUT_LIMIT_BYTES,
 ) -> dict[str, Any]:
     """Run Python code in a disposable scrubbed-env subprocess with bounded output & tree cleanup (zero Docker)."""
     tmp_ctx = tempfile.TemporaryDirectory(prefix="openllms-py-") if cwd is None else None
@@ -562,7 +681,9 @@ def run_isolated_python(
     if "TMP" in clean_env:
         clean_env["TMP"] = str(work_dir)
 
-    cmd = [sys.executable, "-I", "-B", "-c", code]
+    sol_path = work_dir / "_openllms_sol.py"
+    sol_path.write_text(code, encoding="utf-8")
+    cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(sol_path)]
     popen_kwargs: dict[str, Any] = {
         "cwd": str(work_dir),
         "env": clean_env,
@@ -580,20 +701,22 @@ def run_isolated_python(
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
 
-        def _reader(stream: Any, chunks: list[bytes], limit: int) -> None:
+        def _reader(stream: Any, chunks: list[bytes], limit: int, kill_on_overflow: bool) -> None:
             total = 0
             try:
                 while True:
                     data = stream.read(4096)
                     if not data:
                         break
+                    if total < limit:
+                        take = data[: limit - total]
+                        chunks.append(take)
                     total += len(data)
-                    if total > limit:
+                    if kill_on_overflow and total > limit:
                         overflow.set()
                         if proc is not None:
                             _kill_proc_tree(proc)
                         break
-                    chunks.append(data)
             except Exception:
                 pass
             finally:
@@ -616,8 +739,8 @@ def run_isolated_python(
                 except Exception:
                     pass
 
-        t_out = threading.Thread(target=_reader, args=(proc.stdout, stdout_chunks, _STDOUT_LIMIT_BYTES), daemon=True)
-        t_err = threading.Thread(target=_reader, args=(proc.stderr, stderr_chunks, _STDERR_LIMIT_BYTES), daemon=True)
+        t_out = threading.Thread(target=_reader, args=(proc.stdout, stdout_chunks, int(stdout_limit_bytes), True), daemon=True)
+        t_err = threading.Thread(target=_reader, args=(proc.stderr, stderr_chunks, _STDERR_LIMIT_BYTES, False), daemon=True)
         t_in = threading.Thread(target=_writer, daemon=True)
         t_out.start()
         t_err.start()
@@ -628,13 +751,10 @@ def run_isolated_python(
             _kill_proc_tree(proc)
             t_out.join(timeout=1.0)
             t_err.join(timeout=1.0)
+            t_in.join(timeout=1.0)
             return {"ok": False, "status": "timeout", "rc": -9, "stdout": "", "stderr": f"Timed out after {timeout_s}s"}
-        # Clean up any surviving descendants on POSIX even after normal leader exit.
-        if os.name != "nt":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        # Clean up any surviving descendants on BOTH POSIX and Windows even after normal leader exit.
+        _kill_proc_tree(proc)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         t_in.join(timeout=1.0)
@@ -652,6 +772,7 @@ def run_isolated_python(
     finally:
         if proc is not None and proc.poll() is None:
             _kill_proc_tree(proc)
+        sol_path.unlink(missing_ok=True)
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 
@@ -690,9 +811,19 @@ def download_cached(url: str, cache_dir: Path, *, filename: str = "", bearer_tok
     opener = urllib.request.build_opener(_SafeRedirectHandler())
     tmp = dest.with_name(f"{dest.name}.part.{os.getpid()}.{threading.get_ident()}")
     try:
+        written = 0
+        expected_len: int | None = None
         with opener.open(req, timeout=timeout_s) as resp, tmp.open("wb") as out:
+            cl_hdr = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
+            if cl_hdr and cl_hdr.strip().isdigit():
+                expected_len = int(cl_hdr.strip())
             while chunk := resp.read(1024 * 1024):
                 out.write(chunk)
+                written += len(chunk)
+        if written <= 0:
+            raise RuntimeError(f"Empty download from {url}")
+        if expected_len is not None and written != expected_len:
+            raise RuntimeError(f"Truncated download from {url}: got {written}/{expected_len} bytes")
         tmp.replace(dest)
     except urllib.error.HTTPError as exc:
         if tmp.exists():
@@ -705,7 +836,7 @@ def download_cached(url: str, cache_dir: Path, *, filename: str = "", bearer_tok
     return dest
 
 
-_OPENAI_REASONING_RE = re.compile(r"^(?:o1|o3|o4|gpt-5|gpt-6)", re.IGNORECASE)
+_OPENAI_REASONING_RE = re.compile(r"^(?:o1|o3|o4|gpt-5(?!-chat)|gpt-6)", re.IGNORECASE)
 
 
 class OpenAICompatClient:
@@ -797,6 +928,8 @@ class OpenAICompatClient:
             is_on = self.effort.lower() not in ("off", "none")
             payload["chat_template_kwargs"] = {"enable_thinking": is_on, "thinking": is_on}
             payload["reasoning_effort"] = "none" if not is_on else self.effort
+        elif is_oai_reasoning and self.effort and self.effort.lower() in ("off", "none"):
+            payload["reasoning_effort"] = "none"
         elif self.effort and self.effort.lower() not in ("", "default", "off", "none"):
             payload["reasoning_effort"] = self.effort
 
@@ -842,7 +975,7 @@ class OpenAICompatClient:
         if last_exc is not None or resp is None:
             raise RuntimeError(f"Request failed: {redact_secrets(str(last_exc or 'deadline exceeded'))}")
         if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code}: {redact_secrets(resp.text[:300])}")
+            raise RuntimeError(f"HTTP {resp.status_code}: {redact_secrets(resp.text)[:300]}")
         data = resp.json()
         if not isinstance(data, dict):
             raise RuntimeError("Malformed completion response: root is not an object")
@@ -873,14 +1006,16 @@ class OpenAICompatClient:
             content_str = "".join(parts)
         else:
             raise RuntimeError(f"Malformed completion response: unsupported content type {type(raw_content).__name__}")
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+        p_tok = int(usage["prompt_tokens"]) if (usage and isinstance(usage.get("prompt_tokens"), int) and not isinstance(usage.get("prompt_tokens"), bool)) else None
+        c_tok = int(usage["completion_tokens"]) if (usage and isinstance(usage.get("completion_tokens"), int) and not isinstance(usage.get("completion_tokens"), bool)) else None
         return {
             "content": content_str,
             "tool_calls": [tc for tc in tool_calls_raw if isinstance(tc, dict)],
             "reasoning_content": msg.get("reasoning_content") or msg.get("reasoning"),
             "finish_reason": choices[0].get("finish_reason"),
-            "prompt_tokens": int(usage["prompt_tokens"]) if isinstance(usage.get("prompt_tokens"), int) and not isinstance(usage.get("prompt_tokens"), bool) else 0,
-            "completion_tokens": int(usage["completion_tokens"]) if isinstance(usage.get("completion_tokens"), int) and not isinstance(usage.get("completion_tokens"), bool) else 0,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
             "seconds": round(dt, 3),
             "leaks": detect_dsml_leak(content_str),
         }
@@ -911,8 +1046,8 @@ class OpenAICompatClient:
 
         for turn in range(max_turns):
             reply = self.chat(messages, tools=tools, max_tokens=max_tokens)
-            total_out += reply["completion_tokens"]
-            total_in += reply["prompt_tokens"]
+            total_out += int(reply["completion_tokens"] or 0)
+            total_in += int(reply["prompt_tokens"] or 0)
             total_s += reply["seconds"]
             leaks += reply["leaks"]
             tcs = reply["tool_calls"]
@@ -940,9 +1075,12 @@ class OpenAICompatClient:
                     next_gen_id += 1
                 used_ids.add(tid)
                 tc_copy["id"] = tid
-                fn = dict(tc_copy.get("function") or {})
+                raw_fn = tc_copy.get("function")
+                fn = dict(raw_fn) if isinstance(raw_fn, dict) else {}
                 if isinstance(fn.get("arguments"), dict):
                     fn["arguments"] = json.dumps(fn["arguments"])
+                elif fn.get("arguments") is None or fn.get("arguments") == "":
+                    fn["arguments"] = "{}"
                 tc_copy["function"] = fn
                 norm_tcs.append(tc_copy)
 
@@ -952,11 +1090,14 @@ class OpenAICompatClient:
             messages.append(assistant_msg)
 
             for tc in norm_tcs:
-                fn = tc.get("function") or {}
+                raw_fn = tc.get("function")
+                fn = raw_fn if isinstance(raw_fn, dict) else {}
                 fname = str(fn.get("name") or "")
                 raw_args = fn.get("arguments")
                 if isinstance(raw_args, dict):
                     parsed: dict[str, Any] | None = raw_args
+                elif raw_args is None or raw_args == "":
+                    parsed = {}
                 elif isinstance(raw_args, str):
                     try:
                         cand = json.loads(raw_args)
@@ -1016,7 +1157,9 @@ def judge_answer(
         {"role": "system", "content": sys_msg},
         {"role": "user", "content": payload_str},
     ]
-    res = judge_client.chat(messages, temperature=0.0, max_tokens=16)
+    res = judge_client.chat(messages, temperature=0.0, max_tokens=max(64, int(judge_client.max_tokens)))
+    if res.get("finish_reason") == "length":
+        raise RuntimeError("Judge response truncated at max_tokens")
     ans = str(res.get("content") or "")
     m = _JUDGE_VERDICT_RE.match(ans)
     if not m:

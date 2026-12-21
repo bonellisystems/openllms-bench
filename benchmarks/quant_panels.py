@@ -5,7 +5,9 @@ import ast
 import hashlib
 import json
 import math
+import os
 import re
+import threading
 import urllib.request
 from xml.etree import ElementTree
 from pathlib import Path
@@ -56,18 +58,29 @@ def digest(value):
 
 
 def source(name: str, cache: Path):
+    if name not in SOURCES:
+        raise ValueError(f"Unknown panel source {name!r}")
     url, checksum = SOURCES[name]
     path = cache / checksum
-    if path.exists():
+    if path.is_file():
         data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != checksum:
+            path.unlink(missing_ok=True)
+            data = b""
     else:
-        with urllib.request.urlopen(url, timeout=90) as response:
-            data = response.read()
-    if hashlib.sha256(data).hexdigest() != checksum:
-        raise ValueError(f"Source checksum mismatch for {name} at {path}")
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        data = b""
+    if not data:
+        cache.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.part.{os.getpid()}.{threading.get_ident()}")
+        try:
+            with urllib.request.urlopen(url, timeout=90) as response:
+                data = response.read()
+            if hashlib.sha256(data).hexdigest() != checksum:
+                raise ValueError(f"Source checksum mismatch for {name} at {path}")
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
     if url.endswith("jsonl"):
         return [json.loads(line) for line in data.splitlines() if line.strip()]
     return json.loads(data)
@@ -219,12 +232,25 @@ def visible_candidate(root, ns):
             pending.extend(c for c in node if c.tag != ns + "symbol")
         elif tag == "text" and "".join(node.itertext()).strip():
             return True
-        elif tag == "path" and re.search(r"[lhvcsqta]", style.get("d", ""), re.I):
-            return True
-        elif tag in ("polygon", "polyline") and len(re.split(r"[,\s]+", node.get("points", "").strip())) >= 4:
-            return True
-        elif tag == "line" and any(node.get(k + "1", "0") != node.get(k + "2", "0") for k in "xy"):
-            return True
+        elif tag == "path":
+            d_attr = style.get("d", "")
+            # Detect explicit draw commands OR implicit lineto coordinate pairs after M/m (requires >=4 numbers).
+            has_cmd = bool(re.search(r"[lhvcsqta]", d_attr, re.I))
+            nums = re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", d_attr)
+            if has_cmd or (re.search(r"[m]", d_attr, re.I) and len(nums) >= 4):
+                return True
+        elif tag in ("polygon", "polyline"):
+            pts_toks = re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", node.get("points", ""))
+            if len(pts_toks) >= 4:
+                return True
+        elif tag == "line":
+            try:
+                x1, x2 = float(node.get("x1", "0")), float(node.get("x2", "0"))
+                y1, y2 = float(node.get("y1", "0")), float(node.get("y2", "0"))
+                if math.isfinite(x1) and math.isfinite(x2) and math.isfinite(y1) and math.isfinite(y2) and (x1 != x2 or y1 != y2):
+                    return True
+            except ValueError:
+                pass
         elif tag in ("rect", "circle", "ellipse"):
             sizes = {"rect": ("width", "height"), "circle": ("r",), "ellipse": ("rx", "ry")}[tag]
             values = [re.match(r"\+?(?:\d+\.?\d*|\.\d+)", style.get(k, "").strip()) for k in sizes]
@@ -278,7 +304,7 @@ def svg_status(answer):
             if (name.startswith("on") or name in {"src", "data", "http-equiv"}
                     or (name == "href" and not value.strip().startswith("#"))):
                 return "invalid_svg"
-        css_fields = [*node.attrib.values()]
+        css_fields = [v for k, v in node.attrib.items() if k.split("}")[-1].lower() in {"style", "fill", "stroke", "filter", "clip-path", "mask", "marker-start", "marker-mid", "marker-end", "background", "background-image"}]
         if tag == "style":
             css_fields.append("".join(node.itertext()))
         for css in css_fields:
@@ -309,7 +335,7 @@ def grade(item, text):
             return "format"
         passed = answer.upper() == target
     elif area == "finqa":
-        if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", answer, re.ASCII):
+        if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", answer, re.ASCII):
             return "format"
         value = float(answer)
         if not math.isfinite(value):

@@ -6,7 +6,9 @@ import csv
 import hashlib
 import io
 import json
+import os
 import pickletools
+import threading
 import urllib.request
 import zipfile
 import zlib
@@ -59,22 +61,30 @@ LCB_IDS = ("abc396_d", "abc397_c", "abc397_b", "abc398_c", "abc400_c", "abc400_d
 
 
 def asset(name, cache: Path):
+    if name not in SOURCES:
+        raise ValueError(f"Unknown panel asset {name!r}")
     url, sha = SOURCES[name]
     if not url.startswith("https:"):
         url = "https://huggingface.co/datasets/" + url
     cache.mkdir(parents=True, exist_ok=True)
     dest = cache / sha
-    path = dest if dest.is_file() else dest.with_suffix(".part")
-    if path != dest:
-        print(f"Fetching {name}", flush=True)
-        with urllib.request.urlopen(url, timeout=120) as src, path.open("wb") as out:
+    tmp = dest.with_name(f"{dest.name}.part.{os.getpid()}.{threading.get_ident()}")
+    if dest.is_file():
+        with dest.open("rb") as src:
+            if hashlib.file_digest(src, "sha256").hexdigest() == sha:
+                return dest
+        dest.unlink(missing_ok=True)
+    print(f"Fetching {name}", flush=True)
+    try:
+        with urllib.request.urlopen(url, timeout=120) as src, tmp.open("wb") as out:
             while chunk := src.read(1024 * 1024):
                 out.write(chunk)
-    with path.open("rb") as src:
-        if hashlib.file_digest(src, "sha256").hexdigest() != sha:
-            raise ValueError(f"Source checksum mismatch for {name} at {path}")
-    if path != dest:
-        path.replace(dest)
+        with tmp.open("rb") as src:
+            if hashlib.file_digest(src, "sha256").hexdigest() != sha:
+                raise ValueError(f"Source checksum mismatch for {name} at {dest}")
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
     return dest
 
 
@@ -280,6 +290,8 @@ LAYOUTS = {
 
 
 def build(panel, cache):
+    if panel not in COUNTS:
+        raise ValueError(f"Unknown panel {panel!r}")
     if panel in qc.PANELS:
         items = qp.prepare(panel, cache)
         qc.validate_panel(panel, items)
