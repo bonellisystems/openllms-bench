@@ -8,20 +8,31 @@ from typing import Any
 from cards.render_retina_card import validate_card_data
 
 _OPSEC_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
-    ("lan_ip", re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"), "[LAN_IP]"),
-    # Match FULL Windows drive paths BEFORE narrower user-profile patterns so no tail filename leaks!
-    ("win_drive", re.compile(r"\b[A-Za-z]:\\[^\s\"'`]+"), "[LOCAL_PATH]"),
-    ("win_path", re.compile(r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\/\s\"'`]+", re.IGNORECASE), "[LOCAL_PATH]"),
-    ("unc_path", re.compile(r"\\\\[A-Za-z0-9._-]+\\[^\s\"'`]+"), "[LOCAL_PATH]"),
-    ("unix_home", re.compile(r"/(?:Users|home)/[^\s\"'`]+"), "~"),
+    # Run UNC (including IP hosts) and URL userinfo BEFORE lan_ip so brackets don't defeat UNC matching.
+    ("url_creds", re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@", re.IGNORECASE), r"\1[REDACTED]@"),
+    ("unc_path", re.compile(r"(?:\\\\|//)(?:\[LAN_IP\]|[A-Za-z0-9._-]+)(?:\\|/)[^\s\"'`|<>]+"), "[LOCAL_PATH]"),
+    ("lan_ip", re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b"), "[LAN_IP]"),
+    ("ipv6_local", re.compile(r"\b(?:fe80|fc[0-9a-f]{2}|fd[0-9a-f]{2}):[0-9a-f:]{2,39}\b", re.IGNORECASE), "[LAN_IP]"),
+    # Match FULL Windows drive paths (both \ and /, allowing spaces inside segments before delimiters/extension).
+    ("win_drive", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\](?:[^\"'`|<>\r\n;,\)]+[/\\])*[^\"'`|<>\r\n;,\)\s]+", re.IGNORECASE), "[LOCAL_PATH]"),
+    ("win_path", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\](?:Users|Documents and Settings)[/\\][^\"'`|<>\r\n;,\)]+", re.IGNORECASE), "[LOCAL_PATH]"),
+    ("unix_home", re.compile(r"/(?:Users|home)/[^\s\"'`|<>]+"), "~"),
+    ("mdns_tailscale", re.compile(r"\b[A-Za-z0-9._-]+\.(?:local|ts\.net)\b", re.IGNORECASE), "[NODE]"),
     ("hostname", re.compile(r"\bspark-?[1-4]\b", re.IGNORECASE), "[NODE]"),
     ("bearer_tok", re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/=]{12,}", re.IGNORECASE), r"\1[REDACTED]"),
-    ("api_token", re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.|hf_|ghp_|github_pat_|AKIA)[A-Za-z0-9_\-]{12,}\b"), "[REDACTED]"),
+    ("api_token", re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.|hf_|ghp_|github_pat_|AKIA)[A-Za-z0-9_.\-]{12,}\b"), "[REDACTED]"),
 )
 
 
 def _md_cell(val: Any) -> str:
-    return str(val if val is not None else "").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    return (
+        str(val if val is not None else "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("`", "'")
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+    )
 
 
 def opsec_scan(text: str) -> list[dict[str, str]]:
@@ -49,7 +60,7 @@ def _scrub_obj(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_scrub_obj(x) for x in obj]
     if isinstance(obj, dict):
-        return {k: _scrub_obj(v) for k, v in obj.items()}
+        return {_scrub_obj(k): _scrub_obj(v) for k, v in obj.items()}
     return obj
 
 
@@ -100,10 +111,10 @@ def export_wave_markdown(
     base_label = (baseline_run.get("pack") or baseline_run.get("model")) if baseline_run else "—"
     transport = current_run.get("transport", "http-v1")
 
-    lines.append(f"## End-of-Wave Summary — {cur_label}")
+    lines.append(f"## End-of-Wave Summary — {_md_cell(cur_label)}")
     lines.append("")
-    lines.append(f"- **Model:** `{current_run.get('model', '')}` | **Wave:** `{current_run.get('wave') or '—'}` | **Transport:** `{transport}`")
-    lines.append(f"- **Baseline:** `{base_label}` | **Previous:** `{prev_label}` | **Current:** `{cur_label}`")
+    lines.append(f"- **Model:** `{_md_cell(current_run.get('model', ''))}` | **Wave:** `{_md_cell(current_run.get('wave') or '—')}` | **Transport:** `{_md_cell(transport)}`")
+    lines.append(f"- **Baseline:** `{_md_cell(base_label)}` | **Previous:** `{_md_cell(prev_label)}` | **Current:** `{_md_cell(cur_label)}`")
     lines.append("")
 
     cur_speed = (current_run.get("summary") or {}).get("speed") or {}

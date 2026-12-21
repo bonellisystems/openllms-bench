@@ -3,12 +3,26 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+def _json_dumps_safe(obj: Any) -> str:
+    def _clean(x: Any) -> Any:
+        if isinstance(x, float):
+            return x if math.isfinite(x) else None
+        if isinstance(x, list):
+            return [_clean(i) for i in x]
+        if isinstance(x, dict):
+            return {k: _clean(v) for k, v in x.items()}
+        return x
+
+    return json.dumps(_clean(obj), allow_nan=False)
 
 
 def utc_now() -> str:
@@ -20,12 +34,20 @@ def pid_is_alive(pid: int | None) -> bool:
         return False
     if os.name == "nt":
         try:
+            from ctypes import wintypes
+
             k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
             handle = k32.OpenProcess(0x1000, False, int(pid))
             if not handle:
                 return False
             try:
-                code = ctypes.c_ulong(0)
+                code = wintypes.DWORD(0)
                 if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
                     return False
                 return code.value == 259  # STILL_ACTIVE
@@ -169,12 +191,12 @@ class DashboardStore:
                     data["pack"],
                     data.get("wave", ""),
                     data.get("preset", ""),
-                    json.dumps(data["stages"]),
+                    _json_dumps_safe(data["stages"]),
                     data.get("status", "queued"),
                     data.get("pid"),
                     1 if data.get("is_frontier_baseline") else 0,
-                    json.dumps(data.get("options") or {}),
-                    json.dumps(data.get("summary") or {}),
+                    _json_dumps_safe(data.get("options") or {}),
+                    _json_dumps_safe(data.get("summary") or {}),
                     data["run_dir"],
                     data.get("error", ""),
                     data.get("created_at", now),
@@ -235,7 +257,7 @@ class DashboardStore:
                 continue
             col = col_map[k]
             if col.endswith("_json"):
-                v = json.dumps(v)
+                v = _json_dumps_safe(v)
             elif col == "is_frontier_baseline":
                 v = 1 if v else 0
             sets.append(f"{col} = ?")
@@ -366,7 +388,7 @@ class DashboardStore:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO events (run_id, stage, kind, payload_json, ts) VALUES (?, ?, ?, ?, ?)",
-                (run_id, stage, kind, json.dumps(payload), now),
+                (run_id, stage, kind, _json_dumps_safe(payload), now),
             )
             rowid = int(cur.lastrowid or 0)
             if rowid % 500 == 0:

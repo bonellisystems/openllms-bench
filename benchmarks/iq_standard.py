@@ -737,13 +737,26 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
 
 def _sanitize_privacy(obj: Any) -> Any:
     if isinstance(obj, str):
-        s = re.sub(r"[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\s\"'`]+", "[LOCAL_PATH]", obj, flags=re.IGNORECASE)
-        s = re.sub(r"/(?:Users|home)/[^/\s\"'`]+", "~", s)
+        s = obj
+        # Handle normal and repr-escaped backslashes, forward slashes, and spaces inside user/project paths.
+        s = re.sub(
+            r"(?<![A-Za-z0-9])[A-Za-z]:(?:\\\\|\\|/)(?:Users|Documents and Settings)(?:\\\\|\\|/)[^\"'`|<>\r\n;,\)]+",
+            "[LOCAL_PATH]",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(
+            r"(?<![A-Za-z0-9])[A-Za-z]:(?:\\\\|\\|/)(?:[^\"'`|<>\r\n;,\)]+(?:\\\\|\\|/))*[^\"'`|<>\r\n;,\)\s]+",
+            "[LOCAL_PATH]",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(r"/(?:Users|home)/[^/\s\"'`|<>]+", "~", s)
         return s
     if isinstance(obj, list):
         return [_sanitize_privacy(x) for x in obj]
     if isinstance(obj, dict):
-        return {k: _sanitize_privacy(v) for k, v in obj.items()}
+        return {_sanitize_privacy(k) if isinstance(k, str) else k: _sanitize_privacy(v) for k, v in obj.items()}
     return obj
 
 

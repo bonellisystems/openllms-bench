@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import queue
 import re
 import threading
@@ -194,6 +195,13 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(data)
 
         def _check_csrf(self) -> bool:
+            host_hdr = (self.headers.get("Host") or "").strip()
+            if host_hdr:
+                parsed_h = urlparse(f"http://{host_hdr}").hostname or ""
+                if parsed_h.lower() not in ("127.0.0.1", "localhost", "::1"):
+                    self.close_connection = True
+                    self._send_json(403, {"detail": f"Invalid Host header rejected: {host_hdr}"})
+                    return False
             origin = (self.headers.get("Origin") or "").strip()
             if origin:
                 host = (urlparse(origin).hostname or "").lower()
@@ -204,6 +212,21 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             return True
 
         def _read_json_body(self, *, require_json_ct: bool = False) -> dict[str, Any]:
+            import math as _math
+
+            def _reject_const(c: str) -> Any:
+                raise ValueError(f"Non-finite JSON constant rejected: {c}")
+
+            def _check_finite(x: Any) -> None:
+                if isinstance(x, float) and not _math.isfinite(x):
+                    raise ValueError("Non-finite float value rejected (NaN/Infinity)")
+                if isinstance(x, list):
+                    for item in x:
+                        _check_finite(item)
+                elif isinstance(x, dict):
+                    for val in x.values():
+                        _check_finite(val)
+
             length = int(self.headers.get("Content-Length") or "0")
             if length < 0 or length > 4 * 1024 * 1024:
                 raise ValueError("Invalid Content-Length")
@@ -212,9 +235,10 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 if ct != "application/json":
                     raise PermissionError("Content-Type must be application/json")
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            obj = json.loads(raw.decode("utf-8"))
+            obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
             if not isinstance(obj, dict):
                 raise ValueError("JSON body must be an object")
+            _check_finite(obj)
             return obj
 
         def _handle_sse(self) -> None:
@@ -234,17 +258,17 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                hello = json.dumps({"kind": "hello", "locks": orch.locks.snapshot()})
+                hello = json.dumps({"kind": "hello", "locks": orch.locks.snapshot()}, allow_nan=False)
                 self.wfile.write(f"data: {hello}\n\n".encode("utf-8"))
                 self.wfile.flush()
                 while not state.shutdown_event.is_set():
                     try:
                         msg = q.get(timeout=1.0)
-                        self.wfile.write(f"data: {json.dumps(msg)}\n\n".encode("utf-8"))
+                        self.wfile.write(f"data: {json.dumps(msg, allow_nan=False)}\n\n".encode("utf-8"))
                     except queue.Empty:
                         self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
                 pass
             finally:
                 orch.unsubscribe(_cb)
@@ -433,7 +457,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/rigs":
                 try:
                     saved = registry.upsert_rig(body)
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     self._send_json(400, {"detail": str(exc)})
                     return
                 self._send_json(200, {"rig": saved})
@@ -442,7 +466,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/rigs/bulk":
                 try:
                     saved_all = registry.upsert_many(body.get("rigs") or [])
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     self._send_json(400, {"detail": str(exc)})
                     return
                 self._send_json(200, {"rigs": saved_all, "locks": orch.locks.snapshot()})
@@ -452,7 +476,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 try:
                     known = {str(r.get("id")) for r in registry.list_rigs()} | {str(body.get("id") or "").strip()}
                     clean = validate_rig(body, known_ids=known)
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     self._send_json(400, {"detail": str(exc)})
                     return
                 health = asyncio.run(probe_single_rig(clean))
@@ -468,7 +492,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                         str(body.get("value") or ""),
                         extra_vars=extra,
                     )
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     self._send_json(400, {"detail": str(exc)})
                     return
                 self._send_json(200, {"vars": updated})
@@ -482,7 +506,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                         return
                     created_one = orch.submit_run(body)
                     self._send_json(200, {"runs": [created_one], "run": created_one, "locks": orch.locks.snapshot()})
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     self._send_json(400, {"detail": str(exc)})
                 return
 
@@ -566,7 +590,7 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
 
 
 class _DashboardHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
 
 

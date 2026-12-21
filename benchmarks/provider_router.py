@@ -63,13 +63,16 @@ DEFAULT_API_KEY_ENVS: dict[str, tuple[str, ...]] = {
 }
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@", re.IGNORECASE),
+    re.compile(r"(x-api-key\s*[:=]\s*)[A-Za-z0-9._\-~+/=]{8,}", re.IGNORECASE),
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}", re.IGNORECASE),
-    re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{12,}\b"),
-    re.compile(r"\bsk-or-[A-Za-z0-9_\-]{12,}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),
-    re.compile(r"\bxai-[A-Za-z0-9_\-]{12,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
-    re.compile(r"\bya29\.[0-9A-Za-z_\-.]{16,}\b"),
+    re.compile(r"([?&](?:api_?key|key|token)=)[^&\s\"']+", re.IGNORECASE),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{12,}(?![A-Za-z0-9_\-])"),
+    re.compile(r"\bsk-or-[A-Za-z0-9_\-]{12,}(?![A-Za-z0-9_\-])"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_\-])"),
+    re.compile(r"\bxai-[A-Za-z0-9_\-]{12,}(?![A-Za-z0-9_\-])"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}(?![0-9A-Za-z_\-])"),
+    re.compile(r"\bya29\.[0-9A-Za-z_\-.]{16,}"),
     re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bghp_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
@@ -144,14 +147,19 @@ def _fetch_token_via_cmd(token_cmd: str, timeout_s: int = 20) -> str:
         argv = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'") else t for t in argv]
     if not argv:
         raise ValueError("Empty --token-cmd")
-    proc = subprocess.run(
-        argv,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        shell=False,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Token command timed out after {timeout_s}s") from None
+    except OSError as exc:
+        raise RuntimeError(f"Token command failed to launch: {type(exc).__name__}") from None
     if proc.returncode != 0:
         # Never echo token-helper stdout into errors (could contain an opaque credential).
         err = redact_secrets((proc.stderr or "").strip())[:240]
@@ -258,7 +266,7 @@ def _fetch_google_adc_token(timeout_s: int = 20) -> str:
         check=False,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
-        err = redact_secrets((proc.stderr or "").strip()[:240])
+        err = redact_secrets((proc.stderr or "").strip())[:240]
         raise RuntimeError(f"gcloud ADC token lookup failed (rc={proc.returncode}): {err}")
     return proc.stdout.strip().splitlines()[0].strip()
 
@@ -267,12 +275,14 @@ def resolve_api_key(
     provider: str,
     api_key: str = "",
     api_key_env: str = "",
-    auth_mode: str = "api_key",
+    auth_mode: str = "",
     token_cmd: str = "",
 ) -> str:
     """Resolve an API key or OAuth bearer token without logging or leaking secrets."""
     p = provider or "local"
     am = auth_mode or default_auth_mode_for(p)
+    if am not in AUTH_MODES:
+        raise ValueError(f"Unsupported auth_mode {am!r}. Choose from {AUTH_MODES}.")
     if is_cli_provider(p):
         return api_key or "cli-bridge"
     if am == "none":
@@ -298,16 +308,13 @@ def resolve_api_key(
             return _fetch_google_adc_token()
         raise ValueError("auth_mode='oauth_adc' is only built-in for provider='google' (or supply --token-cmd)")
     if am == "bearer_oauth":
+        if token_cmd:
+            return _fetch_token_via_cmd(token_cmd)
         if api_key_env:
             env_val = os.environ.get(api_key_env, "").strip()
             if not env_val:
                 raise ValueError(f"Environment variable {api_key_env!r} is not set for auth_mode='bearer_oauth'")
             return env_val
-        if token_cmd:
-            return _fetch_token_via_cmd(token_cmd)
-        for env_name in DEFAULT_API_KEY_ENVS.get(p, ()):
-            if os.environ.get(env_name, "").strip():
-                return os.environ[env_name].strip()
         raise ValueError(
             f"Missing OAuth bearer token for provider={p!r}: set --api-key-env or supply --token-cmd"
         )
@@ -316,8 +323,7 @@ def resolve_api_key(
         val = os.environ.get(api_key_env, "").strip()
         if val:
             return val
-        if p != "local":
-            raise ValueError(f"Environment variable {api_key_env!r} is not set for provider={p!r}")
+        raise ValueError(f"Environment variable {api_key_env!r} is not set for provider={p!r}")
     for env_name in DEFAULT_API_KEY_ENVS.get(p, ()):
         val = os.environ.get(env_name, "").strip()
         if val:
@@ -332,7 +338,7 @@ def resolve_openai_compat_target(
     provider: str,
     model: str,
     url: str = "",
-    auth_mode: str = "api_key",
+    auth_mode: str = "",
     api_key: str = "",
     api_key_env: str = "",
     token_cmd: str = "",
@@ -344,6 +350,8 @@ def resolve_openai_compat_target(
     if p not in PROVIDERS:
         raise ValueError(f"Unsupported provider {p!r}. Choose from {PROVIDERS}.")
     am = auth_mode or default_auth_mode_for(p)
+    if am not in AUTH_MODES:
+        raise ValueError(f"Unsupported auth_mode {am!r}. Choose from {AUTH_MODES}.")
     transport = transport_for(p, am)
 
     if is_cli_provider(p):
@@ -425,7 +433,7 @@ def resolve_inspect_target(
     provider: str,
     model: str,
     url: str = "",
-    auth_mode: str = "api_key",
+    auth_mode: str = "",
     api_key: str = "",
     api_key_env: str = "",
     token_cmd: str = "",
@@ -437,6 +445,8 @@ def resolve_inspect_target(
     if p not in PROVIDERS:
         raise ValueError(f"Unsupported provider {p!r}. Choose from {PROVIDERS}.")
     am = auth_mode or default_auth_mode_for(p)
+    if am not in AUTH_MODES:
+        raise ValueError(f"Unsupported auth_mode {am!r}. Choose from {AUTH_MODES}.")
     transport = transport_for(p, am)
 
     if is_cli_provider(p):
@@ -454,7 +464,7 @@ def resolve_inspect_target(
     if p == "local":
         if not url:
             raise ValueError("--url is required for provider='local'")
-        eff_am = am if (token_cmd or api_key_env or am in ("bearer_oauth", "oauth_adc") or (api_key and api_key != "local")) else "none"
+        eff_am = am if (auth_mode == "api_key" or token_cmd or api_key_env or am in ("bearer_oauth", "oauth_adc") or (api_key and api_key != "local")) else "none"
         key = resolve_api_key(p, api_key=api_key, api_key_env=api_key_env, auth_mode=eff_am, token_cmd=token_cmd)
         return {
             "model_spec": f"openai-api/local/{model}",
@@ -485,6 +495,13 @@ def resolve_inspect_target(
         key = ""
         if token_cmd:
             key = _fetch_token_via_cmd(token_cmd)
+        elif api_key_env:
+            val = os.environ.get(api_key_env, "").strip()
+            if not val:
+                raise ValueError(f"Environment variable {api_key_env!r} is not set for auth_mode='oauth_adc'")
+            key = val
+        elif api_key and api_key != "local":
+            key = api_key
         return {
             "model_spec": f"google/vertex/{model}",
             "base_url": normalize_v1_url(url) if url else "",
@@ -543,12 +560,25 @@ def apply_inspect_env(provider: str, target: dict[str, Any]) -> None:
         os.environ["XAI_BASE_URL"] = base_url or DEFAULT_BASE_URLS["xai"]
         if key:
             os.environ["XAI_API_KEY"] = key
-    elif provider == "openai" and key:
-        os.environ["OPENAI_API_KEY"] = key
-    elif provider == "anthropic" and key:
-        os.environ["ANTHROPIC_API_KEY"] = key
-    elif provider == "google" and key and not spec.startswith("google/vertex/"):
-        os.environ["GEMINI_API_KEY"] = key
-        os.environ["GOOGLE_API_KEY"] = key
-    elif provider == "openrouter" and key:
-        os.environ["OPENROUTER_API_KEY"] = key
+    elif provider == "openai":
+        if base_url:
+            os.environ["OPENAI_BASE_URL"] = base_url
+        if key and key != "local":
+            os.environ["OPENAI_API_KEY"] = key
+    elif provider == "anthropic":
+        if base_url:
+            clean_ant = base_url.rstrip("/")
+            if clean_ant.endswith("/v1"):
+                clean_ant = clean_ant[:-3]
+            os.environ["ANTHROPIC_BASE_URL"] = clean_ant
+        if key and key != "local":
+            os.environ["ANTHROPIC_API_KEY"] = key
+    elif provider == "google" and not spec.startswith("google/vertex/"):
+        if key and key != "local":
+            os.environ["GEMINI_API_KEY"] = key
+            os.environ["GOOGLE_API_KEY"] = key
+    elif provider == "openrouter":
+        if base_url:
+            os.environ["OPENROUTER_BASE_URL"] = base_url
+        if key and key != "local":
+            os.environ["OPENROUTER_API_KEY"] = key

@@ -43,7 +43,7 @@ _PLACEHOLDER_URLS = frozenset(
 )
 _RIG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
-_RAW_SECRET_RE = re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.|hf_|ghp_|github_pat_|AKIA)[A-Za-z0-9_\-]{12,}\b")
+_RAW_SECRET_RE = re.compile(r"\b(?:sk-ant-|sk-or-|sk-|xai-|AIza|ya29\.|hf_|ghp_|github_pat_|AKIA)[A-Za-z0-9_.\-]{12,}\b")
 _DOTENV_LOCK = threading.Lock()
 
 
@@ -51,7 +51,7 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     if not path.is_file():
         return out
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -123,13 +123,14 @@ def get_env_status(path: str | Path | None = None, extra_vars: list[str] | tuple
 
 
 def set_env_var(path: str | Path | None, name: str, value: str, *, extra_vars: list[str] | tuple[str, ...] = ()) -> dict[str, dict[str, Any]]:
-    """Write or clear a managed or valid rig-referenced env var in gitignored dashboard/.env and live process env."""
+    """Write or clear a managed or explicitly rig-referenced env var in gitignored dashboard/.env and live process env."""
     clean_name = (name or "").strip()
-    if clean_name not in MANAGED_ENV_VARS and not _ENV_NAME_RE.match(clean_name):
-        raise ValueError(f"Unsupported env var name {name!r}; use uppercase A-Z, 0-9, _")
+    allowed_extra = {str(ev or "").strip() for ev in extra_vars if str(ev or "").strip() and _ENV_NAME_RE.match(str(ev or "").strip())}
+    if clean_name not in MANAGED_ENV_VARS and clean_name not in allowed_extra:
+        raise ValueError(f"Unsupported env var name {name!r}; only managed or rig-referenced api_key_env names are allowed")
     clean_val = (value or "").strip()
-    if "\n" in clean_val or "\r" in clean_val:
-        raise ValueError("Env var value must be a single line")
+    if "\n" in clean_val or "\r" in clean_val or "\x00" in clean_val:
+        raise ValueError("Env var value must be a single line without NUL characters")
     p = Path(path or os.environ.get("OPENLLMS_DOTENV_PATH") or DEFAULT_DOTENV_PATH)
     with _DOTENV_LOCK:
         cur = _parse_dotenv(p)
@@ -412,12 +413,12 @@ async def probe_single_rig(
     is_placeholder = base_url in _PLACEHOLDER_URLS
     headers: dict[str, str] = {}
     env_name = str(rig.get("api_key_env") or "")
-    if env_name:
-        tok = os.environ.get(env_name, "")
-    elif auth_mode != "none":
-        tok = os.environ.get("OPENLLMS_API_KEY", "")
-    else:
+    if auth_mode == "none":
         tok = ""
+    elif env_name:
+        tok = os.environ.get(env_name, "")
+    else:
+        tok = os.environ.get("OPENLLMS_API_KEY", "")
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     try:

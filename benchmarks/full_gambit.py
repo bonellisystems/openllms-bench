@@ -100,6 +100,10 @@ def main() -> int:
         ap.error("Use --out-dir instead of --out when running multiple suites")
     if bool(args.judge_url) != bool(args.judge_model) and (args.judge_provider in ("", "local", "openai-compat")):
         ap.error("Both --judge-url and --judge-model are required when configuring a local/openai-compat judge")
+    if args.judge_url and not args.judge_model:
+        ap.error("--judge-model is required when --judge-url is provided")
+    if args.judge_provider and not args.judge_model:
+        ap.error("--judge-model is required when --judge-provider is provided")
     if args.judge_api_key_env and not os.environ.get(args.judge_api_key_env, "").strip():
         ap.error(f"--judge-api-key-env {args.judge_api_key_env!r} is not set in environment")
 
@@ -138,19 +142,39 @@ def main() -> int:
             base_url, api_key = tgt["base_url"], tgt["api_key"]
 
         judge_client = None
-        if args.judge_url and args.judge_model:
-            j_prov = args.judge_provider or "openai-compat"
-            j_key = os.environ[args.judge_api_key_env].strip() if args.judge_api_key_env else (os.environ.get("OPENLLMS_API_KEY", "local") if j_prov == "local" else "local")
-            judge_client = OpenAICompatClient(
-                args.judge_url,
+        if args.judge_model:
+            j_prov = args.judge_provider or ("openai-compat" if args.judge_url else "local")
+            j_tgt = resolve_openai_compat_target(
+                j_prov,
                 args.judge_model,
-                api_key=j_key,
-                provider=j_prov,
-                timeout_s=60.0,
-                max_tokens=64,
-                no_template_kwargs=(j_prov != "local"),
+                url=args.judge_url,
+                auth_mode="none" if (j_prov in ("local", "openai-compat") and not args.judge_api_key_env) else "",
+                api_key_env=args.judge_api_key_env,
             )
-            stack.callback(judge_client.close)
+            if j_tgt["needs_bridge"]:
+                j_bridge = BridgeHandle(
+                    j_tgt["bridge_mode"],
+                    default_model=args.judge_model,
+                    max_concurrency=2 if j_tgt["bridge_mode"].startswith("cli-") else 4,
+                    timeout_s=max(120, args.timeout),
+                    api_key_env=args.judge_api_key_env,
+                    upstream_url=args.judge_url if j_tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.judge_url else "",
+                )
+                j_base, j_key = j_bridge.start()
+                stack.callback(j_bridge.stop)
+            else:
+                j_base, j_key = j_tgt["base_url"], j_tgt["api_key"]
+            judge_client = stack.enter_context(
+                OpenAICompatClient(
+                    j_base,
+                    args.judge_model,
+                    api_key=j_key,
+                    provider=j_prov,
+                    timeout_s=120.0,
+                    max_tokens=512,
+                    no_template_kwargs=not j_tgt["send_template_kwargs"],
+                )
+            )
 
         client = stack.enter_context(
             OpenAICompatClient(

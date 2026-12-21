@@ -57,7 +57,18 @@ async def stream(client, url, body, start):
 async def run(items, opts, payload):
     requests = batch(items, opts.concurrency)
     payload.update(stream=True, stream_options={"include_usage": True})
-    headers = {"Authorization": "Bearer " + os.environ.get("OPENLLMS_API_KEY", "local")}
+    auth_mode = str(getattr(opts, "auth_mode", "") or "")
+    api_key = str(getattr(opts, "api_key", "") or "")
+    api_key_env = str(getattr(opts, "api_key_env", "") or "")
+    if auth_mode == "none":
+        tok = api_key if (api_key and api_key != "local") else ""
+    elif api_key and api_key != "local":
+        tok = api_key
+    elif api_key_env:
+        tok = os.environ.get(api_key_env, "")
+    else:
+        tok = os.environ.get("OPENLLMS_API_KEY", "")
+    headers = {"Authorization": f"Bearer {tok}"} if tok else {}
     limits = httpx.Limits(max_connections=len(requests), max_keepalive_connections=8)
 
     async def one(item):

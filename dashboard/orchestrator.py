@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import re
 import signal
@@ -20,6 +21,8 @@ from benchmarks.frontier_scorecard import (
     aggregate_artifacts,
 )
 from benchmarks.provider_router import (
+    AUTH_MODES,
+    PROVIDERS,
     default_auth_mode_for,
     is_cli_provider,
     is_cloud_or_strict_openai,
@@ -34,6 +37,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_DIR = REPO_ROOT / "benchmarks"
 DEFAULT_RUNS_ROOT = REPO_ROOT / "results" / "dashboard" / "runs"
 
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@", re.IGNORECASE)
 _CLOUD_SECRET_ENV_VARS = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -41,7 +46,47 @@ _CLOUD_SECRET_ENV_VARS = (
     "GOOGLE_API_KEY",
     "XAI_API_KEY",
     "OPENROUTER_API_KEY",
+    "OPENLLMS_BRIDGE_TOKEN",
 )
+
+
+def _has_non_finite(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, list):
+        return any(_has_non_finite(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(_has_non_finite(v) for v in obj.values())
+    return False
+
+
+def _sanitize_non_finite(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, list):
+        return [_sanitize_non_finite(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _sanitize_non_finite(v) for k, v in obj.items()}
+    return obj
+
+
+def _sanitize_cmd_str(cmd: list[str]) -> str:
+    redacted: list[str] = []
+    hide_next = False
+    for tok in cmd:
+        if hide_next:
+            redacted.append("[REDACTED]")
+            hide_next = False
+            continue
+        if tok in ("--token-cmd", "--api-key"):
+            redacted.append(tok)
+            hide_next = True
+            continue
+        if tok.startswith(("--token-cmd=", "--api-key=")):
+            redacted.append(tok.split("=", 1)[0] + "=[REDACTED]")
+            continue
+        redacted.append(_URL_USERINFO_RE.sub(r"\1[REDACTED]@", redact_secrets(str(tok))))
+    return " ".join(redacted)
 
 _IQ_INDIVIDUAL: dict[str, tuple[str, str, str, int, str]] = {
     "iq_humaneval": ("HumanEval-164 Rush", "Coding & Terminal", "humaneval_rush", 164, "2"),
@@ -546,8 +591,8 @@ def _read_json_safe(path: str | Path) -> dict[str, Any] | None:
     if not p.is_file():
         return None
     try:
-        obj = json.loads(p.read_text(encoding="utf-8"))
-        return obj if isinstance(obj, dict) else None
+        obj = json.loads(p.read_text(encoding="utf-8-sig"))
+        return _sanitize_non_finite(obj) if isinstance(obj, dict) else None
     except Exception:
         return None
 
@@ -670,16 +715,24 @@ _IQ_PILLAR_TO_STAGE: dict[str, str] = {
 }
 
 
-def _sanitize_progress_event(ev: dict[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in ev.items():
-        if k == "message" and v is not None:
-            out[k] = redact_secrets(str(v))
-        elif isinstance(v, str):
-            out[k] = redact_secrets(v)
-        else:
-            out[k] = v
-    return out
+def _sanitize_progress_event(ev: Any) -> dict[str, Any]:
+    def _clean(obj: Any) -> Any:
+        if isinstance(obj, str):
+            return _URL_USERINFO_RE.sub(r"\1[REDACTED]@", redact_secrets(obj))
+        if isinstance(obj, float):
+            return obj if math.isfinite(obj) else None
+        if isinstance(obj, list):
+            return [_clean(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: _clean(v) for k, v in obj.items()}
+        return obj
+
+    if not isinstance(ev, dict):
+        return {}
+    cleaned = _clean(ev)
+    if "message" in cleaned and cleaned["message"] is not None:
+        cleaned["message"] = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", redact_secrets(str(cleaned["message"])))
+    return cleaned
 
 
 StageExecutor = Callable[[str, dict[str, Any], dict[str, Any], Path, Path, threading.Event, Callable[[dict[str, Any]], None]], tuple[int, str, str]]
@@ -782,6 +835,17 @@ class Orchestrator:
             raise ValueError(f"Unknown stage(s): {unknown}")
 
         provider = str(spec.get("provider") or rig.get("provider") or "local")
+        if provider not in PROVIDERS:
+            raise ValueError(f"Invalid provider {provider!r}; expected one of {PROVIDERS}")
+        auth_mode = str(spec.get("auth_mode") or rig.get("auth_mode") or default_auth_mode_for(provider))
+        if auth_mode not in AUTH_MODES:
+            raise ValueError(f"Invalid auth_mode {auth_mode!r}; expected one of {AUTH_MODES}")
+        if _has_non_finite(opts):
+            raise ValueError("options must not contain NaN or Infinity values")
+        for env_field in ("api_key_env", "judge_api_key_env"):
+            ev_name = str(opts.get(env_field) or "").strip()
+            if ev_name and not _ENV_NAME_RE.match(ev_name):
+                raise ValueError(f"Invalid {env_field} {ev_name!r}; pass an env var name (A-Z, 0-9, _), never a raw key")
         eff_url = str(opts.get("url") or rig.get("base_url") or "").strip()
         if is_cli_provider(provider) or (rig.get("kind") == "cloud_api" and not eff_url) or (rig.get("kind") == "local_rig" and not eff_url):
             bad_local = [s for s in stages if STAGES[s].get("local_only")]
@@ -798,12 +862,11 @@ class Orchestrator:
                 raise ValueError("options.concurrency must be >= 1")
             opts["concurrency"] = c_val
         if opts.get("temperature") not in (None, ""):
-            import math as _math
             try:
                 t_val = float(opts["temperature"])
             except (ValueError, TypeError) as exc:
                 raise ValueError("options.temperature must be a finite number") from exc
-            if not _math.isfinite(t_val):
+            if not math.isfinite(t_val):
                 raise ValueError("options.temperature must be finite")
             opts["temperature"] = t_val
         if preset in PRESETS and PRESETS[preset].get("iq_tier") and "iq_tier" not in opts:
@@ -811,7 +874,6 @@ class Orchestrator:
             if not spec.get("stages") or set(stages) == set(preset_stages):
                 opts["iq_tier"] = PRESETS[preset]["iq_tier"]
 
-        auth_mode = str(spec.get("auth_mode") or rig.get("auth_mode") or default_auth_mode_for(provider))
         if rig.get("base_url") and not opts.get("url"):
             opts["url"] = rig["base_url"]
         if rig.get("api_key_env") and not opts.get("api_key_env"):
@@ -951,20 +1013,46 @@ class Orchestrator:
         *,
         override_provider: str = "",
         override_env_name: str = "",
+        override_auth_mode: str = "",
+        keep_env_names: tuple[str, ...] | list[str] = (),
     ) -> dict[str, str]:
         child_env = os.environ.copy()
+        is_override = bool(override_provider)
         provider = override_provider or rec["provider"]
+        auth_mode = override_auth_mode or (
+            ("none" if (override_provider in ("local", "openai-compat") and not override_env_name) else default_auth_mode_for(override_provider))
+            if is_override
+            else str(rec.get("auth_mode") or default_auth_mode_for(provider))
+        )
+        # Never fall back to candidate credentials when building a judge override environment!
+        if is_override:
+            env_name = str(override_env_name or "").strip()
+        else:
+            env_name = str((rec.get("options") or {}).get("api_key_env") or rig.get("api_key_env") or "").strip()
+        keep_set = {str(x).strip() for x in keep_env_names if str(x or "").strip()}
+        if env_name and auth_mode != "none":
+            keep_set.add(env_name)
+
+        # Resolve OPENLLMS_API_KEY solely from the active target's auth policy before scrubbing.
         if provider in ("local", "openai-compat"):
-            # Resolve explicit credential BEFORE scrubbing cloud-named env vars.
-            env_name = override_env_name or str((rec.get("options") or {}).get("api_key_env") or rig.get("api_key_env") or "")
-            tok = os.environ.get(env_name, "") if env_name else (os.environ.get("OPENLLMS_API_KEY", "") if rec["auth_mode"] != "none" else "")
-            for secret_var in _CLOUD_SECRET_ENV_VARS:
-                if secret_var != override_env_name and secret_var != env_name:
-                    child_env.pop(secret_var, None)
+            if env_name and auth_mode != "none":
+                tok = os.environ.get(env_name, "")
+            elif not is_override and auth_mode != "none":
+                tok = os.environ.get("OPENLLMS_API_KEY", "")
+            else:
+                tok = ""
             if tok:
                 child_env["OPENLLMS_API_KEY"] = tok
             else:
                 child_env.pop("OPENLLMS_API_KEY", None)
+        else:
+            # Never leak ambient OPENLLMS_API_KEY to cloud APIs or CLI subscription targets.
+            child_env.pop("OPENLLMS_API_KEY", None)
+
+        # Scrub all unrelated cloud/bridge secrets for EVERY provider (incl. cloud & cli-*).
+        for secret_var in _CLOUD_SECRET_ENV_VARS:
+            if secret_var not in keep_set:
+                child_env.pop(secret_var, None)
         return child_env
 
     def _run_subprocess_cmd(
@@ -981,18 +1069,30 @@ class Orchestrator:
         stage_label: str,
         override_provider: str = "",
         override_env_name: str = "",
+        override_auth_mode: str = "",
+        keep_env_names: tuple[str, ...] | list[str] = (),
     ) -> tuple[int, str, str]:
         proc: subprocess.Popen[str] | None = None
         offset = progress_file.stat().st_size if progress_file.is_file() else 0
         with log_path.open("a", encoding="utf-8") as log_fh:
-            log_fh.write(f"$ {redact_secrets(' '.join(cmd))}\n")
+            log_fh.write(f"$ {_sanitize_cmd_str(cmd)}\n")
             log_fh.flush()
             popen_kwargs: dict[str, Any] = {
                 "cwd": str(REPO_ROOT),
+                "stdin": subprocess.DEVNULL,
                 "stdout": log_fh,
                 "stderr": subprocess.STDOUT,
                 "text": True,
-                "env": self._build_child_env(rec, rig, override_provider=override_provider, override_env_name=override_env_name),
+                "encoding": "utf-8",
+                "errors": "replace",
+                "env": self._build_child_env(
+                    rec,
+                    rig,
+                    override_provider=override_provider,
+                    override_env_name=override_env_name,
+                    override_auth_mode=override_auth_mode,
+                    keep_env_names=keep_env_names,
+                ),
             }
             if os.name != "nt":
                 popen_kwargs["start_new_session"] = True
@@ -1027,18 +1127,31 @@ class Orchestrator:
         on_event: Callable[[dict[str, Any]], None],
     ) -> tuple[int, str, str]:
         stage_pf = run_dir / f"progress_{stage}.jsonl"
+        opts = rec.get("options") or {}
         cmd, artifact_path = build_stage_command(stage, rec, rig, run_dir, stage_pf)
+        keep_vars: tuple[str, ...] = ()
+        if stage in GAMBIT_CATALOG and opts.get("judge_api_key_env"):
+            keep_vars = (str(opts["judge_api_key_env"]).strip(),)
         rc, art_path, err_msg = self._run_subprocess_cmd(
-            cmd, artifact_path, rec, rig, run_dir / f"{stage}.log", stage_pf, cancel_ev, on_event, stage_label=stage
+            cmd,
+            artifact_path,
+            rec,
+            rig,
+            run_dir / f"{stage}.log",
+            stage_pf,
+            cancel_ev,
+            on_event,
+            stage_label=stage,
+            keep_env_names=keep_vars,
         )
         if rc == 0 and stage == "omniscience_all":
-            opts = rec.get("options") or {}
             j_model = str(opts.get("judge_model") or "").strip()
             j_url = str(opts.get("judge_url") or "").strip()
             j_prov = str(opts.get("judge_provider") or "").strip() or ("openai-compat" if j_url else "local")
             if j_model and (j_url or j_prov != "local"):
                 judged_dir = run_dir / "mac_omniscience_judged"
                 j_env = str(opts.get("judge_api_key_env") or "").strip()
+                j_auth = "none" if (j_prov in ("local", "openai-compat") and not j_env) else default_auth_mode_for(j_prov)
                 jcmd = [
                     resolve_python_for(stage),
                     str(BENCH_DIR / "mac_bench.py"),
@@ -1047,12 +1160,15 @@ class Orchestrator:
                     "--judge-model", j_model,
                     "--judge-revision", str(opts.get("judge_revision") or "v1"),
                     "--provider", j_prov,
+                    "--auth-mode", j_auth,
                     "--out", str(judged_dir),
                 ]
                 if j_url:
                     jcmd.extend(["--url", j_url])
                 if j_env:
                     jcmd.extend(["--api-key-env", j_env])
+                if is_cloud_or_strict_openai(j_prov):
+                    jcmd.append("--no-template-kwargs")
                 j_pf = run_dir / "progress_omniscience_judge.jsonl"
                 jrc, _, jerr = self._run_subprocess_cmd(
                     jcmd,
@@ -1066,6 +1182,7 @@ class Orchestrator:
                     stage_label="omniscience_judge",
                     override_provider=j_prov,
                     override_env_name=j_env,
+                    override_auth_mode=j_auth,
                 )
                 if jrc != 0:
                     return jrc, art_path, jerr or f"Judge exited {jrc}"
@@ -1165,11 +1282,15 @@ class Orchestrator:
                         except (ValueError, TypeError):
                             comp = tot = leaks_v = errs_v = 0
                         if mapped and mapped in _iqs:
+                            sp_v = clean_ev.get("score_pct")
+                            tps_v = clean_ev.get("tps")
+                            sp_f = float(sp_v) if isinstance(sp_v, (int, float)) and not isinstance(sp_v, bool) and math.isfinite(sp_v) else None
+                            tps_f = float(tps_v) if isinstance(tps_v, (int, float)) and not isinstance(tps_v, bool) and math.isfinite(tps_v) else None
                             self.store.upsert_stage(
                                 run_id, target_st, status="running", pillar=pillar,
                                 completed=comp, total=tot or self._stage_expected_total(target_st, opts),
-                                score_pct=clean_ev.get("score_pct") if isinstance(clean_ev.get("score_pct"), (int, float)) else None,
-                                tps=clean_ev.get("tps") if isinstance(clean_ev.get("tps"), (int, float)) else None,
+                                score_pct=sp_f,
+                                tps=tps_f,
                                 leaks=leaks_v, errors=errs_v, message=str(clean_ev.get("message") or ""),
                             )
                         self._broadcast("stage_progress", {**clean_ev, "stage": target_st}, run_id=run_id, stage=target_st)
@@ -1194,7 +1315,7 @@ class Orchestrator:
                     for st in iq_stages_in_run:
                         tot_st = self._stage_expected_total(st, opts)
                         self.store.upsert_stage(run_id, st, status="done", completed=tot_st, total=tot_st, artifact_path=art_path, message="Completed")
-                        self._broadcast("stage_done", {"stage": st, "status": "done", "artifact_path": art_path, "total": tot_st, "completed": tot_st}, run_id=run_id, stage=st)
+                        self._broadcast("stage_done", {"stage": st, "status": "done", "artifact": Path(art_path).name, "total": tot_st, "completed": tot_st}, run_id=run_id, stage=st)
                     continue
 
                 default_total = self._stage_expected_total(stage, opts)
@@ -1211,8 +1332,8 @@ class Orchestrator:
                         errs_v = int(clean_ev.get("errors") or 0)
                     except (ValueError, TypeError):
                         return
-                    sp_v = clean_ev.get("score_pct") if isinstance(clean_ev.get("score_pct"), (int, float)) and not isinstance(clean_ev.get("score_pct"), bool) else None
-                    tps_v = clean_ev.get("tps") if isinstance(clean_ev.get("tps"), (int, float)) and not isinstance(clean_ev.get("tps"), bool) else None
+                    sp_v = clean_ev.get("score_pct") if isinstance(clean_ev.get("score_pct"), (int, float)) and not isinstance(clean_ev.get("score_pct"), bool) and math.isfinite(clean_ev.get("score_pct")) else None
+                    tps_v = clean_ev.get("tps") if isinstance(clean_ev.get("tps"), (int, float)) and not isinstance(clean_ev.get("tps"), bool) and math.isfinite(clean_ev.get("tps")) else None
                     clean_ev.update({"stage": st, "completed": comp, "total": tot_val, "score_pct": sp_v, "tps": tps_v, "leaks": leaks_v, "errors": errs_v})
                     self.store.upsert_stage(
                         run_id, st,
@@ -1246,7 +1367,7 @@ class Orchestrator:
                 self.store.upsert_stage(
                     run_id, stage, status="done", completed=tot, total=tot, artifact_path=art_path, message="Completed",
                 )
-                self._broadcast("stage_done", {"stage": stage, "status": "done", "artifact_path": art_path, "completed": tot, "total": tot}, run_id=run_id, stage=stage)
+                self._broadcast("stage_done", {"stage": stage, "status": "done", "artifact": Path(art_path).name, "completed": tot, "total": tot}, run_id=run_id, stage=stage)
 
             if cancel_ev.is_set() and final_status == "done":
                 final_status = "cancelled"

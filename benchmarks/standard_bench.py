@@ -359,7 +359,12 @@ def stream_chat(
             body["top_logprobs"] = top_logprobs
 
     hdrs = {"Content-Type": "application/json"}
-    key = api_key if api_key is not None else (os.getenv("OPENLLMS_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
+    if api_key is not None:
+        key = api_key
+    else:
+        key = os.getenv("OPENLLMS_API_KEY") or ""
+        if not key and "api.openai.com" in (base_url or "").lower():
+            key = os.getenv("OPENAI_API_KEY") or ""
     if key:
         hdrs["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(
@@ -679,10 +684,12 @@ def collect_config(args):
             "quantization": q_summary,
         }
 
-    proc_cmd = run_cmd(["ps", "-o", "args=", "-p", str(args.server_pid)]) if args.server_pid else ""
+    raw_cmd = run_cmd(["ps", "-o", "args=", "-p", str(args.server_pid)]) if args.server_pid else ""
+    proc_cmd = re.sub(r"(--(?:api[-_]?key|token|auth[-_]?token|bearer)(?:\s+|=))(\S+)", r"\1[REDACTED]", raw_cmd, flags=re.IGNORECASE)
+    proc_cmd = re.sub(r"(https?://)[^/\s:@]+:[^/\s@]+@", r"\1[REDACTED]@", proc_cmd, flags=re.IGNORECASE)
     banner_lines = []
     if args.server_log and Path(args.server_log).exists():
-        txt = Path(args.server_log).read_text(errors="replace").splitlines()
+        txt = Path(args.server_log).read_text(encoding="utf-8", errors="replace").splitlines()
         for ln in txt[:80]:
             if any(k in ln for k in ("serving ", "prompt cache:", "wired", "DFlash", "wide", "int8", "MTP", "streams of", "kv")):
                 banner_lines.append(ln)
@@ -693,25 +700,34 @@ def collect_config(args):
         "top_k": args.top_k,
         "min_p": args.min_p,
     }
-    tf_env = {k: v for k, v in sorted(os.environ.items()) if k.startswith(("TF_", "GLM_", "DS_"))}
+    _SECRET_ENV_SUBS = ("KEY", "TOKEN", "SECRET", "PASS", "CREDENTIAL", "AUTH")
+    tf_env = {
+        k: v
+        for k, v in sorted(os.environ.items())
+        if k.startswith(("TF_", "GLM_", "DS_"))
+        and not k.startswith("TF_VAR_")
+        and not any(s in k.upper() for s in _SECRET_ENV_SUBS)
+    }
     return {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "label": args.label,
         "model": args.model,
-        "url": args.url,
+        "url": re.sub(r"(https?://)[^/\s:@]+:[^/\s@]+@", r"\1[REDACTED]@", str(args.url or "")),
         "hardware": hw,
-        "engine_bin": args.engine_bin,
-        "engine_git": engine_git,
+        "engine_bin": Path(args.engine_bin).name if args.engine_bin else "",
+        "engine_git": {**engine_git, "repo": Path(engine_git["repo"]).name} if engine_git.get("repo") else engine_git,
         "server_pid": args.server_pid,
         "server_cmdline": proc_cmd,
-        "server_log": args.server_log,
+        "server_log": Path(args.server_log).name if args.server_log else "",
         "server_banner": banner_lines[:20],
         "kv_cache_quant": args.kv_quant,
         "speculative_flags": args.spec_flags,
         "prefix_cache_enabled": args.prefix_cache,
-        "model_config": model_cfg,
+        "model_config": {**model_cfg, "model_dir": Path(model_cfg["model_dir"]).name} if model_cfg.get("model_dir") else model_cfg,
         "sampling": sampling,
         "env_overrides": tf_env,
+        "send_template_kwargs": _SEND_TEMPLATE_KWARGS,
+        "code_sandbox": _CODE_SANDBOX_MODE,
     }
 
 
@@ -2127,7 +2143,7 @@ def main():
     p.add_argument("--min-p", type=float, default=None)
     p.add_argument("--save-logprobs", default="")
     p.add_argument("--baseline-logprobs", default="")
-    p.add_argument("--api-key", default=os.getenv("OPENLLMS_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
+    p.add_argument("--api-key", default=os.getenv("OPENLLMS_API_KEY") or "")
     p.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
     p.add_argument("--code-sandbox", choices=("auto", "docker", "local"), default="auto", help="Code spot-check sandbox: auto (sandbox-exec on macOS, docker then local on Linux), docker, or local")
     p.add_argument("--timeout", type=int, default=3600)
@@ -2144,6 +2160,8 @@ def main():
 
     if args.api_key:
         os.environ["OPENLLMS_API_KEY"] = args.api_key
+    else:
+        os.environ.pop("OPENLLMS_API_KEY", None)
     global _SEND_TEMPLATE_KWARGS, _CODE_SANDBOX_MODE
     _SEND_TEMPLATE_KWARGS = not args.no_template_kwargs
     _CODE_SANDBOX_MODE = args.code_sandbox

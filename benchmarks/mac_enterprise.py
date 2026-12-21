@@ -269,6 +269,18 @@ def agent(item, client, args, payload, tools, invoke):
     error_detail = None
     served_model = None
     turns_used = 0
+    auth_mode = str(getattr(args, "auth_mode", "") or "")
+    api_key = str(getattr(args, "api_key", "") or "")
+    api_key_env = str(getattr(args, "api_key_env", "") or "")
+    if auth_mode == "none":
+        tok = api_key if (api_key and api_key != "local") else ""
+    elif api_key and api_key != "local":
+        tok = api_key
+    elif api_key_env:
+        tok = os.environ.get(api_key_env, "")
+    else:
+        tok = os.getenv("OPENLLMS_API_KEY", "")
+    req_headers = {"Authorization": f"Bearer {tok}"} if tok else {}
     for turn in range(1, MAX_TURNS + 1):
         remaining = args.timeout - (time.perf_counter() - start)
         if remaining <= 0:
@@ -277,7 +289,7 @@ def agent(item, client, args, payload, tools, invoke):
         turns_used = turn
         try:
             r = client.post(args.url + "/chat/completions", timeout=remaining,
-                            headers={"Authorization": "Bearer " + os.getenv("OPENLLMS_API_KEY", "local")},
+                            headers=req_headers,
                             json=dict(payload, model=args.model, messages=messages, tools=tools))
             body = r.raise_for_status().json()
         except httpx.TimeoutException:
