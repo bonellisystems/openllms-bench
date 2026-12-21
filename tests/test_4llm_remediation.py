@@ -531,6 +531,40 @@ class TestWave4BridgeCardsAndDashboard(unittest.TestCase):
         self.assertIsNone(signal.signal(signal.SIGALRM, lambda *_: None))
         self.assertEqual(signal.alarm(5), 0)
 
+    def test_tool_audit_c2_wrong_or_empty_calls_no_unbound_local(self) -> None:
+        c1_ok = (200, {
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'}}],
+                },
+            }],
+        }, 0.05)
+        c3_ok = (200, {
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": '{"city": "Tokyo", "population_millions": 14, "is_capital": true}'},
+            }],
+        }, 0.05)
+        c2_empty = (200, {"choices": [{"finish_reason": "stop", "message": {"content": "Tokyo is nice."}}]}, 0.05)
+        c2_wrong = (200, {
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "content": "",
+                    "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'}}],
+                },
+            }],
+        }, 0.05)
+
+        for c2_resp in (c2_empty, c2_wrong):
+            with mock.patch.object(ta, "http_json", side_effect=[c1_ok, c2_resp, c3_ok]):
+                res = ta.test_c_forced_and_schema("http://127.0.0.1:0", "m")
+            self.assertFalse(res["named"]["pass"])
+            self.assertTrue(res["json_schema"]["pass"])
+            self.assertFalse(res["pass"])
+
 
 if __name__ == "__main__":
     unittest.main()

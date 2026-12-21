@@ -509,6 +509,8 @@ def test_c_forced_and_schema(base_url, model, extra_body=None, think_max_tokens=
         msg2 = ch2.get("message") or {}
         tcs = msg2.get("tool_calls") or []
         leaks2 = check_leaks(msg2.get("content") or "") + check_leaks(msg2.get("reasoning_content") or msg2.get("reasoning") or "")
+        name = None
+        ok2 = False
         if len(tcs) == 1 and isinstance(tcs[0], dict) and isinstance(tcs[0].get("function"), dict):
             name = tcs[0]["function"].get("name")
             if name == "get_time":
@@ -526,8 +528,6 @@ def test_c_forced_and_schema(base_url, model, extra_body=None, think_max_tokens=
                     and ch2.get("finish_reason") == "tool_calls"
                     and not leaks2
                 )
-        else:
-            name = None
         out["named"] = {"pass": ok2, "http": c2, "name": name, "n_calls": len(tcs), "finish_reason": ch2.get("finish_reason"), "leaks": leaks2}
     else:
         out["named"] = {"pass": False, "http": c2, "error": str(r2)[:200]}

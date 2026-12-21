@@ -599,6 +599,58 @@ def build_stage_command(
     raise ValueError(f"Unknown stage {stage!r}")
 
 
+def _is_completed_gate_receipt(stage: str, art_doc: dict[str, Any] | None) -> tuple[bool, str]:
+    """Recognize live compliance/speed gate receipts that finished cleanly but exited 1 on model failure."""
+    if not isinstance(art_doc, dict) or not art_doc:
+        return False, ""
+    if stage == "tool_audit":
+        summ = art_doc.get("summary")
+        tests = art_doc.get("tests")
+        if not isinstance(summ, dict) or not isinstance(tests, dict):
+            return False, ""
+        try:
+            total = int(summ.get("total") or 0)
+            passed = int(summ.get("passed") or 0)
+        except (ValueError, TypeError):
+            return False, ""
+        if total <= 0:
+            return False, ""
+
+        def _saw_live_response(obj: Any) -> bool:
+            if not isinstance(obj, dict):
+                return False
+            if obj.get("http") == 200:
+                return True
+            for k in ("turns", "n_chunks"):
+                v = obj.get(k)
+                if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                    return True
+            return any(_saw_live_response(v) for v in obj.values() if isinstance(v, dict))
+
+        if passed > 0 or any(_saw_live_response(v) for v in tests.values()):
+            return True, f"{passed}/{total} passed (gate failed)"
+        return False, ""
+    if stage == "c1_5w":
+        off = art_doc.get("off")
+        on = art_doc.get("on")
+        if not isinstance(off, dict) and not isinstance(on, dict):
+            return False, ""
+        for mode_obj in (off, on):
+            if not isinstance(mode_obj, dict):
+                continue
+            workloads = mode_obj.get("workloads")
+            if isinstance(workloads, dict):
+                for w in workloads.values():
+                    if isinstance(w, dict):
+                        try:
+                            if int(w.get("ok") or 0) > 0:
+                                return True, "Completed with compliance/leak gate failure"
+                        except (ValueError, TypeError):
+                            continue
+        return False, ""
+    return False, ""
+
+
 def _read_json_safe(path: str | Path) -> dict[str, Any] | None:
     p = Path(path)
     if not p.is_file():
@@ -1432,6 +1484,31 @@ class Orchestrator:
                     final_error = "Cancelled by user"
                     break
                 if rc != 0:
+                    if rc == 1 and self._stage_executor is None:
+                        art_doc = _read_json_safe(art_path)
+                        is_gate_ok, gate_msg = _is_completed_gate_receipt(stage, art_doc)
+                        if is_gate_ok:
+                            stage_artifacts[stage] = art_path
+                            cur_row = next((s for s in (self.store.get_run(run_id) or {}).get("stage_progress", []) if s["stage"] == stage), {})
+                            comp_g = int(cur_row.get("completed") or 0)
+                            tot_g = int(cur_row.get("total") or default_total)
+                            errs_g = max(1, int(cur_row.get("errors") or 0))
+                            self.store.upsert_stage(
+                                run_id, stage, status="failed",
+                                completed=comp_g, total=tot_g,
+                                score_pct=cur_row.get("score_pct"),
+                                tps=cur_row.get("tps"),
+                                leaks=int(cur_row.get("leaks") or 0),
+                                errors=errs_g,
+                                artifact_path=art_path,
+                                message=gate_msg,
+                            )
+                            self._broadcast(
+                                "stage_done",
+                                {"stage": stage, "status": "failed", "artifact": Path(art_path).name, "completed": comp_g, "total": tot_g, "message": gate_msg},
+                                run_id=run_id, stage=stage,
+                            )
+                            continue
                     self.store.upsert_stage(run_id, stage, status="failed", errors=1, message=redact_secrets(err), artifact_path=art_path)
                     final_status = "failed"
                     final_error = redact_secrets(err)
