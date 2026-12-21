@@ -140,16 +140,18 @@ def one_stream(
         if not no_template_kwargs:
             payload["chat_template_kwargs"] = {"enable_thinking": True}
 
-    base = url.rstrip("/")
-    for suffix in ("/v1/chat/completions", "/chat/completions"):
-        if base.endswith(suffix):
-            base = base[:-len(suffix)]
-            break
-    endpoint = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+    try:
+        from provider_router import normalize_v1_url
+    except ImportError:
+        from benchmarks.provider_router import normalize_v1_url
+    endpoint = f"{normalize_v1_url(url)}/chat/completions"
+    hdrs = {"Content-Type": "application/json"}
+    if api_key:
+        hdrs["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key or 'openllms'}"},
+        headers=hdrs,
         method="POST",
     )
     if barrier is not None:
@@ -158,6 +160,7 @@ def one_stream(
         except threading.BrokenBarrierError:
             pass
     t0 = time.perf_counter()
+    deadline = t0 + 300.0
     ttft = None
     last_token = None
     stream = StreamState(max_tok)
@@ -166,6 +169,8 @@ def one_stream(
     try:
         with urllib.request.urlopen(req, timeout=300) as r:
             for raw in r:
+                if time.perf_counter() > deadline:
+                    raise TimeoutError("stream exceeded 300s deadline")
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     if not saw_sse and line and len(non_sse_lines) < 16:
@@ -234,10 +239,19 @@ def main() -> int:
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--slo-ttft-s", type=float, default=2.0)
     ap.add_argument("--slo-min-per-stream", type=float, default=15.0)
-    ap.add_argument("--api-key", default=os.environ.get("OPENLLMS_API_KEY", "openllms"))
+    ap.add_argument("--auth-mode", default="", help="api_key, oauth_adc, bearer_oauth, cli_headless, none")
+    ap.add_argument("--api-key", default=None)
     ap.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
     ap.add_argument("--out", default="results/concurrency_slo.json")
     args = ap.parse_args()
+
+    eff_api_key = ""
+    if args.auth_mode == "none":
+        eff_api_key = ""
+    elif args.api_key is not None:
+        eff_api_key = args.api_key
+    else:
+        eff_api_key = os.environ.get("OPENLLMS_API_KEY", "")
 
     emitter = None
     if args.progress_file:
@@ -250,8 +264,11 @@ def main() -> int:
     backends = [u.strip() for u in args.backends.split(",") if u.strip()]
     levels = [int(x) for x in args.levels.split(",") if x.strip()]
     if (not levels or not backends or min(levels) < 1 or levels != sorted(set(levels))
-            or args.max_tokens < 1 or args.warmup < 0 or not 0 <= args.temperature <= 2):
-        ap.error("Provide backends, increasing positive levels, a positive token budget, nonnegative warmup, and valid temperature")
+            or args.max_tokens < 1 or args.warmup < 0
+            or not math.isfinite(args.temperature) or not 0 <= args.temperature <= 2
+            or not math.isfinite(args.slo_ttft_s) or args.slo_ttft_s <= 0
+            or not math.isfinite(args.slo_min_per_stream) or args.slo_min_per_stream <= 0):
+        ap.error("Provide backends, increasing positive levels, positive token budget, nonnegative warmup, valid temperature, and positive finite SLO gates")
 
     if max(levels) >= 128:
         try:
@@ -269,12 +286,13 @@ def main() -> int:
         one_stream(
             backends[w % len(backends)], args.model, -(w + 1),
             max_tok=min(64, args.max_tokens), thinking=args.thinking, temperature=args.temperature,
-            api_key=args.api_key, no_template_kwargs=args.no_template_kwargs,
+            api_key=eff_api_key, no_template_kwargs=args.no_template_kwargs,
             no_reasoning_effort=args.no_reasoning_effort,
         )
 
     rows: list[dict[str, Any]] = []
     cum_errors = 0
+    seen_served_models: set[str] = set()
     for level_idx, c in enumerate(levels, start=1):
         tasks = [(backends[i % len(backends)], i) for i in range(c)]
         barrier = threading.Barrier(c) if c > 1 else None
@@ -285,7 +303,7 @@ def main() -> int:
                     lambda x: one_stream(
                         x[0], args.model, x[1],
                         max_tok=args.max_tokens, thinking=args.thinking, temperature=args.temperature,
-                        api_key=args.api_key, no_template_kwargs=args.no_template_kwargs,
+                        api_key=eff_api_key, no_template_kwargs=args.no_template_kwargs,
                         no_reasoning_effort=args.no_reasoning_effort,
                         barrier=barrier,
                     ),
@@ -312,7 +330,8 @@ def main() -> int:
         p50 = percentile(ttfts, 50)
         p95 = percentile(ttfts, 95)
         models = sorted({r["served_model"] for r in ok_res if r.get("served_model")})
-        slo_ok = (errs == 0 and len(models) <= 1 and peak == c and p95 is not None and p95 < args.slo_ttft_s
+        seen_served_models.update(models)
+        slo_ok = (errs == 0 and len(seen_served_models) <= 1 and peak == c and p95 is not None and p95 < args.slo_ttft_s
                   and per_stream_wall >= args.slo_min_per_stream)
         err_samples = sorted({str(r.get("err") or "")[:160] for r in res if not r["ok"] and r.get("err")})[:5]
         row = {
@@ -389,6 +408,7 @@ def main() -> int:
                 "rows": rows,
             },
             indent=2,
+            allow_nan=False,
         ),
         encoding="utf-8",
     )

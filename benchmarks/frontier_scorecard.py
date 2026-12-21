@@ -31,13 +31,13 @@ from typing import Any
 
 try:
     from . import quant_compare as qc
-    from .provider_router import redact_secrets
+    from .provider_router import default_auth_mode_for, redact_secrets, transport_for
 except ImportError:
     _BENCH_DIR = Path(__file__).resolve().parent
     if str(_BENCH_DIR) not in sys.path:
         sys.path.insert(0, str(_BENCH_DIR))
     import quant_compare as qc  # type: ignore
-    from provider_router import redact_secrets  # type: ignore
+    from provider_router import default_auth_mode_for, redact_secrets, transport_for  # type: ignore
 
 SCHEMA_VERSION = "openllms-frontier-scorecard/3.1"
 
@@ -81,8 +81,57 @@ def _finite_num(val: Any) -> float | None:
 
 def compute_aa_omniscience_index(accuracy_pct: float, non_hallucination_pct: float) -> float:
     """AA Intelligence Index v5.1 formula scaled 0-100: (10*acc + 5*(1-halluc)) / 15 * 100."""
-    val = (2.0 / 3.0) * float(accuracy_pct) + (1.0 / 3.0) * float(non_hallucination_pct)
+    acc = float(accuracy_pct)
+    non_halluc = float(non_hallucination_pct)
+    if not (math.isfinite(acc) and math.isfinite(non_halluc)):
+        raise ValueError(f"Non-finite Omniscience index inputs: acc={accuracy_pct!r}, non_halluc={non_hallucination_pct!r}")
+    val = (2.0 / 3.0) * acc + (1.0 / 3.0) * non_halluc
     return round(max(0.0, min(100.0, val)), 2)
+
+
+def _parse_iso_dt(val: Any) -> datetime | None:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _rel_receipt_path(raw: str | Path) -> str:
+    s = str(raw).strip()
+    if not s:
+        return ""
+    p = Path(s)
+    if not p.is_absolute():
+        return p.as_posix()
+    try:
+        return p.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except Exception:
+        return p.name
+
+
+def _has_unique_row_ids(rows: list[Any]) -> bool:
+    if not rows:
+        return False
+    seen: set[str] = set()
+    for r in rows:
+        if not isinstance(r, dict):
+            return False
+        raw_id = r.get("id")
+        if raw_id is None:
+            return False
+        sid = str(raw_id).strip()
+        if not sid or sid in seen:
+            return False
+        seen.add(sid)
+    return True
 
 
 def _extract_holdout_area_breakdown(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -90,7 +139,7 @@ def _extract_holdout_area_breakdown(doc: dict[str, Any]) -> dict[str, dict[str, 
     items = doc.get("items") or []
     area_by_id: dict[str, str] = {}
     if isinstance(doc.get("ids"), list) and isinstance(doc.get("areas"), list) and len(doc["ids"]) == len(doc["areas"]):
-        area_by_id = {str(k): str(v) for k, v in zip(doc["ids"], doc["areas"])}
+        area_by_id = {str(k): str(v) for k, v in zip(doc["ids"], doc["areas"]) if k is not None}
     elif items:
         for it in items:
             if isinstance(it, dict) and it.get("id") is not None and "area" in it:
@@ -116,29 +165,43 @@ def _extract_holdout_metrics(doc: dict[str, Any]) -> dict[str, Any]:
     schema = str(doc.get("schema") or "")
     rows = doc.get("rows") or []
     total = len(rows)
+    ids_ok = _has_unique_row_ids(rows)
     if schema.startswith("openllms-mac/"):
         summ = doc.get("summary") or {}
+        counts = summ.get("outcomes") or {}
         state = str(summ.get("state") or "unknown")
+        has_err = (
+            total == 0
+            or not ids_ok
+            or int(counts.get("error") or 0) > 0
+            or int(counts.get("pending") or 0) > 0
+            or int(counts.get("timeout") or 0) > 0
+        )
+        eff_state = "invalid" if has_err else state
         solved = summ.get("solved")
         pass_pct = _finite_num(summ.get("pass_pct"))
-        if pass_pct is None and isinstance(solved, int) and total > 0:
+        if pass_pct is None and isinstance(solved, int) and not isinstance(solved, bool) and total > 0:
             pass_pct = round(100.0 * solved / total, 2)
         return {
             "source_schema": schema,
-            "state": state,
+            "state": eff_state,
             "n": total,
-            "n_scored": total if state == "scored" else 0,
+            "n_scored": total if eff_state == "scored" else 0,
             "solved": solved,
-            "score_pct": pass_pct if state == "scored" else None,
+            "score_pct": pass_pct if eff_state == "scored" else None,
             "wall_clock_s": _finite_num(doc.get("wall_s")),
             "areas": _extract_holdout_area_breakdown(doc),
         }
     if schema.startswith("openllms-paired/"):
         summ = qc.summary(doc) if rows else {}
         counts = summ.get("outcomes") or {}
-        has_err = any(k in counts for k in ("error", "pending")) or counts.get("timeout") == total
+        has_err = (
+            total == 0
+            or not ids_ok
+            or any(int(counts.get(k) or 0) > 0 for k in ("error", "pending", "timeout"))
+        )
         solved = summ.get("solved")
-        pass_pct = round(100.0 * solved / total, 2) if (not has_err and isinstance(solved, int) and total > 0) else None
+        pass_pct = round(100.0 * solved / total, 2) if (not has_err and isinstance(solved, int) and not isinstance(solved, bool) and total > 0) else None
         return {
             "source_schema": schema,
             "state": "invalid" if has_err else "scored",
@@ -156,22 +219,26 @@ def _paired_holdout_diff(ref_doc: dict[str, Any], cand_doc: dict[str, Any]) -> d
     """Compute exact paired McNemar + Bonett-Price 95% CI across two holdout receipts."""
     ref_rows = ref_doc.get("rows") or []
     cand_rows = cand_doc.get("rows") or []
-    ref_ids = [str(r["id"]) for r in ref_rows if isinstance(r, dict) and r.get("id") is not None]
-    cand_ids = [str(r["id"]) for r in cand_rows if isinstance(r, dict) and r.get("id") is not None]
-    if len(ref_ids) != len(set(ref_ids)):
-        raise ValueError("Reference holdout receipt contains duplicate item IDs")
-    if len(cand_ids) != len(set(cand_ids)):
-        raise ValueError("Candidate holdout receipt contains duplicate item IDs")
-    ref_by_id = {str(r["id"]): r for r in ref_rows if isinstance(r, dict) and r.get("id") is not None}
-    cand_by_id = {str(r["id"]): r for r in cand_rows if isinstance(r, dict) and r.get("id") is not None}
+    if not _has_unique_row_ids(ref_rows):
+        raise ValueError("Reference holdout receipt contains missing, blank, or duplicate item IDs")
+    if not _has_unique_row_ids(cand_rows):
+        raise ValueError("Candidate holdout receipt contains missing, blank, or duplicate item IDs")
+    ref_ids = [str(r["id"]).strip() for r in ref_rows]
+    cand_ids = [str(r["id"]).strip() for r in cand_rows]
+    ref_by_id = {str(r["id"]).strip(): r for r in ref_rows}
+    cand_by_id = {str(r["id"]).strip(): r for r in cand_rows}
     if not ref_ids or set(ref_ids) != set(cand_by_id.keys()):
         raise ValueError("Reference and candidate holdout receipts do not share identical item IDs")
 
     area_map: dict[str, str] = {}
-    if isinstance(ref_doc.get("ids"), list) and isinstance(ref_doc.get("areas"), list):
-        area_map = dict(zip(map(str, ref_doc["ids"]), map(str, ref_doc["areas"])))
+    if isinstance(ref_doc.get("ids"), list) and isinstance(ref_doc.get("areas"), list) and len(ref_doc["ids"]) == len(ref_doc["areas"]):
+        area_map = {str(k).strip(): str(v) for k, v in zip(ref_doc["ids"], ref_doc["areas"]) if k is not None}
     elif isinstance(ref_doc.get("items"), list):
-        area_map = {str(it["id"]): str(it["area"]) for it in ref_doc["items"] if isinstance(it, dict) and "id" in it}
+        area_map = {
+            str(it["id"]).strip(): str(it.get("area", "unknown"))
+            for it in ref_doc["items"]
+            if isinstance(it, dict) and it.get("id") is not None
+        }
 
     pairs = [(ref_by_id[i], cand_by_id[i]) for i in ref_ids]
     groups = [area_map.get(i, "unknown") for i in ref_ids]
@@ -231,19 +298,54 @@ def aggregate_artifacts(
     saw_leaks = False
     saw_errors = False
 
-    # Reject cross-model candidate receipt mixing before aggregating.
+    # Reject cross-model, cross-pack, cross-machine, or cross-effort receipt mixing before aggregating.
+    scored_sources = (*all_iq_docs, ifbench_doc, holdout_doc, omniscience_doc, screen_doc, benchcad_doc, svg_doc, *(gambit_docs or {}).values())
+    all_sources = (*scored_sources, c1_doc, concurrency_doc, tool_audit_doc, prefill_doc)
+
     cand_models: set[str] = set()
-    for src in (*all_iq_docs, ifbench_doc, holdout_doc, omniscience_doc, screen_doc, benchcad_doc, svg_doc, *(gambit_docs or {}).values()):
+    cand_packs: set[str] = set()
+    cand_machines: set[str] = set()
+    cand_efforts: set[str] = set()
+    for src in all_sources:
         if not isinstance(src, dict):
             continue
         rm = str(src.get("model") or "").strip()
         if rm:
             cand_models.add(rm)
+        rp = str(src.get("pack") or "").strip()
+        if rp:
+            cand_packs.add(rp)
+        rmach = str(src.get("machine_id") or (src.get("config") or {}).get("machine") or "").strip()
+        if rmach:
+            cand_machines.add(rmach)
+    for src in scored_sources:
+        if not isinstance(src, dict):
+            continue
+        cfg = src.get("config") or {}
+        req = cfg.get("request") if isinstance(cfg.get("request"), dict) else {}
+        reff = str(src.get("effort") or cfg.get("effort") or "").strip().lower()
+        if not reff and isinstance(req, dict) and req.get("reasoning_effort"):
+            reff = str(req["reasoning_effort"]).strip().lower()
+            if reff == "none":
+                reff = "off"
+        if reff and reff != "default":
+            cand_efforts.add(reff)
     if len(cand_models) > 1:
         raise ValueError(f"Cannot aggregate receipts from multiple models: {sorted(cand_models)}")
+    explicit_model = model.strip()
+    if explicit_model and cand_models and cand_models != {explicit_model}:
+        raise ValueError(f"Explicit model {explicit_model!r} mismatches receipt model(s): {sorted(cand_models)}")
+    if len(cand_packs) > 1:
+        raise ValueError(f"Cannot aggregate receipts from multiple packs: {sorted(cand_packs)}")
+    if len(cand_machines) > 1:
+        raise ValueError(f"Cannot aggregate receipts from multiple machines: {sorted(cand_machines)}")
+    if len(cand_efforts) > 1:
+        raise ValueError(f"Cannot aggregate receipts from multiple effort levels: {sorted(cand_efforts)}")
 
-    # Infer provenance from primary receipts and Full Gambit receipts when omitted
-    for src in (*all_iq_docs, ifbench_doc, holdout_doc, omniscience_doc, screen_doc, benchcad_doc, svg_doc, *(gambit_docs or {}).values()):
+    # Infer provenance and earliest/latest timestamps from receipts when omitted
+    started_dts: list[tuple[datetime, str]] = []
+    finished_dts: list[tuple[datetime, str]] = []
+    for src in all_sources:
         if not isinstance(src, dict):
             continue
         if not model and src.get("model"):
@@ -259,10 +361,18 @@ def aggregate_artifacts(
             auth_mode = str(sc["auth_mode"])
         if not transport and (sc.get("transport") or src.get("transport")):
             transport = str(sc.get("transport") or src.get("transport"))
-        if not started_at and (src.get("started_at") or src.get("started")):
-            started_at = str(src.get("started_at") or src.get("started"))
-        if src.get("finished_at"):
-            finished_at = str(src["finished_at"])
+        s_raw = src.get("started_at") or src.get("started")
+        s_dt = _parse_iso_dt(s_raw)
+        if s_dt is not None and isinstance(s_raw, str):
+            started_dts.append((s_dt, s_raw))
+        f_raw = src.get("finished_at")
+        f_dt = _parse_iso_dt(f_raw)
+        if f_dt is not None and isinstance(f_raw, str):
+            finished_dts.append((f_dt, f_raw))
+    if started_dts:
+        started_at = min(started_dts, key=lambda pair: pair[0])[1]
+    if finished_dts:
+        finished_at = max(finished_dts, key=lambda pair: pair[0])[1]
 
     # 1. Continuity IQ v2 + merged individual iq_* receipts
     if not all_iq_docs:
@@ -270,10 +380,10 @@ def aggregate_artifacts(
     else:
         for doc in all_iq_docs:
             ds = dict(doc.get("summary") or {})
-            if isinstance(ds.get("dsml_leaks"), int):
+            if isinstance(ds.get("dsml_leaks"), int) and not isinstance(ds.get("dsml_leaks"), bool):
                 total_dsml_leaks += ds["dsml_leaks"]
                 saw_leaks = True
-            if isinstance(ds.get("sample_errors"), int):
+            if isinstance(ds.get("sample_errors"), int) and not isinstance(ds.get("sample_errors"), bool):
                 total_sample_errors += ds["sample_errors"]
                 saw_errors = True
             if not iq_summary:
@@ -286,25 +396,58 @@ def aggregate_artifacts(
             tier = doc.get("tier")
             st = str(ds.get("suite_status") or "")
             iq_pillars = doc.get("pillars") or {}
-            is_full_t2 = str(tier) == "2" and st == "complete" and bool(iq_pillars)
+            bench_rows = [b for b in (doc.get("benchmarks") or []) if isinstance(b, dict)]
+            iq_benches = {str(b.get("id")): b for b in bench_rows}
+            benches_by_group: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for b in bench_rows:
+                benches_by_group[str(b.get("pillar_group") or b.get("id") or "")].append(b)
+            any_bench_bad = any(
+                b.get("status") not in (None, "success") or int(b.get("sample_errors") or 0) > 0
+                for b in bench_rows
+            )
+            all_pillars_valid = bool(iq_pillars) and all(
+                isinstance(pd, dict)
+                and _finite_num(pd.get("score_pct")) is not None
+                and 0.0 <= float(_finite_num(pd.get("score_pct"))) <= 100.0
+                and int(pd.get("n") or 0) > 0
+                for pd in iq_pillars.values()
+            )
+            is_full_t2 = (
+                str(tier) == "2"
+                and st == "complete"
+                and all_pillars_valid
+                and int(ds.get("sample_errors") or 0) == 0
+                and not any_bench_bad
+            )
             if is_full_t2 and continuity_v2_composite is None:
                 cval = _finite_num(ds.get("composite_index"))
                 if cval is not None and 0.0 <= cval <= 100.0:
                     continuity_v2_composite = cval
 
-            iq_benches = {str(b.get("id")): b for b in (doc.get("benchmarks") or []) if isinstance(b, dict)}
             is_fast_tier = str(tier) == "fast"
             for pid, pdata in iq_pillars.items():
                 if not isinstance(pdata, dict):
+                    continue
+                if st == "failed":
+                    continue
+                matching_benches = benches_by_group.get(pid) or ([iq_benches[pid]] if pid in iq_benches else [])
+                if any(
+                    b.get("status") not in (None, "success") or int(b.get("sample_errors") or 0) > 0
+                    for b in matching_benches
+                ):
                     continue
                 sc_val = _finite_num(pdata.get("score_pct"))
                 n_items = int(pdata.get("n") or 0)
                 if sc_val is None or not (0.0 <= sc_val <= 100.0) or n_items <= 0:
                     continue
                 existing = pillars.get(pid)
-                # Prefer larger/full-tier sample count over fast subset
-                if existing and existing.get("n", 0) > n_items:
-                    continue
+                # Prefer larger/full-tier sample count and non-fast over fast subset on equal n
+                if existing:
+                    ex_n = int(existing.get("n") or 0)
+                    if ex_n > n_items:
+                        continue
+                    if ex_n == n_items and (not existing.get("is_fast")) and is_fast_tier:
+                        continue
                 row_meta: dict[str, Any] = {
                     "pillar": pdata.get("pillar", pid),
                     "score_pct": sc_val,
@@ -342,16 +485,21 @@ def aggregate_artifacts(
         incomplete_full.append(reason)
     else:
         summ = ifbench_doc.get("summary") or {}
+        ifb_outcomes = summ.get("outcomes") or {}
+        ifb_panel = str(ifbench_doc.get("panel") or "")
+        ifb_smoke = bool((ifbench_doc.get("config") or {}).get("smoke"))
+        ifb_timeouts = int(ifb_outcomes.get("timeout") or 0)
         state = str(summ.get("state") or "unknown")
         loose_pct = _finite_num(summ.get("pass_pct"))
         strict_pct = _finite_num(summ.get("strict_pct"))
         n_att = int(summ.get("attempts") or len(ifbench_doc.get("rows") or []))
-        errs = int((summ.get("outcomes") or {}).get("error") or 0)
+        errs = int(ifb_outcomes.get("error") or 0)
         if errs:
             total_sample_errors += errs
             saw_errors = True
+        panel_ok = (not ifb_panel) or ifb_panel.startswith("ifbench")
         if state == "scored" and loose_pct is not None and 0.0 <= loose_pct <= 100.0 and n_att > 0:
-            eligible_ifb = n_att >= 300 and errs == 0
+            eligible_ifb = panel_ok and (not ifb_smoke) and n_att >= 300 and errs == 0 and ifb_timeouts == 0
             pillars["ifbench_all"] = {
                 "pillar": "IFBench (300)",
                 "score_pct": loose_pct,
@@ -363,7 +511,7 @@ def aggregate_artifacts(
                 "eligible": eligible_ifb,
             }
             if not eligible_ifb:
-                reason = f"ifbench_all: ineligible (n={n_att}/300, errors={errs})"
+                reason = f"ifbench_all: ineligible (panel={ifb_panel!r}, n={n_att}/300, errors={errs}, timeouts={ifb_timeouts}, smoke={ifb_smoke})"
                 incomplete_det.append(reason)
                 incomplete_full.append(reason)
         else:
@@ -376,6 +524,10 @@ def aggregate_artifacts(
         incomplete_full.append("omniscience_all: receipt missing")
     else:
         summ = omniscience_doc.get("summary") or {}
+        omni_outcomes = summ.get("outcomes") or {}
+        omni_panel = str(omniscience_doc.get("panel") or "")
+        omni_smoke = bool((omniscience_doc.get("config") or {}).get("smoke"))
+        omni_timeouts = int(omni_outcomes.get("timeout") or 0)
         state = str(summ.get("state") or "unknown")
         acc_pct = _finite_num(summ.get("pass_pct"))
         halluc_pct = _finite_num(summ.get("hallucination_pct"))
@@ -384,14 +536,24 @@ def aggregate_artifacts(
             non_halluc = round(100.0 - halluc_pct, 2)
         net_pct = _finite_num(summ.get("net_pct"))
         n_att = int(summ.get("attempts") or len(omniscience_doc.get("rows") or []))
-        errs = int((summ.get("outcomes") or {}).get("error") or 0)
+        errs = int(omni_outcomes.get("error") or 0)
         if errs:
             total_sample_errors += errs
             saw_errors = True
-        judge_mdl = (omniscience_doc.get("judge") or {}).get("model") if isinstance(omniscience_doc.get("judge"), dict) else None
+        raw_judge_mdl = (omniscience_doc.get("judge") or {}).get("model") if isinstance(omniscience_doc.get("judge"), dict) else None
+        judge_mdl = str(raw_judge_mdl).strip() if isinstance(raw_judge_mdl, str) else ""
+        panel_ok = (not omni_panel) or omni_panel.startswith("omniscience")
+        judge_distinct = bool(judge_mdl) and (not model or judge_mdl != model)
         if state == "scored" and acc_pct is not None and non_halluc is not None and 0.0 <= acc_pct <= 100.0 and 0.0 <= non_halluc <= 100.0 and n_att > 0:
             aa_idx = compute_aa_omniscience_index(acc_pct, non_halluc)
-            eligible_omni = n_att >= 300 and errs == 0 and bool(judge_mdl)
+            eligible_omni = (
+                panel_ok
+                and (not omni_smoke)
+                and n_att >= 300
+                and errs == 0
+                and omni_timeouts == 0
+                and judge_distinct
+            )
             pillars["omniscience_all"] = {
                 "pillar": "AA-Omniscience (300)",
                 "score_pct": aa_idx,
@@ -399,14 +561,16 @@ def aggregate_artifacts(
                 "hallucination_pct": halluc_pct,
                 "non_hallucination_pct": non_halluc,
                 "net_pct": net_pct,
-                "judge_model": judge_mdl,
+                "judge_model": judge_mdl or None,
                 "n": n_att,
                 "source": "mac_bench",
                 "state": "scored" if eligible_omni else "partial",
                 "eligible": eligible_omni,
             }
             if not eligible_omni:
-                incomplete_full.append(f"omniscience_all: ineligible (n={n_att}/300, errors={errs}, judge={bool(judge_mdl)})")
+                incomplete_full.append(
+                    f"omniscience_all: ineligible (panel={omni_panel!r}, n={n_att}/300, errors={errs}, timeouts={omni_timeouts}, smoke={omni_smoke}, judge_distinct={judge_distinct})"
+                )
         else:
             incomplete_full.append(f"omniscience_all: state={state} (requires separate fixed judge)")
 
@@ -436,9 +600,10 @@ def aggregate_artifacts(
                 reason = f"quant_holdout: requires 256 holdout items (got panel={panel_name!r}, n={hm['n']}, smoke={is_smoke})"
                 incomplete_det.append(reason)
                 incomplete_full.append(reason)
-            if reference_holdout_doc is not None:
+            if eligible_holdout and reference_holdout_doc is not None:
                 ref_hm = _extract_holdout_metrics(reference_holdout_doc)
-                if ref_hm["state"] == "scored":
+                ref_smoke = bool((reference_holdout_doc.get("config") or {}).get("smoke"))
+                if ref_hm["state"] == "scored" and not ref_smoke:
                     paired_diff = _paired_holdout_diff(reference_holdout_doc, holdout_doc)
         else:
             reason = f"quant_holdout: state={hm['state']}"
@@ -499,9 +664,17 @@ def aggregate_artifacts(
     speed_summary: dict[str, Any] = {}
     if c1_doc:
         wl = c1_doc.get("workloads") or {}
-        off_tps = {k: (v.get("modes") or {}).get("off", {}).get("median_tps") for k, v in wl.items() if isinstance(v, dict)}
-        low_tps = {k: (v.get("modes") or {}).get("low", {}).get("median_tps") for k, v in wl.items() if isinstance(v, dict)}
-        valid_off = [float(x) for x in off_tps.values() if isinstance(x, (int, float))]
+        off_tps = {
+            k: _finite_num(((v.get("modes") or {}).get("off") or {}).get("median_tps"))
+            for k, v in wl.items()
+            if isinstance(v, dict)
+        }
+        low_tps = {
+            k: _finite_num(((v.get("modes") or {}).get("low") or {}).get("median_tps"))
+            for k, v in wl.items()
+            if isinstance(v, dict)
+        }
+        valid_off = [float(x) for x in off_tps.values() if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)]
         speed_summary["c1_off_tps"] = off_tps
         speed_summary["c1_low_tps"] = low_tps
         speed_summary["c1_off_median_tps"] = round(float(statistics.median(valid_off)), 1) if valid_off else None
@@ -517,7 +690,24 @@ def aggregate_artifacts(
         speed_summary["prefill_depths"] = prefill_doc["section2_speed"].get("depths")
 
     # 5. Full Gambit zero-Docker receipts (upstream_public, local_sandbox_public, visual coding)
-    reserved_canonical = set(FULL_HEADROOM_PILLARS) | {"quant_screen", "benchcad", "svg_visual", "gpqa_diamond", "mmlu_pro", "bfcl_v3", "bfcl_smoke"}
+    reserved_canonical = set(FULL_HEADROOM_PILLARS) | {
+        "quant_screen",
+        "benchcad",
+        "svg_visual",
+        "humaneval_rush",
+        "apps_competition",
+        "aime_25_26",
+        "aime2025",
+        "aime2026",
+        "gpqa_diamond",
+        "mmlu_pro",
+        "bfcl_v3",
+        "bfcl_smoke",
+        "ifeval",
+        "musr_murder_mysteries",
+        "musr_object_placements",
+        "musr_team_allocation",
+    }
     upstream_vals: list[float] = []
     recon_vals: list[float] = []
     family_upstream: dict[str, list[float]] = defaultdict(list)
@@ -527,15 +717,20 @@ def aggregate_artifacts(
             continue
         if sid in reserved_canonical:
             raise ValueError(f"Gambit suite ID {sid!r} conflicts with canonical scorecard pillar")
+        if sid in pillars:
+            raise ValueError(f"Gambit suite ID {sid!r} duplicates existing pillar")
         gs = gdoc.get("summary") or {}
-        if isinstance(gs.get("leaks"), int):
-            total_dsml_leaks += gs["leaks"]
+        g_errs = int(gs.get("errors") or 0) if isinstance(gs.get("errors"), int) and not isinstance(gs.get("errors"), bool) else 0
+        g_leaks = int(gs.get("leaks") or 0) if isinstance(gs.get("leaks"), int) and not isinstance(gs.get("leaks"), bool) else 0
+        g_n = int(gs.get("n") or 0) if isinstance(gs.get("n"), int) and not isinstance(gs.get("n"), bool) else 0
+        if isinstance(gs.get("leaks"), int) and not isinstance(gs.get("leaks"), bool):
+            total_dsml_leaks += g_leaks
             saw_leaks = True
-        if isinstance(gs.get("errors"), int):
-            total_sample_errors += gs["errors"]
+        if isinstance(gs.get("errors"), int) and not isinstance(gs.get("errors"), bool):
+            total_sample_errors += g_errs
             saw_errors = True
         sc_pct = _finite_num(gs.get("score_pct"))
-        if gs.get("state") != "scored" or sc_pct is None or not (0.0 <= sc_pct <= 100.0):
+        if gs.get("state") != "scored" or sc_pct is None or not (0.0 <= sc_pct <= 100.0) or g_n <= 0 or g_errs > 0:
             continue
         prov = str(gdoc.get("provenance") or "open_reconstructed")
         fam = str(gdoc.get("family") or "Other")
@@ -543,12 +738,12 @@ def aggregate_artifacts(
         pillars[sid] = {
             "pillar": gdoc.get("name") or sid,
             "score_pct": sc_pct,
-            "n": int(gs.get("n") or 0),
+            "n": g_n,
             "source": "full_gambit",
             "provenance": prov,
             "family": fam,
             "diagnostic_trait": is_trait,
-            "dsml_leaks": int(gs.get("leaks") or 0),
+            "dsml_leaks": g_leaks,
             "state": "scored",
         }
         if not is_trait:
@@ -572,15 +767,19 @@ def aggregate_artifacts(
             return (not pd.get("is_fast")) and int(pd.get("n") or 0) >= _headroom_iq_min[pid]
         return bool(pd.get("eligible", False))
 
+    eff_provider = provider or "local"
+    eff_auth_mode = auth_mode or default_auth_mode_for(eff_provider)
+    eff_transport = transport or transport_for(eff_provider, eff_auth_mode)
+
     return {
         "schema": SCHEMA_VERSION,
         "model": model,
         "pack": pack or model,
         "machine": machine,
         "wave": wave,
-        "provider": provider or "local",
-        "auth_mode": auth_mode or ("none" if (provider or "local") == "local" else "api_key"),
-        "transport": transport or "http-v1",
+        "provider": eff_provider,
+        "auth_mode": eff_auth_mode,
+        "transport": eff_transport,
         "is_frontier_baseline": bool(is_frontier_baseline),
         "started_at": started_at,
         "finished_at": finished_at,
@@ -607,7 +806,7 @@ def aggregate_artifacts(
         "pillars": pillars,
         "paired_holdout_diff": paired_diff,
         "speed": speed_summary,
-        "receipt_paths": {k: str(v) for k, v in (receipt_paths or {}).items() if v},
+        "receipt_paths": {k: _rel_receipt_path(v) for k, v in (receipt_paths or {}).items() if v},
     }
 
 
@@ -622,6 +821,12 @@ def _sanitize_cmd_for_log(cmd: list[str]) -> str:
         if tok in ("--token-cmd", "--api-key"):
             out.append(tok)
             redact_next = True
+            continue
+        if tok.startswith("--token-cmd="):
+            out.append("--token-cmd=[REDACTED]")
+            continue
+        if tok.startswith("--api-key="):
+            out.append("--api-key=[REDACTED]")
             continue
         out.append(redact_secrets(tok))
     return " ".join(out)
@@ -708,6 +913,8 @@ def main() -> int:
                 doc = _read_json(jf)
                 if doc and str(doc.get("schema") or "") == "openllms-gambit/1.0":
                     sid = str(doc.get("suite") or jf.stem)
+                    if sid in gambit_docs:
+                        raise ValueError(f"Duplicate Gambit suite ID {sid!r} in {gdir}")
                     gambit_docs[sid] = doc
                     receipts[sid] = str(jf)
         sc = aggregate_artifacts(

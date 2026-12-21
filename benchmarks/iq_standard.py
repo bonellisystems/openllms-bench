@@ -35,6 +35,7 @@ Dry-run (verify all tasks, datasets, and scorers without calling any model):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import multiprocessing
@@ -187,8 +188,13 @@ def _extract_text_from_content(content: Any) -> str:
 
 
 def _sample_score_fraction(sample: Any) -> float | None:
-    """Return numeric score in [0.0, 1.0] if scored, or None when unscored/errored."""
+    """Return numeric score in [0.0, 1.0] if scored, or None when unscored/errored/aborted."""
     if getattr(sample, "error", None):
+        return None
+    out = getattr(sample, "output", None)
+    choices = getattr(out, "choices", None) if out is not None else None
+    sr = getattr(choices[0], "stop_reason", None) if choices else None
+    if sr == "abort":
         return None
     scores = getattr(sample, "scores", None) or {}
     if not scores:
@@ -241,7 +247,8 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
     cut_ok = 0.0
     cat_stats: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
 
-    if log.stats and getattr(log.stats, "model_usage", None):
+    has_model_usage = bool(log.stats and getattr(log.stats, "model_usage", None))
+    if has_model_usage:
         for usage in log.stats.model_usage.values():
             u_in = int(getattr(usage, "input_tokens", 0) or 0)
             u_out = int(getattr(usage, "output_tokens", 0) or 0)
@@ -325,6 +332,7 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
         "n_samples": n_samples,
         "n_scored": n_scored,
         "sample_errors": sample_errors,
+        "has_model_usage": has_model_usage,
         "prompt_tokens": prompt_tok,
         "completion_tokens": comp_tok,
         "reasoning_tokens": reasoning_tok,
@@ -356,10 +364,12 @@ def _is_stderr_metric_key(key: str) -> bool:
 
 
 def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | None, float | None, dict[str, Any]]:
-    """Extract primary accuracy (0-100), stderr (0-100), and raw metric map from EvalLog."""
+    """Extract primary accuracy (0-100), matching scorer stderr (0-100), and raw metric map from EvalLog."""
     all_metrics: dict[str, float] = {}
+    scorer_metrics: list[tuple[str, dict[str, float]]] = []
     if log.results and log.results.scores:
         for sc in log.results.scores:
+            per_sc: dict[str, float] = {}
             for k, m in (sc.metrics or {}).items():
                 val = getattr(m, "value", None)
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
@@ -367,20 +377,36 @@ def _primary_metric(log: Any, preferred_keys: tuple[str, ...]) -> tuple[float | 
                     if k not in all_metrics:
                         all_metrics[k] = scaled
                     all_metrics[f"{sc.name}.{k}"] = scaled
+                    per_sc[k] = scaled
+            scorer_metrics.append((str(sc.name), per_sc))
 
     acc = None
+    acc_scorer: dict[str, float] | None = None
     for pk in preferred_keys:
-        if pk in all_metrics and not _is_stderr_metric_key(pk):
-            cand = all_metrics[pk]
-            if 0.0 <= cand <= 100.0:
-                acc = cand
-                break
-    # Never fall back to arbitrary non-accuracy counters like num_samples/count/all2.
-    se = None
-    for sk in ("stderr", "final_stderr", "all2", "prompt_strict_stderr"):
-        if sk in all_metrics:
-            se = all_metrics[sk]
+        if _is_stderr_metric_key(pk):
+            continue
+        for _, per_sc in scorer_metrics:
+            if pk in per_sc:
+                cand = per_sc[pk]
+                if 0.0 <= cand <= 100.0:
+                    acc = cand
+                    acc_scorer = per_sc
+                    break
+        if acc is not None:
             break
+    # Pair stderr with the scorer that supplied acc before checking global keys.
+    se = None
+    stderr_keys = ("stderr", "final_stderr", "all2", "prompt_strict_stderr")
+    if acc_scorer is not None:
+        for sk in stderr_keys:
+            if sk in acc_scorer:
+                se = acc_scorer[sk]
+                break
+    if se is None and acc_scorer is None:
+        for sk in stderr_keys:
+            if sk in all_metrics:
+                se = all_metrics[sk]
+                break
     return acc, se, all_metrics
 
 
@@ -424,11 +450,38 @@ def _summarize_suite(
             missing_c = sorted(set(expected_components[pg]) - present_ids)
             for mc in missing_c:
                 incomplete_reasons.append(f"missing component in {pg}: {mc}")
+        has_pipelined_shared_wall = any(r.get("pipelined") and not r.get("has_own_timing") for r in rows)
+        row_intervals: list[tuple[datetime, datetime]] = []
+        for r in rows:
+            sa = r.get("started_at")
+            fa = r.get("finished_at")
+            if isinstance(sa, str) and isinstance(fa, str):
+                try:
+                    row_intervals.append((datetime.fromisoformat(sa), datetime.fromisoformat(fa)))
+                except ValueError:
+                    pass
+        if len(row_intervals) == len(rows) and row_intervals:
+            row_intervals.sort(key=lambda pair: pair[0])
+            ca, cb = row_intervals[0]
+            merged_w = 0.0
+            for ra, rb in row_intervals[1:]:
+                if ra <= cb:
+                    if rb > cb:
+                        cb = rb
+                else:
+                    merged_w += max(0.0, (cb - ca).total_seconds())
+                    ca, cb = ra, rb
+            merged_w += max(0.0, (cb - ca).total_seconds())
+            pg_wall = round(merged_w, 2)
+        elif has_pipelined_shared_wall:
+            pg_wall = round(max(float(r["wall_clock_s"]) for r in rows), 2)
+        else:
+            pg_wall = round(sum(float(r["wall_clock_s"]) for r in rows), 2)
         pillars[pg] = {
             "pillar": rows[0]["pillar"],
             "score_pct": w_score,
             "n": tot_n,
-            "wall_clock_s": round(sum(float(r["wall_clock_s"]) for r in rows), 2),
+            "wall_clock_s": pg_wall,
             "components": [r["id"] for r in rows],
         }
         pillar_scores.append(w_score)
@@ -613,6 +666,13 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
             apps_sliced.config = apps_cfg.model_copy(update={"temperature": None})
         else:
             apps_cfg.temperature = None
+    if getattr(apps_sliced, "config", None) is not None:
+        apps_cfg2 = apps_sliced.config
+        eff_apps_max = max(int(args.max_tokens), int(args.apps_token_limit))
+        if hasattr(apps_cfg2, "model_copy"):
+            apps_sliced.config = apps_cfg2.model_copy(update={"max_tokens": eff_apps_max})
+        else:
+            apps_cfg2.max_tokens = eff_apps_max
     if code_sandbox == "docker" and apps_full.sandbox and getattr(apps_full.sandbox, "type", None) == "docker":
         apps_sliced.sandbox = apps_full.sandbox
     else:
@@ -828,10 +888,16 @@ def main() -> int:
     ap.add_argument("--from-eval-dir", default="", help="Reparse existing inspect .eval logs in this directory instead of running")
     args = ap.parse_args()
 
-    for _nf in ("apps_n", "mmlu_n", "bfcl_n", "ifeval_n", "bbeh_n", "livebench_n", "musr_n"):
+    for _nf in ("apps_n", "mmlu_n", "bfcl_n", "ifeval_n", "bbeh_n", "livebench_n", "musr_n", "max_tokens", "apps_token_limit", "concurrency", "timeout", "cli_concurrency"):
         _nv = getattr(args, _nf, None)
         if _nv is not None and int(_nv) < 1:
             ap.error(f"--{_nf.replace('_', '-')} must be >= 1")
+    if args.stream_idle_timeout < 0:
+        ap.error("--stream-idle-timeout must be >= 0")
+    if args.temperature is not None and (not math.isfinite(args.temperature) or not (0.0 <= args.temperature <= 2.0)):
+        ap.error("--temperature must be finite and in [0.0, 2.0]")
+    if args.top_p is not None and (not math.isfinite(args.top_p) or not (0.0 < args.top_p <= 1.0)):
+        ap.error("--top-p must be finite and in (0.0, 1.0]")
     if not args.dry_run and not args.from_eval_dir and args.provider in ("local", "openai-compat") and not args.url:
         ap.error("--url is required for provider=%r unless --from-eval-dir or --dry-run is provided" % args.provider)
     effort_sent = bool(args.send_effort and args.effort not in ("", "default"))
@@ -896,7 +962,86 @@ def main() -> int:
     provider_used = args.provider
     auth_mode_used = args.auth_mode
     transport_used = "http-v1"
+    eff_concurrency = args.concurrency
+    eff_stream_idle_timeout: int | None = None
     bridge_ctx = None
+
+    def _ds_matches(bid: str, dn: str, n_target: int, lg: Any) -> bool:
+        low = dn.lower()
+        n_samp = len(getattr(lg, "samples", None) or [])
+        if n_samp != n_target:
+            return False
+        if bid == "humaneval_rush":
+            return "humaneval" in low
+        if bid == "apps_competition":
+            return low.startswith("apps_comp")
+        if bid == "aime2025":
+            return "aime25" in low or "aime2025" in low or "aime_2025" in low
+        if bid == "aime2026":
+            return "aime26" in low or "aime2026" in low or "aime_2026" in low
+        if bid == "gpqa_diamond":
+            return "gpqa" in low or "canary" in low
+        if bid == "mmlu_pro":
+            return low.startswith("mmlu_pro") or "mmlu-pro" in low or "/mmlu_pro" in low
+        if bid == "bfcl_smoke":
+            return low == "bfcl_smoke_64" or "bfcl" in low
+        if bid == "bfcl_v3":
+            return low.startswith("bfcl_v3") or ("bfcl" in low and "smoke" not in low)
+        if bid == "ifeval":
+            return low.startswith("ifeval") or low.endswith("/ifeval")
+        if bid == "bbeh_extra_hard":
+            return low.startswith("bbeh") or "/bbeh" in low
+        if bid == "livebench":
+            return low.startswith("livebench") or "/livebench" in low
+        if bid == "musr_murder_mysteries":
+            return low.startswith("musr_murder")
+        if bid == "musr_object_placements":
+            return low.startswith("musr_object")
+        if bid == "musr_team_allocation":
+            return low.startswith("musr_team")
+        return False
+
+    def _has_unique_sample_ids(lg: Any) -> bool:
+        samples = getattr(lg, "samples", None) or []
+        if not samples:
+            return False
+        seen: set[str] = set()
+        for s in samples:
+            sid = getattr(s, "id", None)
+            if sid is None:
+                return False
+            key = str(sid).strip()
+            if not key or key in seen:
+                return False
+            seen.add(key)
+        return True
+
+    def _eval_model_matches(lg: Any, expected_model: str) -> bool:
+        ev_m = str(getattr(getattr(lg, "eval", None), "model", "") or "").strip()
+        if not ev_m or not expected_model:
+            return True
+        return ev_m == expected_model or ev_m.endswith("/" + expected_model)
+
+    def _match_eval_logs_to_specs(spec_list: list[dict[str, Any]], logs: list[Any]) -> list[tuple[dict[str, Any], Any]]:
+        if len(logs) != len(spec_list):
+            raise RuntimeError(f"Expected {len(spec_list)} eval logs, got {len(logs)}")
+        used: set[int] = set()
+        pairs: list[tuple[dict[str, Any], Any]] = []
+        for sp in spec_list:
+            hit_idx = None
+            for i, lg in enumerate(logs):
+                if i in used:
+                    continue
+                ds_n = str(getattr(getattr(getattr(lg, "eval", None), "dataset", None), "name", "") or "")
+                t_n = str(getattr(getattr(lg, "eval", None), "task", "") or "")
+                if _ds_matches(sp["id"], ds_n, sp["n_target"], lg) or _ds_matches(sp["id"], t_n, sp["n_target"], lg):
+                    hit_idx = i
+                    break
+            if hit_idx is None:
+                return list(zip(spec_list, logs, strict=True))
+            used.add(hit_idx)
+            pairs.append((sp, logs[hit_idx]))
+        return pairs
 
     def record_result(spec: dict[str, Any], log: Any, wall_s: float, *, pipelined: bool = False) -> None:
         bid = spec["id"]
@@ -904,12 +1049,16 @@ def main() -> int:
         tel = _inspect_log_telemetry(log)
         task_wall = wall_s
         has_own_timing = False
+        row_started_at = None
+        row_finished_at = None
         if getattr(log, "stats", None) and getattr(log.stats, "started_at", None) and getattr(log.stats, "completed_at", None):
             try:
                 t_a = datetime.fromisoformat(str(log.stats.started_at))
                 t_b = datetime.fromisoformat(str(log.stats.completed_at))
                 started_ts_list.append(t_a)
                 finished_ts_list.append(t_b)
+                row_started_at = t_a.isoformat()
+                row_finished_at = t_b.isoformat()
                 delta = (t_b - t_a).total_seconds()
                 if delta > 0:
                     task_wall = round(delta, 2)
@@ -918,7 +1067,7 @@ def main() -> int:
                 pass
         agg_tps = (
             round(tel["completion_tokens"] / task_wall, 1)
-            if task_wall > 0 and (not pipelined or has_own_timing)
+            if tel["has_model_usage"] and task_wall > 0 and (not pipelined or has_own_timing)
             else None
         )
         n_scored = tel["n_scored"]
@@ -934,6 +1083,11 @@ def main() -> int:
             "score_pct": acc,
             "stderr_pct": se,
             "wall_clock_s": task_wall,
+            "pipelined": pipelined,
+            "has_own_timing": has_own_timing,
+            "has_model_usage": tel["has_model_usage"],
+            "started_at": row_started_at,
+            "finished_at": row_finished_at,
             "agg_completion_tps": agg_tps,
             "prompt_tokens": tel["prompt_tokens"],
             "completion_tokens": tel["completion_tokens"],
@@ -993,45 +1147,22 @@ def main() -> int:
             ds_name = str(getattr(getattr(lg.eval, "dataset", None), "name", "") or "")
             candidates_by_ds[ds_name].append((ef.stat().st_mtime, lg))
 
-        def _ds_matches(bid: str, dn: str, n_target: int, lg: Any) -> bool:
-            low = dn.lower()
-            n_samp = len(getattr(lg, "samples", None) or [])
-            if bid == "humaneval_rush":
-                return "humaneval" in low
-            if bid == "apps_competition":
-                return low.startswith("apps_comp")
-            if bid == "aime2025":
-                return "aime25" in low or "aime2025" in low or "aime_2025" in low
-            if bid == "aime2026":
-                return "aime26" in low or "aime2026" in low or "aime_2026" in low
-            if bid == "gpqa_diamond":
-                return "gpqa" in low or "canary" in low
-            if bid == "mmlu_pro":
-                return low.startswith("mmlu_pro") or "mmlu-pro" in low or "/mmlu_pro" in low
-            if bid == "bfcl_smoke":
-                return low == "bfcl_smoke_64" or ("bfcl" in low and n_samp == n_target)
-            if bid == "bfcl_v3":
-                return low.startswith("bfcl_v3") or ("bfcl" in low and "smoke" not in low and n_samp == n_target)
-            if bid == "ifeval":
-                return low.startswith("ifeval") or low.endswith("/ifeval")
-            if bid == "bbeh_extra_hard":
-                return low.startswith("bbeh") or "/bbeh" in low
-            if bid == "livebench":
-                return low.startswith("livebench") or "/livebench" in low
-            if bid == "musr_murder_mysteries":
-                return low.startswith("musr_murder")
-            if bid == "musr_object_placements":
-                return low.startswith("musr_object")
-            if bid == "musr_team_allocation":
-                return low.startswith("musr_team")
-            return False
-
         print(f"=== Reparsing {len(eval_files)} saved inspect .eval logs from {eval_dir} ===", flush=True)
         for spec in specs:
             matched: list[tuple[bool, float, Any]] = []
             for dn, items_lg in candidates_by_ds.items():
                 for mtime, lg in items_lg:
                     if _ds_matches(spec["id"], dn, spec["n_target"], lg):
+                        if not _eval_model_matches(lg, args.model):
+                            print(
+                                f"ERROR: Model mismatch in .eval log for {spec['id']}: "
+                                f"expected {args.model!r}, got {getattr(getattr(lg, 'eval', None), 'model', None)!r}",
+                                file=sys.stderr,
+                            )
+                            return 2
+                        if not _has_unique_sample_ids(lg):
+                            print(f"ERROR: Duplicate or missing sample IDs in .eval log for {spec['id']}", file=sys.stderr)
+                            return 2
                         matched.append((str(lg.status) == "success", mtime, lg))
             if not matched:
                 print(f"ERROR: Missing .eval log for {spec['id']} (available: {sorted(candidates_by_ds.keys())})", file=sys.stderr)
@@ -1083,56 +1214,61 @@ def main() -> int:
         )
         transport_used = target["transport"]
         eff_concurrency = args.concurrency
-        if target["needs_bridge"]:
-            eff_concurrency = min(args.concurrency, max(1, args.cli_concurrency))
-            bridge_ctx = BridgeHandle(
-                target["bridge_mode"],
-                default_model=args.model,
-                max_concurrency=eff_concurrency,
-                timeout_s=args.timeout,
-                cli_path=args.cli_path,
-                api_key_env=args.api_key_env,
-                auth_mode=args.auth_mode,
-                token_cmd=args.token_cmd,
-            )
-            b_url, b_tok = bridge_ctx.start()
-            target["base_url"] = b_url
-            target["api_key"] = b_tok
-        apply_inspect_env(args.provider, target)
-
         use_stream = not args.no_stream
-        gen_kwargs: dict[str, Any] = {
-            "max_connections": eff_concurrency,
-            "max_tokens": args.max_tokens,
-            "timeout": args.timeout,
-            "attempt_timeout": args.timeout,
-        }
-        if use_stream and args.stream_idle_timeout > 0:
-            gen_kwargs["stream_idle_timeout"] = min(args.stream_idle_timeout, args.timeout)
-        if args.temperature is not None:
-            gen_kwargs["temperature"] = args.temperature
-        if args.top_p is not None:
-            gen_kwargs["top_p"] = args.top_p
-        if args.send_effort and args.effort not in ("", "default"):
-            effort_map = {"off": "none"}
-            mapped_effort = effort_map.get(args.effort.lower(), args.effort)
-            is_on = mapped_effort.lower() != "none"
-            if args.provider == "local":
-                eb = dict(gen_kwargs.get("extra_body") or {})
-                eb["chat_template_kwargs"] = {"enable_thinking": is_on, "thinking": is_on}
-                gen_kwargs["extra_body"] = eb
-                gen_kwargs["reasoning_effort"] = mapped_effort
-                effort_sent = True
-            elif is_on:
-                gen_kwargs["reasoning_effort"] = mapped_effort
-                effort_sent = True
-            else:
-                effort_sent = False
+        eff_stream_idle_timeout = min(args.stream_idle_timeout, args.timeout) if (use_stream and args.stream_idle_timeout > 0) else None
 
-        try:
-            if bridge_ctx is not None:
-                # Start cleanup protection immediately before constructing GenerateConfig/model/log_dir.
-                pass
+        with contextlib.ExitStack() as run_stack:
+            if target["needs_bridge"]:
+                eff_concurrency = min(args.concurrency, max(1, args.cli_concurrency))
+                bridge_ctx = BridgeHandle(
+                    target["bridge_mode"],
+                    default_model=args.model,
+                    max_concurrency=eff_concurrency,
+                    timeout_s=args.timeout,
+                    cli_path=args.cli_path,
+                    api_key_env=args.api_key_env,
+                    auth_mode=args.auth_mode,
+                    token_cmd=args.token_cmd,
+                    upstream_url=args.url if target["bridge_mode"] in ("anthropic", "google-vertex") and args.url else "",
+                )
+                b_url, b_tok = bridge_ctx.start()
+                run_stack.callback(bridge_ctx.stop)
+                target["base_url"] = b_url
+                target["api_key"] = b_tok
+            apply_inspect_env(args.provider, target)
+
+            gen_kwargs: dict[str, Any] = {
+                "max_connections": eff_concurrency,
+                "max_tokens": args.max_tokens,
+                "timeout": args.timeout,
+                "attempt_timeout": args.timeout,
+            }
+            if eff_stream_idle_timeout is not None:
+                gen_kwargs["stream_idle_timeout"] = eff_stream_idle_timeout
+            if args.temperature is not None:
+                gen_kwargs["temperature"] = args.temperature
+            if args.top_p is not None:
+                gen_kwargs["top_p"] = args.top_p
+            if args.send_effort and args.effort not in ("", "default"):
+                effort_map = {"off": "none"}
+                mapped_effort = effort_map.get(args.effort.lower(), args.effort)
+                is_on = mapped_effort.lower() != "none"
+                if args.provider == "local":
+                    eb = dict(gen_kwargs.get("extra_body") or {})
+                    eb["chat_template_kwargs"] = {"enable_thinking": is_on, "thinking": is_on}
+                    gen_kwargs["extra_body"] = eb
+                    gen_kwargs["reasoning_effort"] = mapped_effort
+                    effort_sent = True
+                elif is_on:
+                    gen_kwargs["reasoning_effort"] = mapped_effort
+                    effort_sent = True
+                else:
+                    effort_sent = False
+                    print(
+                        f"WARNING: --send-effort --effort off is not forwarded as reasoning_effort='none' for provider={args.provider!r}; recording effort_sent=False.",
+                        file=sys.stderr,
+                    )
+
             try:
                 gen_cfg = GenerateConfig(**gen_kwargs)
             except Exception:
@@ -1154,122 +1290,79 @@ def main() -> int:
             if target["api_key"] and (target["model_spec"].startswith("openai-api/") or args.provider != "google" or args.auth_mode != "oauth_adc"):
                 model_kwargs["api_key"] = target["api_key"]
             model_obj = get_model(target["model_spec"], **model_kwargs)
-        except Exception:
-            if bridge_ctx is not None:
-                bridge_ctx.stop()
-            raise
 
-        if args.log_dir:
-            log_dir = Path(args.log_dir)
-            log_dir.mkdir(parents=True, exist_ok=True)
-        else:
-            tmp_log_ctx = tempfile.TemporaryDirectory(prefix="openllms-iq-")
-            log_dir = Path(tmp_log_ctx.name)
+            if args.log_dir:
+                log_dir = Path(args.log_dir)
+                log_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                tmp_log_ctx = run_stack.enter_context(tempfile.TemporaryDirectory(prefix="openllms-iq-"))
+                log_dir = Path(tmp_log_ctx)
 
-        base_url_disp = target["base_url"] or f"provider://{args.provider}"
-        print(
-            f"=== OpenLLMs Intelligence Index (Tier {args.tier}) ===\n"
-            f"Model: {args.model} | Pack: {args.pack or args.label} | Machine: {args.machine}\n"
-            f"Target: {base_url_disp} | Provider: {args.provider} | Transport: {transport_used} | "
-            f"Concurrency: {eff_concurrency} | Temp: {args.temperature} | MaxTok: {args.max_tokens}\n"
-            f"Benchmarks ({len(specs)}): {', '.join(s['id'] + '(' + str(s['n_target']) + ')' for s in specs)}",
-            flush=True,
-        )
-        emitter.emit(
-            "iq_standard",
-            status="running",
-            pillar="starting",
-            completed=0,
-            total=total_target_items,
-            message=f"tier={args.tier} transport={transport_used} c={eff_concurrency}",
-        )
+            existing_evals = {p.resolve() for p in log_dir.glob("*.eval")}
 
-        stop_poll = threading.Event()
+            base_url_disp = target["base_url"] or f"provider://{args.provider}"
+            print(
+                f"=== OpenLLMs Intelligence Index (Tier {args.tier}) ===\n"
+                f"Model: {args.model} | Pack: {args.pack or args.label} | Machine: {args.machine}\n"
+                f"Target: {base_url_disp} | Provider: {args.provider} | Transport: {transport_used} | "
+                f"Concurrency: {eff_concurrency} | Temp: {args.temperature} | MaxTok: {args.max_tokens}\n"
+                f"Benchmarks ({len(specs)}): {', '.join(s['id'] + '(' + str(s['n_target']) + ')' for s in specs)}",
+                flush=True,
+            )
+            emitter.emit(
+                "iq_standard",
+                status="running",
+                pillar="starting",
+                completed=0,
+                total=total_target_items,
+                message=f"tier={args.tier} transport={transport_used} c={eff_concurrency}",
+            )
 
-        def _poll_eval_progress() -> None:
-            last_n = -1
-            while not stop_poll.wait(3.0):
-                try:
-                    n_done = 0
-                    for ef in log_dir.glob("*.eval"):
-                        if zipfile.is_zipfile(ef):
-                            with zipfile.ZipFile(ef, "r") as zf:
-                                n_done += sum(1 for nm in zf.namelist() if nm.startswith("samples/") and nm.endswith(".json"))
-                    if n_done > last_n:
-                        last_n = n_done
-                        emitter.emit(
-                            "iq_standard",
-                            status="running",
-                            pillar="active",
-                            completed=min(n_done, total_target_items),
-                            total=total_target_items,
-                            message=f"{n_done}/{total_target_items} samples written",
-                        )
-                except Exception:
-                    pass
+            stop_poll = threading.Event()
 
-        poll_thread = None
-        if args.progress_file:
-            poll_thread = threading.Thread(target=_poll_eval_progress, daemon=True)
-            poll_thread.start()
+            def _poll_eval_progress() -> None:
+                last_n = -1
+                while not stop_poll.wait(3.0):
+                    try:
+                        n_done = 0
+                        for ef in log_dir.glob("*.eval"):
+                            if ef.resolve() in existing_evals:
+                                continue
+                            if zipfile.is_zipfile(ef):
+                                with zipfile.ZipFile(ef, "r") as zf:
+                                    n_done += sum(1 for nm in zf.namelist() if nm.startswith("samples/") and nm.endswith(".json"))
+                        if n_done > last_n:
+                            last_n = n_done
+                            emitter.emit(
+                                "iq_standard",
+                                status="running",
+                                pillar="active",
+                                completed=min(n_done, total_target_items),
+                                total=total_target_items,
+                                message=f"{n_done}/{total_target_items} samples written",
+                            )
+                    except Exception:
+                        pass
 
-        try:
-            # Stage A: Run Rush tasks solo so HumanEval Rush wall-clock is completely uncontended
-            rush_specs = [s for s in specs if s.get("is_rush")]
-            other_specs = [s for s in specs if not s.get("is_rush")]
+            poll_thread = None
+            if args.progress_file:
+                poll_thread = threading.Thread(target=_poll_eval_progress, daemon=True)
+                poll_thread.start()
 
-            for spec in rush_specs:
-                bid = spec["id"]
-                print(f"\n>>> [Stage A · {bid}] Running {spec['name']} solo (c={eff_concurrency}) ...", flush=True)
-                emitter.emit("iq_standard", status="running", pillar=bid, completed=0, total=total_target_items, message=f"Stage A: {bid}")
-                t0 = time.monotonic()
-                eval_kwargs: dict[str, Any] = {
-                    "model": model_obj,
-                    "display": "none",
-                    "log_dir": str(log_dir),
-                    "max_samples": eff_concurrency,
-                    "max_connections": eff_concurrency,
-                    "max_sandboxes": min(eff_concurrency, 64),
-                    "epochs": 1,
-                    "fail_on_error": False,
-                    "retry_on_error": 1,
-                }
-                logs = inspect_eval(spec["task"], **eval_kwargs)
-                record_result(spec, logs[0], round(time.monotonic() - t0, 2))
+            try:
+                # Stage A: Run Rush tasks solo so HumanEval Rush wall-clock is completely uncontended
+                rush_specs = [s for s in specs if s.get("is_rush")]
+                other_specs = [s for s in specs if not s.get("is_rush")]
 
-            # Stage B: Pipeline all remaining tasks concurrently so GPU slots stay 100% saturated (no tail idle!)
-            if other_specs:
-                if args.serial or len(other_specs) == 1:
-                    for spec in other_specs:
-                        bid = spec["id"]
-                        print(f"\n>>> [{bid}] Running {spec['name']} (c={eff_concurrency}) ...", flush=True)
-                        t0 = time.monotonic()
-                        eval_kwargs = {
-                            "model": model_obj,
-                            "display": "none",
-                            "log_dir": str(log_dir),
-                            "max_samples": eff_concurrency,
-                            "max_connections": eff_concurrency,
-                            "max_sandboxes": min(eff_concurrency, 64),
-                            "epochs": 1,
-                            "fail_on_error": False,
-                            "retry_on_error": 1,
-                        }
-                        logs = inspect_eval(spec["task"], **eval_kwargs)
-                        record_result(spec, logs[0], round(time.monotonic() - t0, 2))
-                else:
-                    print(
-                        f"\n>>> [Stage B · Pipelined] Running {len(other_specs)} benchmarks concurrently "
-                        f"(c={eff_concurrency}, max_tasks={len(other_specs)}): "
-                        f"{', '.join(s['id'] + '(' + str(s['n_target']) + ')' for s in other_specs)} ...",
-                        flush=True,
-                    )
+                for spec in rush_specs:
+                    bid = spec["id"]
+                    print(f"\n>>> [Stage A · {bid}] Running {spec['name']} solo (c={eff_concurrency}) ...", flush=True)
+                    emitter.emit("iq_standard", status="running", pillar=bid, completed=0, total=total_target_items, message=f"Stage A: {bid}")
                     t0 = time.monotonic()
-                    stage_kwargs: dict[str, Any] = {
+                    eval_kwargs: dict[str, Any] = {
                         "model": model_obj,
                         "display": "none",
                         "log_dir": str(log_dir),
-                        "max_tasks": len(other_specs),
                         "max_samples": eff_concurrency,
                         "max_connections": eff_concurrency,
                         "max_sandboxes": min(eff_concurrency, 64),
@@ -1277,16 +1370,57 @@ def main() -> int:
                         "fail_on_error": False,
                         "retry_on_error": 1,
                     }
-                    logs = inspect_eval([s["task"] for s in other_specs], **stage_kwargs)
-                    stage_wall = round(time.monotonic() - t0, 2)
-                    for spec, log in zip(other_specs, logs, strict=True):
-                        record_result(spec, log, stage_wall, pipelined=True)
-        finally:
-            stop_poll.set()
-            if poll_thread is not None:
-                poll_thread.join(timeout=2.0)
-            if bridge_ctx is not None:
-                bridge_ctx.stop()
+                    logs = inspect_eval(spec["task"], **eval_kwargs)
+                    record_result(spec, logs[0], round(time.monotonic() - t0, 2))
+
+                # Stage B: Pipeline all remaining tasks concurrently so GPU slots stay 100% saturated (no tail idle!)
+                if other_specs:
+                    if args.serial or len(other_specs) == 1:
+                        for spec in other_specs:
+                            bid = spec["id"]
+                            print(f"\n>>> [{bid}] Running {spec['name']} (c={eff_concurrency}) ...", flush=True)
+                            t0 = time.monotonic()
+                            eval_kwargs = {
+                                "model": model_obj,
+                                "display": "none",
+                                "log_dir": str(log_dir),
+                                "max_samples": eff_concurrency,
+                                "max_connections": eff_concurrency,
+                                "max_sandboxes": min(eff_concurrency, 64),
+                                "epochs": 1,
+                                "fail_on_error": False,
+                                "retry_on_error": 1,
+                            }
+                            logs = inspect_eval(spec["task"], **eval_kwargs)
+                            record_result(spec, logs[0], round(time.monotonic() - t0, 2))
+                    else:
+                        print(
+                            f"\n>>> [Stage B · Pipelined] Running {len(other_specs)} benchmarks concurrently "
+                            f"(c={eff_concurrency}, max_tasks={len(other_specs)}): "
+                            f"{', '.join(s['id'] + '(' + str(s['n_target']) + ')' for s in other_specs)} ...",
+                            flush=True,
+                        )
+                        t0 = time.monotonic()
+                        stage_kwargs: dict[str, Any] = {
+                            "model": model_obj,
+                            "display": "none",
+                            "log_dir": str(log_dir),
+                            "max_tasks": len(other_specs),
+                            "max_samples": eff_concurrency,
+                            "max_connections": eff_concurrency,
+                            "max_sandboxes": min(eff_concurrency, 64),
+                            "epochs": 1,
+                            "fail_on_error": False,
+                            "retry_on_error": 1,
+                        }
+                        logs = inspect_eval([s["task"] for s in other_specs], **stage_kwargs)
+                        stage_wall = round(time.monotonic() - t0, 2)
+                        for spec, log in _match_eval_logs_to_specs(other_specs, logs):
+                            record_result(spec, log, stage_wall, pipelined=True)
+            finally:
+                stop_poll.set()
+                if poll_thread is not None:
+                    poll_thread.join(timeout=2.0)
 
         total_wall = round(time.monotonic() - suite_t0, 2)
         finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1391,13 +1525,13 @@ def main() -> int:
                 "provider": provider_used,
                 "auth_mode": auth_mode_used,
                 "transport": transport_used,
-                "concurrency": args.concurrency if provider_used == "local" else min(args.concurrency, args.cli_concurrency) if provider_used.startswith("cli-") else args.concurrency,
+                "concurrency": eff_concurrency,
                 "temperature": args.temperature if args.temperature is not None else "server-default",
                 "top_p": args.top_p if args.top_p is not None else "server-default",
                 "max_tokens": args.max_tokens,
                 "timeout_s": args.timeout,
                 "stream": not args.no_stream,
-                "stream_idle_timeout_s": args.stream_idle_timeout if not args.no_stream else None,
+                "stream_idle_timeout_s": eff_stream_idle_timeout,
                 "effort_requested": args.effort,
                 "effort_sent": effort_sent,
                 "sandbox": args.sandbox,
@@ -1416,7 +1550,11 @@ def main() -> int:
             "humaneval_rush_wall_s": rush_s,
             "humaneval_rush_tps": rush_tps,
             "wall_clock_s": total_wall,
-            "overall_comp_tps": round(tot_comp / total_wall, 1) if total_wall > 0 else 0.0,
+            "overall_comp_tps": (
+                round(tot_comp / total_wall, 1)
+                if total_wall > 0 and benchmark_rows and all(r.get("has_model_usage", True) for r in benchmark_rows)
+                else None
+            ),
             "prompt_tokens": tot_prompt,
             "completion_tokens": tot_comp,
             "reasoning_tokens": tot_reas,
@@ -1450,8 +1588,6 @@ def main() -> int:
     )
     print(f"Wrote: {out_path}")
 
-    if tmp_log_ctx is not None:
-        tmp_log_ctx.cleanup()
     emitter.emit(
         "iq_standard",
         status="done" if suite_status in ("complete", "partial_complete") else "failed",

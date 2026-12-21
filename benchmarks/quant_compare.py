@@ -116,10 +116,15 @@ async def run(items, args, *, classify=outcome, on_progress=None):
     am = getattr(args, "auth_mode", "") or ("none" if getattr(args, "provider", "local") == "local" else "api_key")
     explicit_key = getattr(args, "api_key", None)
     key_env = getattr(args, "api_key_env", "")
-    if explicit_key and explicit_key != "local":
+    if am == "none":
+        api_key = "local"
+    elif explicit_key and explicit_key != "local":
         api_key = explicit_key
     elif key_env:
-        api_key = os.environ.get(key_env, "") or "local"
+        env_val = os.environ.get(key_env, "")
+        if not env_val:
+            raise ValueError(f"Requested API key env var {key_env!r} is unset or empty")
+        api_key = env_val
     elif am != "none":
         api_key = os.environ.get("OPENLLMS_API_KEY", "") or "local"
     else:
@@ -321,10 +326,10 @@ def read(path):
 
 
 def write(path, data):
+    payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as out:
-        json.dump(data, out, indent=2, allow_nan=False)
-        out.write("\n")
+        out.write(payload)
 
 
 def main():
@@ -345,6 +350,7 @@ def main():
     run_cmd.add_argument("--max-tokens", type=int, default=1024)
     run_cmd.add_argument("--concurrency", type=int, default=8)
     run_cmd.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI/cloud APIs")
+    run_cmd.add_argument("--auth-mode", default="", help="api_key, oauth_adc, bearer_oauth, cli_headless, none")
     run_cmd.add_argument("--api-key-env", default="", help="Optional env var name containing Bearer API key")
     run_cmd.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
     run_cmd.add_argument("--out", type=Path, required=True)
@@ -398,7 +404,7 @@ def main():
                     pillar=args.panel,
                     completed=done,
                     total=total,
-                    score_pct=(100.0 * passed_so_far / done) if done else None,
+                    score_pct=None if args.panel == "svg" else ((100.0 * passed_so_far / done) if done else None),
                     tps=(tok_so_far / dt) if tok_so_far else None,
                     errors=err_so_far,
                 )

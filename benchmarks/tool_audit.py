@@ -21,16 +21,16 @@ _API_KEY = ""
 
 LEAK_MARKERS = [
     "<tool_call>", "</tool_call>", "<|tool_call|>", "<function_calls>",
-    "<｜DSML｜", "<arg_key>", "<arg_value>",
+    "<｜dsml｜", "<|dsml|", "<arg_key>", "<arg_value>", "<invoke name=",
 ]
 
 
 def normalize_base_url(url):
-    u = (url or "").strip().rstrip("/")
-    for suffix in ("/v1/chat/completions", "/chat/completions", "/v1/messages", "/messages"):
-        if u.endswith(suffix):
-            u = u[:-len(suffix)]
-            break
+    try:
+        from provider_router import normalize_v1_url
+    except ImportError:
+        from benchmarks.provider_router import normalize_v1_url
+    u = normalize_v1_url(url)
     if u.endswith("/v1"):
         u = u[:-3]
     return u
@@ -58,7 +58,7 @@ TOOLS_OPENAI = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "order_id": {"type": "string", "description": "Order ID such as ORD-9042"}
+                    "order_id": {"type": "string", "description": "Order ID such as ORD-1234"}
                 },
                 "required": ["order_id"],
             },
@@ -114,6 +114,14 @@ WEATHER_TOOLS = [
 ]
 
 
+def _reject_non_finite(val):
+    raise ValueError(f"Non-finite JSON constant: {val}")
+
+
+def _loads_strict(text):
+    return json.loads(text, parse_constant=_reject_non_finite)
+
+
 def http_json(url, payload, headers=None, timeout=180):
     data = json.dumps(payload).encode("utf-8")
     hdrs = {"Content-Type": "application/json"}
@@ -126,7 +134,7 @@ def http_json(url, payload, headers=None, timeout=180):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(body)
+            parsed = _loads_strict(body)
             if not isinstance(parsed, dict):
                 return resp.status, {"error": f"non-object JSON: {str(parsed)[:200]}"}, time.perf_counter() - t0
             return resp.status, parsed, time.perf_counter() - t0
@@ -151,10 +159,14 @@ def http_sse(url, payload, timeout=180):
     chunks = []
     saw_sse = False
     non_sse_lines = []
+    deadline = t0 + max(float(timeout), 0.1)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.status
             for raw in resp:
+                if time.perf_counter() > deadline:
+                    chunks.append({"error": f"SSE exceeded {timeout}s deadline"})
+                    break
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
                     if not saw_sse and line and len(non_sse_lines) < 16:
@@ -167,7 +179,7 @@ def http_sse(url, payload, timeout=180):
                 if val == "[DONE]":
                     break
                 try:
-                    obj = json.loads(val)
+                    obj = _loads_strict(val)
                 except Exception as ex:
                     chunks.append({"parse_error": str(ex), "raw": val[:200]})
                     continue
@@ -194,7 +206,27 @@ def _resolve_max_tokens(base_toks, extra_body, think_max_tokens=2048):
 def check_leaks(text):
     if not text:
         return []
-    return [m for m in LEAK_MARKERS if m in text]
+    low = text.lower()
+    return [m for m in LEAK_MARKERS if m.lower() in low]
+
+
+def _valid_weather_args(args, require_nonempty_city=True):
+    if not isinstance(args, dict):
+        return False
+    city = args.get("city")
+    if not isinstance(city, str) or (require_nonempty_city and not city.strip()):
+        return False
+    if "unit" in args and args["unit"] not in ("celsius", "fahrenheit"):
+        return False
+    return True
+
+
+def _count_leaks(res_dict):
+    n = len(res_dict.get("leaks") or [])
+    for v in res_dict.values():
+        if isinstance(v, dict):
+            n += len(v.get("leaks") or [])
+    return n
 
 
 def exec_mock_tool(name, args):
@@ -267,6 +299,7 @@ def test_a_multiturn(base_url, model, extra_body=None, think_max_tokens=2048):
             elif msg.get("reasoning"):
                 assistant_msg["reasoning"] = msg["reasoning"]
             messages.append(assistant_msg)
+            seen_ids_step = set()
             for tc in tcs:
                 if not isinstance(tc, dict):
                     return {"pass": False, "error": f"step {step} non-object tool_call: {tc!r}", "calls": calls_made}
@@ -274,16 +307,19 @@ def test_a_multiturn(base_url, model, extra_body=None, think_max_tokens=2048):
                 if not isinstance(fn, dict):
                     return {"pass": False, "error": f"step {step} invalid function object", "calls": calls_made}
                 name = fn.get("name")
-                raw_args = fn.get("arguments", "")
+                raw_args = fn.get("arguments")
+                if not isinstance(raw_args, str):
+                    return {"pass": False, "error": f"step {step} non-string arguments for {name}: {raw_args!r}", "calls": calls_made}
                 try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    args = _loads_strict(raw_args)
                 except Exception as e:
                     return {"pass": False, "error": f"step {step} invalid JSON args for {name}: {raw_args!r} ({e})", "calls": calls_made}
                 if not isinstance(args, dict):
                     return {"pass": False, "error": f"step {step} non-object args for {name}: {args!r}", "calls": calls_made}
                 tc_id = tc.get("id")
-                if not isinstance(tc_id, str) or not tc_id.strip():
-                    return {"pass": False, "error": f"step {step} missing tool_call id for {name}", "calls": calls_made}
+                if not isinstance(tc_id, str) or not tc_id.strip() or tc_id in seen_ids_step:
+                    return {"pass": False, "error": f"step {step} missing or duplicate tool_call id for {name}", "calls": calls_made}
+                seen_ids_step.add(tc_id)
                 calls_made.append({"step": step, "name": name, "args": args, "id": tc_id, "finish_reason": choice.get("finish_reason")})
                 result = exec_mock_tool(name, args)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": result})
@@ -369,17 +405,24 @@ def test_b_parallel(base_url, model, extra_body=None, think_max_tokens=2048):
     parsed = []
     ids = []
     for tc in tcs:
+        if not isinstance(tc, dict):
+            return {"pass": False, "error": f"non-object tool_call: {tc!r}"}
         tc_id = tc.get("id")
         if not isinstance(tc_id, str) or not tc_id.strip():
             return {"pass": False, "error": "missing tool_call id"}
         ids.append(tc_id)
         fn = tc.get("function") or {}
+        if not isinstance(fn, dict):
+            return {"pass": False, "error": "invalid function object"}
+        raw_args = fn.get("arguments")
+        if not isinstance(raw_args, str):
+            return {"pass": False, "error": f"non-string args: {raw_args!r}"}
         try:
-            args = json.loads(fn.get("arguments", ""))
+            args = _loads_strict(raw_args)
         except Exception as e:
-            return {"pass": False, "error": f"bad JSON args: {fn.get('arguments')!r} ({e})"}
-        if not isinstance(args, dict):
-            return {"pass": False, "error": f"non-object args: {args!r}"}
+            return {"pass": False, "error": f"bad JSON args: {raw_args!r} ({e})"}
+        if not _valid_weather_args(args, require_nonempty_city=True):
+            return {"pass": False, "error": f"invalid weather args: {args!r}"}
         parsed.append((fn.get("name"), args))
     cities = [str(a.get("city", "")).strip().lower() for n, a in parsed if n == "get_weather"]
     all_weather = all(n == "get_weather" for n, _ in parsed)
@@ -422,19 +465,26 @@ def test_c_forced_and_schema(base_url, model, extra_body=None, think_max_tokens=
         seen_ids = set()
         calls_ok = bool(tcs)
         for tc in tcs:
+            if not isinstance(tc, dict):
+                calls_ok = False
+                break
             tc_id = tc.get("id")
             fn = tc.get("function") or {}
-            if (not isinstance(tc_id, str) or not tc_id.strip() or tc_id in seen_ids
+            if (not isinstance(fn, dict) or not isinstance(tc_id, str) or not tc_id.strip() or tc_id in seen_ids
                     or fn.get("name") not in {"get_weather", "get_time"}):
                 calls_ok = False
                 break
             seen_ids.add(tc_id)
+            raw_args1 = fn.get("arguments")
+            if not isinstance(raw_args1, str):
+                calls_ok = False
+                break
             try:
-                args1 = json.loads(fn.get("arguments", ""))
+                args1 = _loads_strict(raw_args1)
             except Exception:
                 calls_ok = False
                 break
-            if not isinstance(args1, dict) or not isinstance(args1.get("city"), str):
+            if not _valid_weather_args(args1, require_nonempty_city=False):
                 calls_ok = False
                 break
         ok1 = calls_ok and ch1.get("finish_reason") == "tool_calls" and not leaks1
@@ -459,22 +509,25 @@ def test_c_forced_and_schema(base_url, model, extra_body=None, think_max_tokens=
         msg2 = ch2.get("message") or {}
         tcs = msg2.get("tool_calls") or []
         leaks2 = check_leaks(msg2.get("content") or "") + check_leaks(msg2.get("reasoning_content") or msg2.get("reasoning") or "")
-        name = (tcs[0].get("function") or {}).get("name") if tcs else None
-        ok2 = False
-        if len(tcs) == 1 and name == "get_time":
-            tc_id = tcs[0].get("id")
-            try:
-                args2 = json.loads((tcs[0].get("function") or {}).get("arguments", ""))
-            except Exception:
-                args2 = None
-            ok2 = (
-                isinstance(tc_id, str)
-                and bool(tc_id.strip())
-                and isinstance(args2, dict)
-                and "tokyo" in str(args2.get("city", "")).lower()
-                and ch2.get("finish_reason") == "tool_calls"
-                and not leaks2
-            )
+        if len(tcs) == 1 and isinstance(tcs[0], dict) and isinstance(tcs[0].get("function"), dict):
+            name = tcs[0]["function"].get("name")
+            if name == "get_time":
+                tc_id = tcs[0].get("id")
+                raw_args2 = tcs[0]["function"].get("arguments")
+                try:
+                    args2 = _loads_strict(raw_args2) if isinstance(raw_args2, str) else None
+                except Exception:
+                    args2 = None
+                ok2 = (
+                    isinstance(tc_id, str)
+                    and bool(tc_id.strip())
+                    and _valid_weather_args(args2, require_nonempty_city=True)
+                    and "tokyo" in str(args2.get("city", "")).lower()
+                    and ch2.get("finish_reason") == "tool_calls"
+                    and not leaks2
+                )
+        else:
+            name = None
         out["named"] = {"pass": ok2, "http": c2, "name": name, "n_calls": len(tcs), "finish_reason": ch2.get("finish_reason"), "leaks": leaks2}
     else:
         out["named"] = {"pass": False, "http": c2, "error": str(r2)[:200]}
@@ -583,7 +636,14 @@ def test_d_streaming(base_url, model, extra_body=None, think_max_tokens=2048):
                 if finish_reason is not None and finish_reason != c["finish_reason"]:
                     parse_errors.append({"error": "conflicting finish_reason"})
                 finish_reason = c["finish_reason"]
+            elif finish_reason is not None:
+                d_tmp = c.get("delta") or {}
+                if isinstance(d_tmp, dict) and (d_tmp.get("content") or d_tmp.get("tool_calls") or d_tmp.get("reasoning_content") or d_tmp.get("reasoning")):
+                    parse_errors.append({"error": "delta emitted after finish_reason"})
             d = c.get("delta") or {}
+            if not isinstance(d, dict):
+                parse_errors.append({"error": f"non-dict delta: {d!r}"})
+                continue
             if d.get("content"):
                 content.append(d["content"])
             r_piece = d.get("reasoning_content") or d.get("reasoning")
@@ -603,6 +663,9 @@ def test_d_streaming(base_url, model, extra_body=None, think_max_tokens=2048):
                         parse_errors.append({"error": f"mutated tool_call id at index {idx}"})
                     cur["id"] = tc["id"]
                 fn = tc.get("function") or {}
+                if not isinstance(fn, dict):
+                    parse_errors.append({"error": f"non-dict tool_call.function: {fn!r}"})
+                    continue
                 if fn.get("name"):
                     cur["name"] += fn["name"]
                 if fn.get("arguments"):
@@ -611,10 +674,10 @@ def test_d_streaming(base_url, model, extra_body=None, think_max_tokens=2048):
     valid_calls = 0
     for idx, cur in assembled.items():
         try:
-            args = json.loads(cur["arguments"])
+            args = _loads_strict(cur["arguments"])
             if (isinstance(cur["id"], str) and cur["id"].strip()
                     and cur["name"] == "get_weather"
-                    and isinstance(args, dict)
+                    and _valid_weather_args(args, require_nonempty_city=True)
                     and "tokyo" in str(args.get("city", "")).lower()):
                 valid_calls += 1
         except Exception:
@@ -657,7 +720,8 @@ def test_e_anthropic(base_url, model, max_tokens=1024):
     blocks = r1.get("content") or []
     tu = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
     t1_txt = " ".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
-    t1_leaks = check_leaks(t1_txt)
+    t1_think = " ".join(b["thinking"] for b in blocks if isinstance(b, dict) and b.get("type") == "thinking" and isinstance(b.get("thinking"), str))
+    t1_leaks = check_leaks(t1_txt) + check_leaks(t1_think)
     if len(tu) != 1 or r1.get("stop_reason") != "tool_use":
         return {"pass": False, "http": c1, "stop_reason": r1.get("stop_reason"), "blocks": blocks[:2], "leaks": t1_leaks}
     call = tu[0]
@@ -665,7 +729,7 @@ def test_e_anthropic(base_url, model, max_tokens=1024):
     call_input = call.get("input")
     if (not isinstance(call_id, str) or not call_id.strip()
             or call.get("name") != "get_weather"
-            or not isinstance(call_input, dict)
+            or not _valid_weather_args(call_input, require_nonempty_city=True)
             or "tokyo" not in str(call_input.get("city", "")).lower()):
         return {
             "pass": False,
@@ -689,12 +753,16 @@ def test_e_anthropic(base_url, model, max_tokens=1024):
     c2, r2, _ = http_json(url, p2, headers=hdrs)
     if c2 != 200:
         return {"pass": False, "http": c2, "turn2_error": str(r2)[:220]}
-    txt = " ".join(b["text"] for b in (r2.get("content") or []) if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
-    leaks = t1_leaks + check_leaks(txt)
+    blocks2 = r2.get("content") or []
+    t2_tu = [b for b in blocks2 if isinstance(b, dict) and b.get("type") == "tool_use"]
+    txt = " ".join(b["text"] for b in blocks2 if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    t2_think = " ".join(b["thinking"] for b in blocks2 if isinstance(b, dict) and b.get("type") == "thinking" and isinstance(b.get("thinking"), str))
+    leaks = t1_leaks + check_leaks(txt) + check_leaks(t2_think)
     import re as _re
     ok = (
         r2.get("stop_reason") in ("end_turn", "stop")
-        and bool(_re.search(r"(?<![\d.\-])18(?:\.0+)?(?!\.\d|\d|:\d)", txt))
+        and not t2_tu
+        and bool(_re.search(r"(?<![\d.\-\u2212:])(?<!-\s)18(?:\.0+)?(?!\.\d|\d|:\d|[eE][+-]?\d|,\d{3}|\s*%|(?:\s*°\s*F|°F|\s*F\b))", txt))
         and not leaks
     )
     return {
@@ -752,12 +820,15 @@ def main():
     passed_so_far = 0
     leaks_so_far = 0
     for key, fn in suite:
-        r = fn()
+        try:
+            r = fn()
+        except Exception as exc:
+            r = {"pass": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
         res["tests"][key] = r
         done_idx += 1
         if r.get("pass"):
             passed_so_far += 1
-        leaks_so_far += len(r.get("leaks") or [])
+        leaks_so_far += _count_leaks(r)
         print(f"  {key:24s}: {'PASS' if r.get('pass') else 'FAIL'}  {json.dumps(r)[:220]}", flush=True)
         if emitter is not None:
             emitter.emit(
@@ -776,12 +847,15 @@ def main():
             ("F1_multiturn_think", lambda: test_a_multiturn(args.url, args.model, yes_think, think_max_tokens=args.think_max_tokens)),
             ("F2_streaming_think", lambda: test_d_streaming(args.url, args.model, yes_think, think_max_tokens=args.think_max_tokens)),
         ]:
-            r = fn()
+            try:
+                r = fn()
+            except Exception as exc:
+                r = {"pass": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
             res["tests"][key] = r
             done_idx += 1
             if r.get("pass"):
                 passed_so_far += 1
-            leaks_so_far += len(r.get("leaks") or [])
+            leaks_so_far += _count_leaks(r)
             print(f"  {key:24s}: {'PASS' if r.get('pass') else 'FAIL'}  {json.dumps(r)[:220]}", flush=True)
             if emitter is not None:
                 emitter.emit(
@@ -815,7 +889,7 @@ def main():
         from pathlib import Path
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        out_path.write_text(json.dumps(res, indent=2, allow_nan=False), encoding="utf-8")
     sys.exit(0 if passed == total else 1)
 
 

@@ -45,14 +45,11 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def normalize_v1_url(url: str) -> str:
-    u = (url or "").strip().rstrip("/")
-    for suffix in ("/v1/chat/completions", "/chat/completions"):
-        if u.endswith(suffix):
-            u = u[:-len(suffix)]
-            break
-    if not u.endswith("/v1"):
-        u = u + "/v1"
-    return u
+    try:
+        from provider_router import normalize_v1_url as _norm
+    except ImportError:
+        from benchmarks.provider_router import normalize_v1_url as _norm
+    return _norm(url)
 
 
 def build_repo_context_7k() -> str:
@@ -221,10 +218,14 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
     finish_reason = None
     saw_sse = False
     non_sse_lines: list[str] = []
+    stream_err: str | None = None
+    deadline = t_start + max(float(timeout), 0.1)
 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             for raw_line in resp:
+                if time.perf_counter() > deadline:
+                    raise TimeoutError(f"stream exceeded {timeout}s deadline")
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
                     if not saw_sse and line and len(non_sse_lines) < 16:
@@ -237,11 +238,13 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
                 if data_str == "[DONE]":
                     break
                 try:
-                    evt = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
+                    evt = json.loads(data_str, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite {c}")))
+                except (json.JSONDecodeError, ValueError) as exc:
+                    stream_err = f"malformed SSE JSON: {exc}"
+                    break
                 if not isinstance(evt, dict):
-                    continue
+                    stream_err = f"non-object SSE event: {type(evt).__name__}"
+                    break
                 if evt.get("error") is not None:
                     return {
                         "ok": False,
@@ -258,7 +261,7 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
                         "tool_calls": [],
                         "leak": False,
                     }
-                if isinstance(evt.get("usage"), dict):
+                if isinstance(evt.get("usage"), dict) and evt["usage"]:
                     usage = evt["usage"]
                 choices = evt.get("choices") or []
                 if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -285,16 +288,18 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
                 if tcs:
                     for tc in tcs:
                         if not isinstance(tc, dict):
-                            continue
+                            stream_err = f"non-dict tool_call delta: {type(tc).__name__}"
+                            break
                         raw_idx = tc.get("index")
-                        if raw_idx is None:
-                            idx = 0
-                        elif type(raw_idx) is int and raw_idx >= 0:
-                            idx = raw_idx
-                        else:
-                            continue
+                        if type(raw_idx) is not int or raw_idx < 0:
+                            stream_err = f"invalid tool_calls[].index: {raw_idx!r}"
+                            break
+                        idx = raw_idx
                         slot = tool_calls_by_idx.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
                         if isinstance(tc.get("id"), str) and tc["id"]:
+                            if slot["id"] and slot["id"] != tc["id"]:
+                                stream_err = f"mutated tool_call id at index {idx}"
+                                break
                             slot["id"] = tc["id"]
                         fn = tc.get("function") or {}
                         if isinstance(fn, dict):
@@ -302,10 +307,29 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
                                 slot["function"]["name"] += fn["name"]
                             if isinstance(fn.get("arguments"), str) and fn["arguments"]:
                                 slot["function"]["arguments"] += fn["arguments"]
+                    if stream_err:
+                        break
     except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         return {
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}"[:300],
+            "ttft_ms": None,
+            "decode_tps": None,
+            "wall_s": round(time.perf_counter() - t_start, 3),
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "completion_tokens": 0,
+            "finish_reason": "error",
+            "content": "",
+            "reasoning_len": 0,
+            "tool_calls": [],
+            "leak": False,
+        }
+
+    if stream_err:
+        return {
+            "ok": False,
+            "error": stream_err[:300],
             "ttft_ms": None,
             "decode_tps": None,
             "wall_s": round(time.perf_counter() - t_start, 3),
@@ -350,9 +374,13 @@ def stream_request(url: str, body: dict[str, Any], timeout: float = 300.0, api_k
     t_end = time.perf_counter()
     ttft_ms = round((t_first - t_start) * 1000.0, 1) if t_first is not None else None
     decode_s = (t_last - t_first) if (t_first is not None and t_last is not None) else 0.0
-    comp_toks = int(usage.get("completion_tokens", 0) or 0)
-    prompt_toks = int(usage.get("prompt_tokens", 0) or 0)
-    cached_toks = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0)
+    try:
+        comp_toks = int(usage.get("completion_tokens", 0) or 0)
+        prompt_toks = int(usage.get("prompt_tokens", 0) or 0)
+        ptd = usage.get("prompt_tokens_details")
+        cached_toks = int((ptd.get("cached_tokens", 0) if isinstance(ptd, dict) else 0) or 0)
+    except (TypeError, ValueError):
+        comp_toks = prompt_toks = cached_toks = 0
     # Standard decode tok/s = (comp_toks - 1) / decode_s; emit None on omitted usage or single batched flush
     if comp_toks > 1 and decode_s > 1e-4:
         decode_tps: float | None = round((comp_toks - 1) / decode_s, 1)
@@ -591,10 +619,21 @@ def main() -> int:
                 if r.get("ok"):
                     total_ok += 1
                 valid = bool(r.get("ok"))
-                if valid and wname == "JSON":
-                    valid = validate_strict_json(r["content"])
+                if valid and wname in ("Prose", "Code", "Chat"):
+                    valid = bool(r["content"].strip()) and not r["leak"]
+                elif valid and wname == "JSON":
+                    valid = (
+                        r["finish_reason"] == "stop"
+                        and not r["leak"]
+                        and not r["tool_calls"]
+                        and validate_strict_json(r["content"])
+                    )
                 elif valid and wname == "Agentic":
-                    valid = validate_tool_calls(r["tool_calls"])
+                    valid = (
+                        r["finish_reason"] == "tool_calls"
+                        and not r["leak"]
+                        and validate_tool_calls(r["tool_calls"])
+                    )
                 r["valid"] = valid
                 runs.append(r)
                 done_runs += 1
@@ -642,7 +681,7 @@ def main() -> int:
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     print("\n=== Section 3 Summary Table ===")
     print("| Workload | Thinking OFF (`tok/s`) | Thinking ON `low` (`tok/s`) | Thinking ON `max` (`tok/s`) | Median TTFT (`ms`) | Validation |")
@@ -662,7 +701,12 @@ def main() -> int:
         fmt_tps = lambda v: f"{v:.1f}" if v is not None else "n/a"
         ttft_s = f"{ttft:.0f}" if ttft is not None else "n/a"
         print(f"| **{wname}** | {fmt_tps(off)} | {fmt_tps(low)} | {fmt_tps(mx)} | {ttft_s} | {val} |")
-    all_ok = total_ok == total_planned and total_planned > 0
+    strict_valid_ok = all(
+        summary["workloads"][wn]["valid_count"] == summary["workloads"][wn]["total_runs"]
+        for wn in ("JSON", "Agentic")
+        if wn in summary["workloads"]
+    )
+    all_ok = total_ok == total_planned and total_planned > 0 and total_leaks == 0 and strict_valid_ok
     if emitter is not None:
         emitter.emit(
             "c1_5w",

@@ -152,7 +152,8 @@ class Measurement(unittest.TestCase):
         run = dict(panel="omniscience", judge={"model":"other"}, model="local", pack="p", wall_s=120,
                    rows=[dict(status="timeout", seconds=120),dict(status="pass", seconds=.1)])
         summary = mb.overview(run)
-        self.assertEqual(summary["pass_pct"], 50)
+        self.assertEqual(summary["state"], "invalid")
+        self.assertNotIn("pass_pct", summary)
         self.assertNotIn("net_pct", summary)
 
     def test_slo_ladder_rejects_missing_completion_or_partial_stream(self):

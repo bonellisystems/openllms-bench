@@ -87,22 +87,24 @@ def options(args, panel):
     return opts
 
 
-def connect(url, model, api_key="", api_key_env="", auth_mode="none"):
+def connect(url, model, api_key="", api_key_env="", auth_mode=""):
     try:
         from provider_router import normalize_v1_url
     except ImportError:
         from benchmarks.provider_router import normalize_v1_url
     base = normalize_v1_url(url)
     if model == "auto":
-        if api_key and api_key != "local":
+        if auth_mode == "none":
+            tok = "local"
+        elif api_key and api_key != "local":
             tok = api_key
         elif api_key_env:
-            tok = os.getenv(api_key_env, "") or "local"
-        elif auth_mode != "none":
-            tok = os.getenv("OPENLLMS_API_KEY", "") or "local"
+            tok = os.getenv(api_key_env, "")
+            if not tok:
+                raise ValueError(f"API key env var {api_key_env!r} is unset or empty")
         else:
-            tok = "local"
-        headers = {"Authorization": "Bearer " + tok}
+            tok = os.getenv("OPENLLMS_API_KEY", "") or "local"
+        headers = {"Authorization": "Bearer " + tok} if tok and tok != "local" else {}
         with httpx.Client(trust_env=False, timeout=15) as client:
             ids = [m["id"] for m in client.get(base + "/models", headers=headers).raise_for_status().json()["data"]]
         if len(ids) != 1:
@@ -118,7 +120,7 @@ def overview(run):
     summary = qc.summary(dict(run, rows=rows))
     counts = summary["outcomes"]
     summary["budget_misses"] = sum(counts.get(k, 0) for k in qc.BUDGET_FAILURES)
-    failed = any(k in counts for k in ("error", "pending")) or counts.get("timeout") == len(rows)
+    failed = any(k in counts for k in ("error", "pending")) or counts.get("timeout", 0) > 0
     if name == "svg-load":
         import mac_load
         for key in ("solved", "solved_per_hour", "output_per_solve", "wall_output_tps"):
@@ -132,13 +134,15 @@ def overview(run):
     else:
         summary["state"] = "scored"
         summary["pass_pct"] = round(100 * summary["solved"] / len(rows), 2)
-        if name.startswith("omniscience") and set(counts) <= set(LABELS.values()):
+        if name.startswith("omniscience") and set(counts) <= (set(LABELS.values()) | {"cut", "empty"}):
             wrong = counts.get("wrong", 0)
             non_correct = len(rows) - summary["solved"]
             halluc = 100 * wrong / non_correct if non_correct else 0.0
             summary["net_pct"] = round(100 * (summary["solved"] - wrong) / len(rows), 2)
             summary["hallucination_pct"] = round(halluc, 2)
             summary["non_hallucination_pct"] = round(100.0 - halluc, 2)
+            if counts.get("cut", 0) or counts.get("empty", 0):
+                summary["unjudged_non_correct"] = counts.get("cut", 0) + counts.get("empty", 0)
         if name == "enterprise":
             total_checks = sum(len(r.get("checks", [])) for r in rows)
             passed_checks = sum(sum(r.get("checks", [])) for r in rows)
@@ -345,6 +349,14 @@ def verify_grade(panel, row, judged):
     if panel in AGENTS:
         if status == "error":
             return
+        if status in {"turn_limit", "format", "cut", "content_filter", "timeout"}:
+            if panel == "enterprise":
+                checks = row.get("checks")
+                if isinstance(checks, list) and checks and all(c is True for c in checks):
+                    raise ValueError("Budget failure contradicts passing enterprise checks")
+            elif row.get("reward") == 1:
+                raise ValueError("Budget failure contradicts reward=1")
+            return
         if panel == "enterprise":
             checks = row.get("checks")
             if not checks or any(type(value) is not bool for value in checks):
@@ -354,8 +366,6 @@ def verify_grade(panel, row, judged):
             if row.get("reward") not in (0, 1):
                 raise ValueError("Invalid terminal reward")
             passed = bool(row["reward"])
-        if status in {"turn_limit", "format", "cut", "content_filter", "timeout"}:
-            return
         expected = "pass" if passed else "wrong"
     elif row["finish"] != "stop":
         expected = qc.outcome(None, row)
@@ -378,7 +388,12 @@ def verify_grade(panel, row, judged):
         if status == "format" and ratio != 0:
             raise ValueError("Format failure cannot carry a CAD ratio")
         if status == "pass" and ratio < 0.99:
-            raise ValueError("Passing CAD grade contradicts recorded magnitude ratio")
+            try:
+                pred_mag = abs(float(raw_ans.strip()))
+            except (TypeError, ValueError):
+                pred_mag = float("inf")
+            if pred_mag >= 0.01:
+                raise ValueError("Passing CAD grade contradicts recorded magnitude ratio")
         return
     elif panel == "codeedit":
         score = row.get("improvement")
@@ -455,9 +470,9 @@ def compare(a, b, cross=False, sweep=False):
         left.pop("concurrency")
         right.pop("concurrency")
     if cross:
-        for key in ("engine", "base_revision", "machine", "settings"):
-            left.pop(key)
-            right.pop(key)
+        for key in ("engine", "base_revision", "machine", "settings", "transport"):
+            left.pop(key, None)
+            right.pop(key, None)
     if left != right or a.get("judge") != b.get("judge"):
         raise ValueError("Mismatch in run controls or judge")
     pairs = list(zip(a["rows"], b["rows"], strict=True))
@@ -522,13 +537,24 @@ def judge(args):
         questions.append({"id": "control/" + label, "prompt": prompt})
     questions.sort(key=lambda q: digest(q["id"]))
     args.model = args.judge_model
-    args.url, args.model = connect(args.url, args.model)
+    args.url, args.model = connect(
+        args.url,
+        args.model,
+        api_key=getattr(args, "api_key", ""),
+        api_key_env=getattr(args, "api_key_env", ""),
+        auth_mode=getattr(args, "auth_mode", ""),
+    )
     cand_ids = {x for x in (original.get("model"), qc.check_model(original["rows"])) if x}
     if args.model in cand_ids:
         raise ValueError("Use a separate fixed judge model")
     args.effort = getattr(args, "judge_effort", "default")
     args.temperature, args.top_p = 0, 1
-    args.timeout, args.max_tokens, args.panel = 60, 32, panel
+    args.timeout = max(int(getattr(args, "timeout", None) or 180), 1)
+    if args.effort in ("off", "none"):
+        args.max_tokens = max(int(getattr(args, "max_tokens", None) or 32), 1)
+    else:
+        args.max_tokens = max(int(getattr(args, "max_tokens", None) or 2048), 2048)
+    args.panel = panel
     args.settings = args.engine = args.base_revision = args.pack = args.machine = "matcher"
     result = asyncio.run(qc.run(questions, args, classify=grades.pending))
     served = qc.check_model(result["rows"])
@@ -648,12 +674,14 @@ def main():
             cmd.add_argument("--url", default="", help="Server base URL (defaults to http://127.0.0.1:8080/v1 only for provider=local)")
             cmd.add_argument("--concurrency", type=int, default=8)
             cmd.add_argument("--provider", default="local", help="local, openai, anthropic, google, xai, openrouter, openai-compat, cli-claude, cli-gemini, cli-codex, cli-custom")
-            cmd.add_argument("--auth-mode", default="api_key", help="api_key, oauth_adc, bearer_oauth, cli_headless, none")
+            cmd.add_argument("--auth-mode", default="", help="api_key, oauth_adc, bearer_oauth, cli_headless, none")
             cmd.add_argument("--api-key-env", default="", help="Optional env var name for API key / bearer token")
             cmd.add_argument("--token-cmd", default="", help="Optional token helper command for OAuth bearer tokens")
             cmd.add_argument("--cli-path", default="", help="Optional CLI executable override for cli-* providers")
             cmd.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI/cloud APIs")
             cmd.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
+            cmd.add_argument("--timeout", type=int)
+            cmd.add_argument("--max-tokens", type=int)
         if name == "replay":
             cmd.add_argument("files", type=Path, nargs="+", help="Scored deterministic panel JSON files")
         if name == "judge":
@@ -676,8 +704,6 @@ def main():
             cmd.add_argument("--effort", default="off")
             cmd.add_argument("--temperature", type=float, default=0)
             cmd.add_argument("--top-p", type=float, default=1)
-            cmd.add_argument("--timeout", type=int)
-            cmd.add_argument("--max-tokens", type=int)
             cmd.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
     for field in ("timeout", "concurrency", "max_tokens", "repeat"):
@@ -700,10 +726,11 @@ def main():
             if not tgt["send_template_kwargs"]:
                 args.no_template_kwargs = True
             if tgt["needs_bridge"]:
+                args.concurrency = min(args.concurrency, 2 if tgt["bridge_mode"].startswith("cli-") else 4)
                 with BridgeHandle(
                     tgt["bridge_mode"], default_model=args.judge_model,
-                    max_concurrency=min(args.concurrency, 4),
-                    timeout_s=900,
+                    max_concurrency=args.concurrency,
+                    timeout_s=max(args.timeout or 180, 180),
                     cli_path=args.cli_path,
                     api_key_env=args.api_key_env, auth_mode=args.auth_mode, token_cmd=args.token_cmd,
                     upstream_url=args.url if tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.url else "",
@@ -814,7 +841,7 @@ def main():
                         total=s.get("attempts", len(items)),
                         score_pct=s.get("pass_pct"),
                         tps=s.get("wall_output_tps"),
-                        errors=s.get("outcomes", {}).get("error", 0),
+                        errors=s.get("outcomes", {}).get("error", 0) + s.get("outcomes", {}).get("timeout", 0),
                     )
                 if run["summary"]["state"] == "invalid":
                     raise ValueError("Infrastructure errors or every request timed out. Inspect the saved rows.")

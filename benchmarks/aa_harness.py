@@ -287,10 +287,11 @@ STANDALONE_TARGETS: dict[str, dict[str, Any]] = {
 
 
 def normalize_v1_url(url: str) -> str:
-    u = (url or "").strip().rstrip("/")
-    if not u.endswith("/v1"):
-        u = u + "/v1"
-    return u
+    try:
+        from provider_router import normalize_v1_url as _norm
+    except ImportError:
+        from benchmarks.provider_router import normalize_v1_url as _norm
+    return _norm(url)
 
 
 def probe_environment() -> dict[str, Any]:
@@ -579,15 +580,28 @@ def build_plan(
 def _trial_passed(tr: dict[str, Any]) -> bool:
     reward = tr.get("reward")
     if reward is None and isinstance(tr.get("verifier_result"), dict):
-        rewards = tr["verifier_result"].get("rewards") or {}
-        if isinstance(rewards, dict):
-            reward = rewards.get("reward")
-            if reward is None and rewards:
-                first_v = next(iter(rewards.values()))
-                if isinstance(first_v, (int, float)) and not isinstance(first_v, bool):
-                    reward = first_v
-    if reward is not None and not isinstance(reward, bool):
-        return float(reward) >= 1.0
+        rewards = tr["verifier_result"].get("rewards")
+        if isinstance(rewards, dict) and rewards:
+            if "reward" in rewards:
+                reward = rewards.get("reward")
+            else:
+                vals = list(rewards.values())
+                if all(isinstance(v, (bool, int, float)) for v in vals):
+                    def _sub_ok(v: Any) -> bool:
+                        if isinstance(v, bool):
+                            return v
+                        fv = float(v)
+                        return math.isfinite(fv) and fv >= 1.0
+                    return all(_sub_ok(v) for v in vals)
+                return False
+    if isinstance(reward, bool):
+        return reward
+    if reward is not None:
+        try:
+            fv = float(reward)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(fv) and fv >= 1.0
     return tr.get("passed") is True or tr.get("status") == "pass"
 
 
@@ -605,6 +619,64 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
         passed: int | None = 0
         pass_rate: float | None = None
         eval_names = list(evals.keys())
+        stats_total = 0
+        stats_errors = 0
+        weighted_pass = 0.0
+        scored_trials = 0
+        for ds_stats in evals.values():
+            if not isinstance(ds_stats, dict):
+                continue
+            nt = int(ds_stats.get("n_trials") or 0)
+            ne = int(ds_stats.get("n_errors") or 0)
+            stats_total += nt
+            stats_errors += ne
+            rate_val: float | None = None
+            pak = ds_stats.get("pass_at_k")
+            if isinstance(pak, dict) and ("1" in pak or 1 in pak):
+                raw_p = pak.get("1", pak.get(1))
+                if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool):
+                    rate_val = float(raw_p)
+            if rate_val is None and isinstance(ds_stats.get("metrics"), list):
+                for m in ds_stats["metrics"]:
+                    if not isinstance(m, dict):
+                        continue
+                    mname = str(m.get("name") or "").strip().lower()
+                    if any(bad in mname for bad in ("error", "duration", "latency", "time", "cost", "token")):
+                        continue
+                    for mk in ("accuracy", "pass_at_1", "reward", "mean"):
+                        if isinstance(m.get(mk), (int, float)) and not isinstance(m.get(mk), bool):
+                            rate_val = float(m[mk])
+                            break
+                    if rate_val is not None:
+                        break
+            if rate_val is None and isinstance(ds_stats.get("reward_stats"), dict):
+                r_map = ds_stats["reward_stats"].get("reward")
+                if isinstance(r_map, dict) and r_map:
+                    r_sum = 0.0
+                    r_tot = 0
+                    r_ok = True
+                    for rk, r_ids in r_map.items():
+                        if not isinstance(r_ids, list):
+                            r_ok = False
+                            break
+                        try:
+                            rv = float(rk)
+                        except (TypeError, ValueError):
+                            r_ok = False
+                            break
+                        if not math.isfinite(rv) or not (0.0 <= rv <= 1.0):
+                            r_ok = False
+                            break
+                        r_sum += rv * len(r_ids)
+                        r_tot += len(r_ids)
+                    if r_ok and nt > 0 and r_tot == nt:
+                        rate_val = r_sum / r_tot
+            if rate_val is not None and (not math.isfinite(rate_val) or not (0.0 <= rate_val <= 1.0)):
+                rate_val = None
+            if rate_val is not None and nt > 0:
+                weighted_pass += rate_val * nt
+                scored_trials += nt
+
         trial_results = data.get("trial_results")
         if isinstance(trial_results, list) and trial_results:
             for tr in trial_results:
@@ -614,59 +686,13 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
                         errors += 1
                     elif _trial_passed(tr):
                         passed += 1
-            pass_rate = round(100.0 * passed / total, 2) if (total > 0 and errors == 0) else None
+            reconciled = (stats_total == 0 or stats_total == total) and (stats_errors == 0 or stats_errors == errors)
+            if stats_errors > errors:
+                errors = stats_errors
+            pass_rate = round(100.0 * passed / total, 2) if (total > 0 and errors == 0 and reconciled) else None
         else:
-            weighted_pass = 0.0
-            scored_trials = 0
-            for ds_stats in evals.values():
-                if not isinstance(ds_stats, dict):
-                    continue
-                nt = int(ds_stats.get("n_trials") or 0)
-                ne = int(ds_stats.get("n_errors") or 0)
-                total += nt
-                errors += ne
-                rate_val: float | None = None
-                pak = ds_stats.get("pass_at_k")
-                if isinstance(pak, dict) and ("1" in pak or 1 in pak):
-                    raw_p = pak.get("1", pak.get(1))
-                    if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool):
-                        rate_val = float(raw_p)
-                if rate_val is None and isinstance(ds_stats.get("metrics"), list):
-                    for m in ds_stats["metrics"]:
-                        if isinstance(m, dict):
-                            for mk in ("mean", "accuracy", "reward", "pass_at_1"):
-                                if isinstance(m.get(mk), (int, float)) and not isinstance(m.get(mk), bool):
-                                    rate_val = float(m[mk])
-                                    break
-                            if rate_val is not None:
-                                break
-                if rate_val is None and isinstance(ds_stats.get("reward_stats"), dict):
-                    r_map = ds_stats["reward_stats"].get("reward")
-                    if isinstance(r_map, dict) and r_map:
-                        r_sum = 0.0
-                        r_tot = 0
-                        r_ok = True
-                        for rk, r_ids in r_map.items():
-                            if not isinstance(r_ids, list):
-                                r_ok = False
-                                break
-                            try:
-                                rv = float(rk)
-                            except (TypeError, ValueError):
-                                r_ok = False
-                                break
-                            if not math.isfinite(rv) or not (0.0 <= rv <= 1.0):
-                                r_ok = False
-                                break
-                            r_sum += rv * len(r_ids)
-                            r_tot += len(r_ids)
-                        if r_ok and nt > 0 and r_tot == nt:
-                            rate_val = r_sum / r_tot
-                if rate_val is not None and (not math.isfinite(rate_val) or not (0.0 <= rate_val <= 1.0)):
-                    rate_val = None
-                if rate_val is not None and nt > 0:
-                    weighted_pass += rate_val * nt
-                    scored_trials += nt
+            total = stats_total
+            errors = stats_errors
             if total > 0 and scored_trials == total and errors == 0:
                 pass_rate = round(100.0 * weighted_pass / total, 2)
                 passed = int(round(weighted_pass)) if abs(weighted_pass - round(weighted_pass)) <= 1e-6 else None
@@ -677,6 +703,7 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
             "source_format": "harbor_job",
             "path": str(path),
             "benchmark": data.get("dataset") or (eval_names[0] if len(eval_names) == 1 else path.parent.name),
+            "model": str(data.get("model") or ""),
             "n_trials": total,
             "n_errors": errors,
             "passed": passed,
@@ -691,6 +718,7 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
             "source_format": "harbor_trial",
             "path": str(path),
             "benchmark": data.get("source") or data.get("dataset") or path.parent.name,
+            "model": str(data.get("model") or ""),
             "n_trials": 1,
             "n_errors": 1 if has_err else 0,
             "passed": 1 if (ok and not has_err) else 0,
@@ -702,20 +730,24 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
     if isinstance(trials, list):
         passed = 0
         total = 0
+        errors = 0
         for tr in trials:
             if not isinstance(tr, dict):
                 continue
             total += 1
-            if _trial_passed(tr):
+            if tr.get("exception_info") or tr.get("status") == "error":
+                errors += 1
+            elif _trial_passed(tr):
                 passed += 1
-        score = round(100.0 * passed / total, 2) if total > 0 else None
+        score = round(100.0 * passed / total, 2) if (total > 0 and errors == 0) else None
         return {
             "source_format": "harbor",
             "path": str(path),
             "benchmark": data.get("dataset") or path.parent.name,
+            "model": str(data.get("model") or ""),
             "n_trials": total,
-            "n_errors": 0,
-            "passed": passed,
+            "n_errors": errors,
+            "passed": passed if errors == 0 else None,
             "pass_at_1_pct": score,
         }
 
@@ -739,7 +771,15 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
         unjudged = review
         budget_misses = sum(1 for r in rows if r.get("status") in ("cut", "timeout", "turn_limit", "case_timeout"))
         empty = sum(1 for r in rows if r.get("status") == "empty")
-        can_score_acc = has_judge and unjudged == 0 and errors == 0 and invalid == 0 and pending == 0 and n > 0 and timeouts < n
+        can_score_acc = (
+            has_judge
+            and unjudged == 0
+            and errors == 0
+            and invalid == 0
+            and pending == 0
+            and timeouts == 0
+            and n > 0
+        )
         all_judged_labels = can_score_acc and all(
             r.get("status") in ("pass", "correct", "wrong", "partial", "abstain") for r in rows
         )
@@ -753,12 +793,15 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
             "source_format": "mac_bench",
             "path": str(path),
             "benchmark": panel,
+            "model": str(data.get("model") or ""),
+            "pack": str(data.get("pack") or ""),
             "judged": has_judge,
             "n_tasks": n,
-            "passed": correct,
+            "passed": correct if can_score_acc else None,
             "unjudged": unjudged,
             "errors": errors,
             "invalid": invalid,
+            "timeouts": timeouts,
             "budget_misses": budget_misses,
             "empty": empty,
             "accuracy_pct": round(100.0 * correct / n, 2) if can_score_acc else None,
@@ -776,16 +819,19 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
         and invalid == 0
         and review == 0
         and pending == 0
-        and timeouts < n
+        and timeouts == 0
     )
     return {
         "source_format": "mac_bench",
         "path": str(path),
         "benchmark": panel,
+        "model": str(data.get("model") or ""),
+        "pack": str(data.get("pack") or ""),
         "n_tasks": n,
         "passed": passed,
         "errors": errors,
         "invalid": invalid,
+        "timeouts": timeouts,
         "pass_at_1_pct": round(100.0 * passed / n, 2) if scorable else None,
     }
 
@@ -793,23 +839,36 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
 def normalize_results(paths: list[Path]) -> dict[str, Any]:
     """Normalize Harbor and mac_bench JSON outputs into a single transparent summary."""
     entries: list[dict[str, Any]] = []
+    seen_paths: set[Path] = set()
     for p in paths:
+        rp = p.resolve()
+        if rp in seen_paths:
+            raise ValueError(f"Duplicate input path: {p}")
+        seen_paths.add(rp)
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError(f"Expected JSON object in {p}")
         schema_str = str(data.get("schema") or data.get("version") or "")
+        if schema_str == SCHEMA_SUMMARY:
+            raise ValueError(f"Refusing to re-normalize summary artifact: {p}")
         if schema_str.startswith("openllms-mac/"):
             entries.append(_normalize_mac_bench_result(p))
         else:
             entries.append(_normalize_harbor_result(p))
-    grouped: dict[str, list[dict[str, Any]]] = {}
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for e in entries:
-        grouped.setdefault(str(e["benchmark"]), []).append(e)
+        key = (str(e["benchmark"]), str(e.get("model") or ""), str(e.get("pack") or ""))
+        grouped.setdefault(key, []).append(e)
     pooled: dict[str, dict[str, Any]] = {}
-    for bname, items in grouped.items():
+    for (bname, mdl, pk), items in grouped.items():
         tot_n = sum(int(x.get("n_tasks", x.get("n_trials", 0)) or 0) for x in items)
         tot_pass = sum(int(x["passed"]) for x in items) if all(x.get("passed") is not None for x in items) else None
-        tot_err = sum(int(x.get("errors", x.get("n_errors", 0)) or 0) for x in items)
+        tot_err = sum(
+            int(x.get("errors", x.get("n_errors", 0)) or 0)
+            + int(x.get("invalid", 0) or 0)
+            + int(x.get("timeouts", 0) or 0)
+            for x in items
+        )
         rates = [
             float(x["pass_at_1_pct"]) if x.get("pass_at_1_pct") is not None else float(x["accuracy_pct"])
             for x in items
@@ -824,7 +883,13 @@ def normalize_results(paths: list[Path]) -> dict[str, Any]:
                     sum(r * int(x.get("n_tasks", x.get("n_trials", 0)) or 0) for r, x in zip(rates, items)) / tot_n,
                     2,
                 )
-        pooled[bname] = {
+        pool_key = bname if not (mdl or pk) else f"{bname}::{mdl or 'unknown'}::{pk or 'default'}"
+        if pool_key in pooled:
+            pool_key = f"{pool_key}#{len(pooled)}"
+        rec: dict[str, Any] = {
+            "benchmark": bname,
+            "model": mdl or None,
+            "pack": pk or None,
             "n_runs": len(items),
             "total_items": tot_n,
             "total_passed": tot_pass,
@@ -832,6 +897,15 @@ def normalize_results(paths: list[Path]) -> dict[str, Any]:
             "pooled_pct": pooled_pct,
             "mean_run_pct": round(sum(rates) / len(rates), 2) if (rates and tot_err == 0 and len(rates) == len(items)) else None,
         }
+        if bname.startswith("omniscience"):
+            net_vals = [float(x["net_score_pct"]) for x in items if x.get("net_score_pct") is not None]
+            hal_vals = [float(x["hallucination_pct"]) for x in items if x.get("hallucination_pct") is not None]
+            if tot_err == 0 and len(net_vals) == len(items):
+                rec["net_score_pct"] = round(sum(net_vals) / len(net_vals), 2)
+            if tot_err == 0 and len(hal_vals) == len(items):
+                rec["hallucination_pct"] = round(sum(hal_vals) / len(hal_vals), 2)
+                rec["non_hallucination_pct"] = round(100.0 - rec["hallucination_pct"], 2)
+        pooled[pool_key] = rec
     return {
         "schema": SCHEMA_SUMMARY,
         "official_aa_v51_index": None,
