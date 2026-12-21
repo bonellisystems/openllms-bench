@@ -565,6 +565,32 @@ class TestWave4BridgeCardsAndDashboard(unittest.TestCase):
             self.assertTrue(res["json_schema"]["pass"])
             self.assertFalse(res["pass"])
 
+    def test_run_math_500_scores_text_rows_without_vision_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            jsonl = Path(td) / "math_500_test.jsonl"
+            jsonl.write_text(
+                json.dumps({"unique_id": "m1", "problem": "1+1", "answer": "2"}) + "\n"
+                + json.dumps({"unique_id": "m2", "problem": "2+2", "answer": "4"}) + "\n",
+                encoding="utf-8",
+            )
+
+            class _StubMathClient:
+                def effective_max_tokens(self, n: int) -> int:
+                    return n
+
+                def chat(self, msgs, max_tokens=1024, **kw):
+                    return {"content": r"\boxed{2}", "finish_reason": "stop", "completion_tokens": 3, "leaks": 0}
+
+            with (
+                mock.patch.dict(up.GAMBIT_CATALOG["math_500"], {"fast_n": 2}),
+                mock.patch.object(up, "download_cached", return_value=jsonl),
+            ):
+                res = up.run_math_500(_StubMathClient(), fast=True, cache_dir=Path(td))
+            self.assertEqual(res["summary"]["state"], "scored")
+            self.assertEqual(res["summary"]["n"], 2)
+            self.assertEqual(res["summary"]["passed"], 1)
+            self.assertEqual(res["summary"]["errors"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

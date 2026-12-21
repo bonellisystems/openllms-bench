@@ -160,12 +160,9 @@ def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
     items = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     cap = meta["fast_n"] if fast else meta["default_n"]
     items = items[:cap]
-    for it in items:
-        rid = str(it.get("id") or "")
-        if not any(_extract_image_bytes(it.get(f"image_{k}")) for k in range(1, 8)):
-            raise RuntimeError(f"MMMU-Pro row {rid} contained zero images")
-        if not parse_mmmu_options(it.get("options")):
-            raise RuntimeError(f"MMMU-Pro row {rid} options failed to parse")
+    for idx_v, it in enumerate(items):
+        if not isinstance(it, dict) or not str(it.get("problem") or "").strip() or it.get("answer") is None:
+            raise RuntimeError(f"MATH-500 row {it.get('unique_id', idx_v) if isinstance(it, dict) else idx_v} missing problem/answer")
     t0 = time.perf_counter()
     passed = errors = leaks = 0
 
