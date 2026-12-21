@@ -138,15 +138,14 @@ class TestWave1AndWave2(unittest.TestCase):
         sc = fs.aggregate_artifacts(
             model="m", pack="p", machine="r",
             c1_doc={
-                "off": {
-                    "workloads": {
-                        "JSON": {"median_tps": True},
-                        "Code": {"median_tps": float("nan")},
-                    }
+                "workloads": {
+                    "JSON": {"modes": {"off": {"median_tps": True}}},
+                    "Code": {"modes": {"off": {"median_tps": float("nan")}}},
                 }
             },
         )
-        self.assertEqual(sc["speed"].get("c1_off_tps") or {}, {})
+        self.assertEqual(sc["speed"]["c1_off_tps"], {"JSON": None, "Code": None})
+        self.assertIsNone(sc["speed"]["c1_off_median_tps"])
 
 
 class TestWave3Graders(unittest.TestCase):
@@ -590,6 +589,31 @@ class TestWave4BridgeCardsAndDashboard(unittest.TestCase):
             self.assertEqual(res["summary"]["n"], 2)
             self.assertEqual(res["summary"]["passed"], 1)
             self.assertEqual(res["summary"]["errors"], 0)
+
+    def test_is_completed_gate_receipt_real_c1_and_tool_audit_schemas(self) -> None:
+        c1_ok_partial = {
+            "model": "m",
+            "reps": 1,
+            "workloads": {
+                "Prose": {"valid_count": 0, "total_runs": 1, "modes": {"off": {"runs": [{"ok": True}]}}},
+                "Chat": {"valid_count": 0, "total_runs": 1, "modes": {"off": {"runs": [{"ok": False}]}}},
+            },
+        }
+        c1_all_dead = {
+            "model": "m",
+            "reps": 1,
+            "workloads": {
+                "Prose": {"valid_count": 0, "total_runs": 1, "modes": {"off": {"runs": [{"ok": False}]}}},
+            },
+        }
+        self.assertTrue(dorch._is_completed_gate_receipt("c1_5w", c1_ok_partial)[0])
+        self.assertFalse(dorch._is_completed_gate_receipt("c1_5w", c1_all_dead)[0])
+        self.assertFalse(dorch._is_completed_gate_receipt("c1_5w", {"off": {"workloads": {}}})[0])
+
+        ta_partial = {"summary": {"passed": 5, "total": 6}, "tests": {"A": {"pass": True}}}
+        ta_dead = {"summary": {"passed": 0, "total": 6}, "tests": {"A": {"pass": False, "error": "HTTP 503"}}}
+        self.assertTrue(dorch._is_completed_gate_receipt("tool_audit", ta_partial)[0])
+        self.assertFalse(dorch._is_completed_gate_receipt("tool_audit", ta_dead)[0])
 
 
 if __name__ == "__main__":

@@ -631,22 +631,25 @@ def _is_completed_gate_receipt(stage: str, art_doc: dict[str, Any] | None) -> tu
             return True, f"{passed}/{total} passed (gate failed)"
         return False, ""
     if stage == "c1_5w":
-        off = art_doc.get("off")
-        on = art_doc.get("on")
-        if not isinstance(off, dict) and not isinstance(on, dict):
+        workloads = art_doc.get("workloads")
+        if not isinstance(workloads, dict):
             return False, ""
-        for mode_obj in (off, on):
-            if not isinstance(mode_obj, dict):
+        for w in workloads.values():
+            if not isinstance(w, dict):
                 continue
-            workloads = mode_obj.get("workloads")
-            if isinstance(workloads, dict):
-                for w in workloads.values():
-                    if isinstance(w, dict):
-                        try:
-                            if int(w.get("ok") or 0) > 0:
-                                return True, "Completed with compliance/leak gate failure"
-                        except (ValueError, TypeError):
-                            continue
+            try:
+                if int(w.get("valid_count") or 0) > 0:
+                    return True, "Completed with compliance/leak gate failure"
+            except (ValueError, TypeError):
+                pass
+            modes = w.get("modes")
+            if isinstance(modes, dict):
+                for m_obj in modes.values():
+                    if not isinstance(m_obj, dict):
+                        continue
+                    runs = m_obj.get("runs")
+                    if isinstance(runs, list) and any(isinstance(r, dict) and r.get("ok") is True for r in runs):
+                        return True, "Completed with compliance/leak gate failure"
         return False, ""
     return False, ""
 
