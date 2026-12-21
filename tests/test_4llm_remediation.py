@@ -516,6 +516,21 @@ class TestWave4BridgeCardsAndDashboard(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_windows_livebench_sigalrm_compat_shim(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only LiveBench SIGALRM shim check")
+        import signal
+        from benchmarks import iq_standard as iq_std
+
+        with mock.patch.dict(os.environ, {"PYTHONPATH": ""}, clear=False):
+            iq_std._configure_windows_livebench_compat()
+            self.assertEqual(os.environ.get("OPENLLMS_WIN_SIGALRM_SHIM"), "1")
+            parts = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+            self.assertIn(iq_std._WIN_COMPAT_SITE, parts)
+        self.assertTrue(hasattr(signal, "SIGALRM"))
+        self.assertIsNone(signal.signal(signal.SIGALRM, lambda *_: None))
+        self.assertEqual(signal.alarm(5), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

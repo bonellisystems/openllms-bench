@@ -56,6 +56,33 @@ _VENV_BIN = str(Path(os.path.abspath(sys.executable)).parent)
 os.environ["PATH"] = _VENV_BIN + os.pathsep + os.environ.get("PATH", "")
 
 _MACOS_FORK_SITE = str(Path(__file__).resolve().parent / "_macos_fork_site")
+_WIN_COMPAT_SITE = str(Path(__file__).resolve().parent / "_win_compat")
+
+
+def _configure_windows_livebench_compat() -> None:
+    """Enable narrow opt-in SIGALRM compatibility shim for LiveBench on Windows."""
+    if os.name != "nt":
+        return
+    import signal
+
+    os.environ["OPENLLMS_WIN_SIGALRM_SHIM"] = "1"
+    if Path(_WIN_COMPAT_SITE).is_dir():
+        cur = os.environ.get("PYTHONPATH", "")
+        parts = [p for p in cur.split(os.pathsep) if p] if cur else []
+        if _WIN_COMPAT_SITE not in parts:
+            os.environ["PYTHONPATH"] = os.pathsep.join([_WIN_COMPAT_SITE, *parts])
+    if not hasattr(signal, "SIGALRM"):
+        fake_sigalrm = 14
+        orig_signal = signal.signal
+
+        def _win_signal(signalnum, handler):  # type: ignore[no-untyped-def]
+            if signalnum == fake_sigalrm:
+                return None
+            return orig_signal(signalnum, handler)
+
+        signal.SIGALRM = fake_sigalrm  # type: ignore[attr-defined]
+        signal.alarm = lambda _seconds=0: 0  # type: ignore[attr-defined]
+        signal.signal = _win_signal  # type: ignore[assignment]
 
 
 def _configure_macos_fork() -> None:
@@ -551,6 +578,7 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
 
     def build_livebench_spec(target_n: int) -> dict[str, Any]:
         _configure_macos_fork()
+        _configure_windows_livebench_compat()
         _ensure_nltk()
         try:
             from inspect_evals.livebench import livebench
