@@ -905,7 +905,7 @@ def main() -> int:
     ap.add_argument("--top-p", type=float, default=None, help="Override top_p (None = server card default)")
     ap.add_argument("--max-tokens", type=int, default=16384, help="Max completion tokens per request")
     ap.add_argument("--apps-token-limit", type=int, default=24576, help="inspect_evals.apps output token_limit (default: 24576)")
-    ap.add_argument("--timeout", type=int, default=1800, help="Per-request / per-attempt HTTP timeout in seconds (default: 1800)")
+    ap.add_argument("--timeout", type=int, default=3600, help="Per-request / per-attempt HTTP timeout in seconds (default: 3600)")
     ap.add_argument(
         "--stream-idle-timeout",
         type=int,
@@ -1175,8 +1175,8 @@ def main() -> int:
             "iq_standard",
             status="running",
             pillar=bid,
-            completed=done_items_now,
-            total=total_target_items,
+            completed=n_scored,
+            total=spec["n_target"],
             score_pct=acc,
             tps=agg_tps,
             leaks=sum(int(r.get("dsml_leaks") or 0) for r in benchmark_rows),
@@ -1429,7 +1429,7 @@ def main() -> int:
                         "max_sandboxes": min(eff_concurrency, 64),
                         "epochs": 1,
                         "fail_on_error": False,
-                        "retry_on_error": 1,
+                        "retry_on_error": 2,
                     }
                     logs = inspect_eval(spec["task"], **eval_kwargs)
                     record_result(spec, logs[0], round(time.monotonic() - t0, 2))
@@ -1450,7 +1450,7 @@ def main() -> int:
                                 "max_sandboxes": min(eff_concurrency, 64),
                                 "epochs": 1,
                                 "fail_on_error": False,
-                                "retry_on_error": 1,
+                                "retry_on_error": 2,
                             }
                             logs = inspect_eval(spec["task"], **eval_kwargs)
                             record_result(spec, logs[0], round(time.monotonic() - t0, 2))
@@ -1472,7 +1472,7 @@ def main() -> int:
                             "max_sandboxes": min(eff_concurrency, 64),
                             "epochs": 1,
                             "fail_on_error": False,
-                            "retry_on_error": 1,
+                            "retry_on_error": 2,
                         }
                         logs = inspect_eval([s["task"] for s in other_specs], **stage_kwargs)
                         stage_wall = round(time.monotonic() - t0, 2)

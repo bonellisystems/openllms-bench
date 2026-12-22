@@ -328,6 +328,67 @@ class TestCloudFrontierCompat(unittest.TestCase):
             bad_off = bench_concurrency.one_stream("http://127.0.0.1:9999/v1", "m", 0, max_tok=16, thinking="off")
         self.assertFalse(bad_off["ok"])
 
+    def test_iq_standard_timeout_and_retry_defaults(self) -> None:
+        src = Path(iq_standard.__file__).read_text("utf-8")
+        self.assertIn('ap.add_argument("--timeout", type=int, default=3600', src)
+        self.assertEqual(src.count('"retry_on_error": 2'), 3)
+        self.assertIn("completed=n_scored,\n            total=spec[\"n_target\"]", src)
+
+    def test_mac_bench_options_thinking_timeout_floor(self) -> None:
+        from benchmarks import mac_bench as mb
+
+        low_args = SimpleNamespace(effort="low", max_tokens=None, timeout=None, concurrency=8)
+        off_args = SimpleNamespace(effort="off", max_tokens=None, timeout=None, concurrency=8)
+        self.assertGreaterEqual(mb.options(low_args, "holdout").timeout, 600)
+        self.assertEqual(mb.options(off_args, "holdout").timeout, 120)
+
+    def test_orchestrator_continues_after_stage_failure_and_writes_partial_scorecard(self) -> None:
+        import tempfile
+        import time
+        from dashboard import config as dcfg, orchestrator as dorch, state as dstate
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            reg = dcfg.RigRegistry(tmp / "rigs.json")
+            store = dstate.DashboardStore(tmp / "state.db")
+            seen_stages: list[str] = []
+
+            def _exec(stage, rec, rig, run_dir, progress_file, cancel_ev, on_event):
+                seen_stages.append(stage)
+                if stage == "quant_screen":
+                    return 1, str(run_dir / "missing_screen.json"), "boom"
+                art = run_dir / f"{stage}.json"
+                art.write_text(json.dumps({
+                    "schema": "openllms-mac/5", "panel": "ifbench-all", "model": rec["model"], "pack": rec["pack"],
+                    "summary": {"state": "scored", "attempts": 300, "pass_pct": 80.0, "strict_pct": 72.0},
+                }), encoding="utf-8")
+                return 0, str(art), ""
+
+            try:
+                orch = dorch.Orchestrator(reg, store, runs_root=tmp / "runs", stage_executor=_exec)
+                orch.start()
+                rec = orch.submit_run({
+                    "rig_id": "spark-1", "model": "m", "pack": "p",
+                    "stages": ["quant_screen", "ifbench_all"],
+                })
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    cur = store.get_run(rec["id"])
+                    if cur and cur["status"] in ("done", "failed", "cancelled"):
+                        break
+                    time.sleep(0.05)
+                cur = store.get_run(rec["id"])
+                self.assertEqual(seen_stages, ["quant_screen", "ifbench_all"])
+                self.assertEqual(cur["status"], "failed")
+                sp_map = {s["stage"]: s["status"] for s in cur["stage_progress"]}
+                self.assertEqual(sp_map["quant_screen"], "failed")
+                self.assertEqual(sp_map["ifbench_all"], "done")
+                self.assertTrue((Path(cur["run_dir"]) / "frontier_scorecard.json").is_file())
+                self.assertEqual(dorch.build_leaderboard(store), [])
+            finally:
+                orch.shutdown()
+                store.close()
+
     @unittest.skipUnless(os.name == "nt", "Windows AMPS_Hard multiprocessing spawn fix")
     def test_windows_livebench_amps_hard_no_closure_pickle_error(self) -> None:
         iq_standard._configure_windows_livebench_compat()

@@ -1340,6 +1340,7 @@ class Orchestrator:
 
     def _run_worker(self, run_id: str, rig: dict[str, Any], cancel_ev: threading.Event) -> None:
         stage_artifacts: dict[str, str] = {}
+        failed_stages: list[tuple[str, str]] = []
         final_status = "done"
         final_error = ""
         try:
@@ -1409,13 +1410,17 @@ class Orchestrator:
                         final_error = "Cancelled by user"
                         break
                     art_doc = _read_json_safe(art_path)
-                    if rc != 0 or not art_doc:
+                    if not art_doc:
                         err_text = redact_secrets(err) if rc != 0 else f"Missing or empty artifact JSON: {art_path}"
                         for st in iq_stages_in_run:
                             self.store.upsert_stage(run_id, st, status="failed", errors=1, message=err_text, artifact_path=art_path)
-                        final_status = "failed"
-                        final_error = err_text
-                        break
+                            self._broadcast(
+                                "stage_done",
+                                {"stage": st, "status": "failed", "artifact": Path(art_path).name, "message": err_text},
+                                run_id=run_id, stage=st,
+                            )
+                        failed_stages.append((group_key, err_text))
+                        continue
                     stage_artifacts[group_key] = art_path
                     benches = art_doc.get("benchmarks") if isinstance(art_doc.get("benchmarks"), list) else []
                     rows_by_stage: dict[str, list[dict[str, Any]]] = {st: [] for st in iq_stages_in_run}
@@ -1424,6 +1429,7 @@ class Orchestrator:
                             mapped_st = _IQ_PILLAR_TO_STAGE.get(str(b.get("id") or ""))
                             if mapped_st and mapped_st in rows_by_stage:
                                 rows_by_stage[mapped_st].append(b)
+                    iq_any_failed = False
                     for st in iq_stages_in_run:
                         tot_st = self._stage_expected_total(st, opts)
                         srows = rows_by_stage.get(st) or []
@@ -1446,19 +1452,31 @@ class Orchestrator:
                             tps_st = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else None
                             leaks_st = sum(int(b.get("dsml_leaks") or 0) for b in srows)
                             errs_st = sum(int(b.get("sample_errors") or 0) for b in srows)
-                            st_status = "done" if all(str(b.get("status") or "success") in ("success", "done", "complete") for b in srows) else "failed"
+                            st_ok = (
+                                all(str(b.get("status") or "") in ("success", "done", "complete") for b in srows)
+                                and errs_st == 0
+                                and comp_st >= tot_st
+                            )
+                            st_status = "done" if st_ok else "failed"
+                            st_msg = "Completed" if st_ok else f"Incomplete ({comp_st}/{tot_st}, errors={errs_st})"
                         else:
-                            comp_st, sp_st, tps_st, leaks_st, errs_st, st_status = tot_st, None, None, 0, 0, "done"
+                            comp_st, sp_st, tps_st, leaks_st, errs_st, st_status = 0, None, None, 0, 1, "failed"
+                            st_msg = redact_secrets(err) if err else f"Missing benchmark row for {st}"
                         self.store.upsert_stage(
                             run_id, st, status=st_status, completed=comp_st, total=tot_st,
                             score_pct=sp_st, tps=tps_st, leaks=leaks_st, errors=errs_st,
-                            artifact_path=art_path, message="Completed" if st_status == "done" else "Incomplete",
+                            artifact_path=art_path, message=st_msg,
                         )
                         self._broadcast(
                             "stage_done",
-                            {"stage": st, "status": st_status, "artifact": Path(art_path).name, "total": tot_st, "completed": comp_st, "score_pct": sp_st},
+                            {"stage": st, "status": st_status, "artifact": Path(art_path).name, "total": tot_st, "completed": comp_st, "score_pct": sp_st, "message": st_msg},
                             run_id=run_id, stage=st,
                         )
+                        if st_status != "done":
+                            iq_any_failed = True
+                            failed_stages.append((st, f"{st}: {st_msg}"))
+                    if rc != 0 and not iq_any_failed:
+                        failed_stages.append((group_key, redact_secrets(err)))
                     continue
 
                 default_total = self._stage_expected_total(stage, opts)
@@ -1519,16 +1537,25 @@ class Orchestrator:
                                 run_id=run_id, stage=stage,
                             )
                             continue
-                    self.store.upsert_stage(run_id, stage, status="failed", errors=1, message=redact_secrets(err), artifact_path=art_path)
-                    final_status = "failed"
-                    final_error = redact_secrets(err)
-                    break
+                    err_text = redact_secrets(err)
+                    self.store.upsert_stage(run_id, stage, status="failed", errors=1, message=err_text, artifact_path=art_path)
+                    self._broadcast(
+                        "stage_done",
+                        {"stage": stage, "status": "failed", "artifact": Path(art_path).name if art_path else "", "message": err_text},
+                        run_id=run_id, stage=stage,
+                    )
+                    failed_stages.append((stage, err_text))
+                    continue
                 if self._stage_executor is None and not _read_json_safe(art_path):
                     err_text = f"Stage {stage} exited 0 without producing valid non-empty JSON artifact: {art_path}"
                     self.store.upsert_stage(run_id, stage, status="failed", errors=1, message=err_text, artifact_path=art_path)
-                    final_status = "failed"
-                    final_error = err_text
-                    break
+                    self._broadcast(
+                        "stage_done",
+                        {"stage": stage, "status": "failed", "artifact": Path(art_path).name if art_path else "", "message": err_text},
+                        run_id=run_id, stage=stage,
+                    )
+                    failed_stages.append((stage, err_text))
+                    continue
                 stage_artifacts[stage] = art_path
                 cur_row = next((s for s in (self.store.get_run(run_id) or {}).get("stage_progress", []) if s["stage"] == stage), {})
                 tot = int(cur_row.get("total") or default_total)
@@ -1537,10 +1564,9 @@ class Orchestrator:
                 )
                 self._broadcast("stage_done", {"stage": stage, "status": "done", "artifact": Path(art_path).name, "completed": tot, "total": tot}, run_id=run_id, stage=stage)
 
-            if cancel_ev.is_set() and final_status == "done":
+            if cancel_ev.is_set():
                 final_status = "cancelled"
                 final_error = "Cancelled by user"
-            if final_status in ("cancelled", "failed"):
                 cur_after = self.store.get_run(run_id) or {}
                 for sp in cur_after.get("stage_progress") or []:
                     if sp.get("status") == "queued":
@@ -1550,8 +1576,13 @@ class Orchestrator:
                             status="cancelled",
                             message="Cancelled before start",
                         )
+            elif failed_stages:
+                final_status = "failed"
+                final_error = f"{len(failed_stages)} stage(s) failed: " + "; ".join(m for _, m in failed_stages[:5])
+            else:
+                final_status = "done"
             rec_now = self.store.get_run(run_id)
-            if rec_now and stage_artifacts and final_status == "done":
+            if rec_now and stage_artifacts and final_status != "cancelled":
                 self.store.update_run(run_id, status="scoring")
                 summary = summarize_run_artifacts(rec_now, stage_artifacts)
                 if cancel_ev.is_set():
