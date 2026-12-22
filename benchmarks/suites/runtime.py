@@ -1181,6 +1181,7 @@ def summarize_rows(
     n = len(rows)
     passed = sum(1 for r in rows if r.get("status") == "pass")
     errors = sum(1 for r in rows if r.get("status") == "error")
+    cuts = sum(1 for r in rows if r.get("status") == "cut")
     scored_n = n - errors
     leaks = sum(int(r.get("leaks") or 0) for r in rows)
     out_tok = sum(int(r.get("completion_tokens") or 0) for r in rows)
@@ -1202,6 +1203,7 @@ def summarize_rows(
         "expected_n": int(expected_n) if expected_n is not None else n,
         "scored_n": scored_n,
         "passed": passed,
+        "cuts": cuts,
         "errors": errors,
         "leaks": leaks,
         "score_pct": score_pct,

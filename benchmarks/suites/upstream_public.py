@@ -172,7 +172,7 @@ def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": str(it.get("unique_id") or idx), "status": "error", "error": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": str(it.get("unique_id") or idx), "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             ok = _eval_math_500_row(it, rep["content"])
             raw_tgt = it.get("answer")
             return {
@@ -256,7 +256,7 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": "error", "error": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pick = extract_mcq(rep["content"], "ABCD")
             raw_ans = it.get("answer")
             ok = pick == ("" if raw_ans is None else str(raw_ans)).strip().upper()
@@ -378,7 +378,7 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024), timeout_s=max(300.0, client.timeout_s))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": qid, "status": "error", "error": trunc_err, "doc_chars": len(docs), "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": qid, "status": "cut", "reason": trunc_err, "doc_chars": len(docs), "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pred = rep["content"].strip()
             if judge_client is not None:
                 ok = judge_answer(q, target, pred, judge_client, system_prompt=_AA_LCR_JUDGE_SYSTEM)
@@ -430,7 +430,7 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
             rep = client.chat([{"role": "user", "content": q + "\n\nGive your concise final answer."}], max_tokens=client.effective_max_tokens(1024))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": str(it.get("id") or idx), "status": "error", "error": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": str(it.get("id") or idx), "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pred = extract_boxed(rep["content"]) if "\\boxed" in rep["content"] else rep["content"].strip()
             if judge_client is not None:
                 ok = judge_answer(q, target, pred, judge_client)
@@ -503,7 +503,7 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
             rep = client.chat(msgs, max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": rid, "images": len(images), "status": "error", "error": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": rid, "images": len(images), "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pick = extract_mcq(rep["content"], letters)
             raw_ans = it.get("answer")
             ok = pick == ("" if raw_ans is None else str(raw_ans)).strip().upper()
@@ -632,7 +632,7 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
             rep = client.chat(msgs, max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": rid, "images": len(images), "status": "error", "error": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": rid, "images": len(images), "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pred = rep["content"].strip()
             row_used_judge = False
             # Authoritative numeric bounds ALWAYS take precedence over LLM judge.
@@ -722,7 +722,7 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
             rep = client.chat([{"role": "user", "content": it["prompt"]}], max_tokens=client.effective_max_tokens(2048))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": it["id"], "status": "error", "error": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": it["id"], "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             g = grade_livecode_local(rep["content"], it["target"])
             status = "error" if g["status"] == "dataset_error" else g["status"]
             return {"id": it["id"], "status": status, "finish_reason": rep.get("finish_reason"), "cases_passed": g["cases_passed"], "cases_total": g["cases_total"], "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}

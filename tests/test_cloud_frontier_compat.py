@@ -389,6 +389,29 @@ class TestCloudFrontierCompat(unittest.TestCase):
                 orch.shutdown()
                 store.close()
 
+    def test_upstream_truncated_empty_grades_as_cut_not_infra_error(self) -> None:
+        from benchmarks.suites import GAMBIT_CATALOG
+        from benchmarks.suites.runtime import summarize_rows
+        from benchmarks.suites import upstream_public as up
+
+        src = Path(up.__file__).read_text("utf-8")
+        self.assertNotIn('"status": "error", "error": trunc_err', src)
+        self.assertGreaterEqual(src.count('"status": "cut", "reason": trunc_err'), 7)
+        res = summarize_rows(
+            "mmmu_pro",
+            [
+                {"id": "1", "status": "pass", "completion_tokens": 100, "leaks": 0},
+                {"id": "2", "status": "cut", "reason": "truncated_empty", "completion_tokens": 12288, "leaks": 0},
+            ],
+            10.0,
+            meta=GAMBIT_CATALOG["mmmu_pro"],
+            expected_n=2,
+        )
+        self.assertEqual(res["summary"]["state"], "scored")
+        self.assertEqual(res["summary"]["score_pct"], 50.0)
+        self.assertEqual(res["summary"]["cuts"], 1)
+        self.assertEqual(res["summary"]["errors"], 0)
+
     @unittest.skipUnless(os.name == "nt", "Windows AMPS_Hard multiprocessing spawn fix")
     def test_windows_livebench_amps_hard_no_closure_pickle_error(self) -> None:
         iq_standard._configure_windows_livebench_compat()
