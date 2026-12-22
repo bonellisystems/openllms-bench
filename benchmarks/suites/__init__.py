@@ -18,7 +18,7 @@ GAMBIT_CATALOG: dict[str, dict[str, Any]] = {
     },
     "aa_lcr": {
         "id": "aa_lcr", "name": "AA-LCR v1.1 (Long Context)", "family": "General Reasoning",
-        "provenance": "upstream_public", "modality": "text", "requires_judge": False, "requires_hf_token": False,
+        "provenance": "upstream_public", "modality": "text", "requires_judge": False, "optional_judge": True, "requires_hf_token": False,
         "default_n": 100, "fast_n": 50, "aa_counterpart": "AA-LCR v1.1",
         "description": "~100K-token multi-document reasoning assembled from AA-LCR_extracted-text.zip.",
     },
@@ -36,7 +36,7 @@ GAMBIT_CATALOG: dict[str, dict[str, Any]] = {
     },
     "hle_diamond": {
         "id": "hle_diamond", "name": "HLE-Diamond (HF Token)", "family": "General Reasoning",
-        "provenance": "upstream_public", "modality": "text", "requires_judge": False, "requires_hf_token": True,
+        "provenance": "upstream_public", "modality": "text", "requires_judge": False, "optional_judge": True, "requires_hf_token": True,
         "default_n": 200, "fast_n": 50, "aa_counterpart": "HLE-Diamond",
         "description": "Gated CAIS HLE-Diamond text slice (requires authorized HF_TOKEN; fails fast if unset).",
     },
@@ -48,7 +48,7 @@ GAMBIT_CATALOG: dict[str, dict[str, Any]] = {
     },
     "vials_vision": {
         "id": "vials_vision", "name": "VIALS-AA (Vision Science)", "family": "Visual Coding & 3D",
-        "provenance": "upstream_public", "modality": "vision", "requires_judge": False, "requires_hf_token": False,
+        "provenance": "upstream_public", "modality": "vision", "requires_judge": False, "optional_judge": True, "requires_hf_token": False,
         "default_n": 161, "fast_n": 60, "aa_counterpart": "VIALS-AA",
         "description": "Scientific image reasoning tasks with multi-image structs and numeric range bounds.",
     },
@@ -64,6 +64,63 @@ GAMBIT_CATALOG: dict[str, dict[str, Any]] = {
         "default_n": 8, "fast_n": 8, "aa_counterpart": "AA-3D v2 / Voxel Race 8W",
         "description": "8 standalone Three.js WebGL voxel worlds with Node JS syntax check & click-to-load gallery.",
     },
+    # --- Upstream Public AA Docker Workspace Suites ---
+    "gdpval_docker": {
+        "id": "gdpval_docker", "name": "GDPval-AA (Docker Workspace)", "family": "Agentic & Enterprise",
+        "provenance": "docker_sandbox_public", "modality": "text", "requires_judge": True, "requires_hf_token": False,
+        "requires_docker": True, "requires_tools": True,
+        "default_n": 40, "fast_n": 12, "aa_counterpart": "GDPval-AA v2.1",
+        "description": "openai/gdpval real-world deliverables built in an offline Docker workspace & graded via rubric_json.",
+    },
+    "aa_briefcase_lite": {
+        "id": "aa_briefcase_lite", "name": "AA-Briefcase-Lite (Docker PE)", "family": "Agentic & Enterprise",
+        "provenance": "docker_sandbox_public", "modality": "text", "requires_judge": True, "requires_hf_token": False,
+        "requires_docker": True, "requires_tools": True,
+        "default_n": 4, "fast_n": 2, "aa_counterpart": "AA-Briefcase v1.1",
+        "description": "Official AA-Briefcase-Lite PE due-diligence tasks graded on 55 binary checks.jsonl criteria (pairwise excluded).",
+    },
+    "atlas_finance_docker": {
+        "id": "atlas_finance_docker", "name": "ATLAS-Finance (Docker IB)", "family": "Agentic & Enterprise",
+        "provenance": "docker_sandbox_public", "modality": "text", "requires_judge": True, "requires_hf_token": False,
+        "requires_docker": True, "requires_tools": True,
+        "default_n": 25, "fast_n": 8, "aa_counterpart": "ATLAS-Finance-AA",
+        "description": "Investment-banking Excel/memo tasks from env-packs graded via section-gated rubrics.",
+    },
+    # --- Clean-Room Zero-Docker Open-RE Counterparts (strictly under Open-RE Avg) ---
+    "analyst_agent_re": {
+        "id": "analyst_agent_re", "name": "AA-AnalystAgent RE (24)", "family": "Math & Science",
+        "provenance": "open_reconstructed", "modality": "text", "requires_judge": False, "requires_hf_token": False,
+        "requires_tools": True,
+        "default_n": 24, "fast_n": 12, "aa_counterpart": "AA-AnalystAgent",
+        "description": "24 seeded multi-table CSV/JSON quantitative analysis tasks with isolated Python tool loop.",
+    },
+    "automation_bench_re": {
+        "id": "automation_bench_re", "name": "AutomationBench RE (20)", "family": "Agentic & Enterprise",
+        "provenance": "open_reconstructed", "modality": "text", "requires_judge": False, "requires_hf_token": False,
+        "requires_tools": True,
+        "default_n": 20, "fast_n": 12, "aa_counterpart": "AutomationBench-AA",
+        "description": "20 stateful SaaS workflows (CRM/Billing/Tickets/Slack) with zero-credit safety guardrails.",
+    },
+    "calendar_bench_re": {
+        "id": "calendar_bench_re", "name": "AA-CalendarBench RE (16)", "family": "Agentic & Enterprise",
+        "provenance": "open_reconstructed", "modality": "text", "requires_judge": False, "requires_hf_token": False,
+        "requires_tools": True,
+        "default_n": 16, "fast_n": 8, "aa_counterpart": "AA-CalendarBench",
+        "description": "16 multi-timezone Calendar+Email scheduling tasks with weighted rubrics & hard-fail checks.",
+    },
+    "code2video_re": {
+        "id": "code2video_re", "name": "Code2Video RE (12)", "family": "Visual Coding & 3D",
+        "provenance": "open_reconstructed", "modality": "text", "requires_judge": False, "requires_hf_token": False,
+        "default_n": 12, "fast_n": 8, "aa_counterpart": "Code2Video-AA",
+        "description": "12 interactive 1280x720 HTML5 animated explainer compositions with Node syntax checks & gallery.",
+    },
+    "personality_bench_re": {
+        "id": "personality_bench_re", "name": "PersonalityBench RE (Trait · 24)", "family": "General Reasoning",
+        "provenance": "open_reconstructed", "modality": "text", "requires_judge": True, "requires_hf_token": False,
+        "diagnostic_trait": True,
+        "default_n": 24, "fast_n": 12, "aa_counterpart": "AA-PersonalityBench",
+        "description": "Diagnostic trait suite (anti-sycophancy, conciseness, calibration, tone). Excluded from IQ averages.",
+    },
 }
 
 
@@ -74,9 +131,9 @@ def list_stages() -> list[dict[str, Any]]:
 def get_stage_runner(stage_id: str):
     if stage_id not in GAMBIT_CATALOG:
         raise KeyError(f"Unknown Full Gambit stage: {stage_id!r}")
-    from . import upstream_public, visual_coding
+    from . import docker_sandbox, open_re, upstream_public, visual_coding
 
-    for mod in (upstream_public, visual_coding):
+    for mod in (upstream_public, visual_coding, docker_sandbox, open_re):
         runners = getattr(mod, "RUNNERS", {})
         if stage_id in runners:
             return runners[stage_id]
@@ -84,9 +141,9 @@ def get_stage_runner(stage_id: str):
 
 
 def get_self_checks() -> dict[str, Any]:
-    from . import upstream_public, visual_coding
+    from . import docker_sandbox, open_re, upstream_public, visual_coding
 
     checks: dict[str, Any] = {}
-    for mod in (upstream_public, visual_coding):
+    for mod in (upstream_public, visual_coding, docker_sandbox, open_re):
         checks.update(getattr(mod, "SELF_CHECKS", {}))
     return checks

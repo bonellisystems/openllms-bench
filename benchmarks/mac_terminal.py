@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 import tarfile
 import time
@@ -12,7 +13,10 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 
-from mac_enterprise import agent, docker
+try:
+    from .mac_enterprise import agent, check_docker_daemon, docker
+except ImportError:
+    from mac_enterprise import agent, check_docker_daemon, docker
 
 SETS = {
     "science": ("terminal-bench-science", "f81afac4f11048e77a15dfc8fb1dbfb897fea0ce", [
@@ -38,7 +42,14 @@ def prepare(panel, cache):
     repo.mkdir(parents=True, exist_ok=True)
 
     def git(*args):
-        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+        return subprocess.check_output(
+            ["git", "-C", str(repo), *args],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        ).strip()
 
     if not (repo / ".git").exists():
         if any(repo.iterdir()):
@@ -91,13 +102,17 @@ def isolated(image, config, verifier=False):
     name = "openllms-tb-" + uuid.uuid4().hex
     # RewardKit creates scratch directories owned by its unprivileged test users.
     perms = ["--cap-add=" + cap for cap in ("CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER")] if verifier else []
+    lbl_args = ["--label", f"openllms.run_id={os.environ['OPENLLMS_RUN_ID']}"] if os.environ.get("OPENLLMS_RUN_ID") else []
     try:
         cid = docker("run", "-d", "--rm", "--name", name, "--network=none", "--security-opt=no-new-privileges",
                      "--cap-drop=ALL", *perms, "--pids-limit=256", "--cpus=" + str(env["cpus"]),
-                     "--memory=" + str(env["memory_mb"]) + "m", "--entrypoint=sleep", image, "infinity")
+                     "--memory=" + str(env["memory_mb"]) + "m", *lbl_args, "--entrypoint=sleep", image, "7200")
         yield cid
     finally:
-        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        except Exception:
+            pass
 
 
 def transfer(work, verifier, path):
@@ -270,6 +285,9 @@ def trial(item, args, client, payload, mode, images):
 
 
 def run(items, args, payload, mode):
+    ok, info = check_docker_daemon()
+    if not ok:
+        raise RuntimeError(info)
     rows, elapsed = [], 0.0
     with httpx.Client(trust_env=False, timeout=60) as client:
         for item in items:

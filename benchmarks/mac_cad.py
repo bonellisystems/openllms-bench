@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import uuid
 from functools import lru_cache
 
-from mac_enterprise import docker
+from mac_enterprise import check_docker_daemon, docker
 from mac_grading import _extract_code
 from mac_panels import asset
 
@@ -86,6 +87,9 @@ with os.fdopen(_out_fd, 'w') as _out:
 
 
 def build():
+    ok, info = check_docker_daemon()
+    if not ok:
+        raise RuntimeError(info)
     tag = "openllms-cad"
     subprocess.run(["docker", "build", "--provenance=false", "-q", "-t", tag, "-"],
                    input=RECIPE.encode(), timeout=1800, check=True)
@@ -94,18 +98,23 @@ def build():
 
 def worker(image, script, data):
     name = "openllms-" + uuid.uuid4().hex
+    lbl_args = ["--label", f"openllms.run_id={os.environ['OPENLLMS_RUN_ID']}"] if os.environ.get("OPENLLMS_RUN_ID") else []
     cmd = ["docker", "run", "--rm", "-i", "--name", name, "--network=none", "--read-only",
            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128",
            "--user=65534:65534", "--memory=3g", "--cpus=2", "--tmpfs=/tmp:rw,noexec,size=128m",
-           image, "python", "-I", "-B", "-c", script]
+           *lbl_args, image, "python", "-I", "-B", "-c", script]
+    completed = False
     try:
         proc = subprocess.run(cmd, input=json.dumps(data).encode(), capture_output=True, timeout=90)
+        completed = True
     except subprocess.TimeoutExpired:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         return {"_timed_out": True}
-    except BaseException:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        raise
+    finally:
+        if not completed:
+            try:
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     if proc.returncode == 125:
         raise RuntimeError("CAD worker failed: " + proc.stderr[-650:].decode(errors="replace"))
     if proc.returncode != 0:

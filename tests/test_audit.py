@@ -125,8 +125,9 @@ class Measurement(unittest.TestCase):
             return ops.agent({"id": "test", "system": "", "prompt": ""}, client, args, {}, [], None)
         self.assertIsNone(trial()["output"])
         body["choices"].append(choice)
-        with self.assertRaises(ValueError):
-            trial()
+        multi = trial()
+        self.assertEqual(multi["status"], "error")
+        self.assertEqual(multi["error"], "MultipleChoices")
 
     def test_agent_tools_do_not_execute_after_a_truncated_turn(self):
         msg = {"tool_calls": [{"id": "call", "function": {"name": "t", "arguments": "{}"}}]}

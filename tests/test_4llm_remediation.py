@@ -207,7 +207,15 @@ class TestWave4BridgeCardsAndDashboard(unittest.TestCase):
         usage = bridge._extract_usage_from_gemini(
             {"stats": {"models": {"g": {"tokens": {"prompt": 10, "candidates": 5, "thoughts": 7}}}}}
         )
-        self.assertEqual(usage, {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22})
+        self.assertEqual(
+            usage,
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 12,
+                "total_tokens": 22,
+                "completion_tokens_details": {"reasoning_tokens": 7},
+            },
+        )
         self.assertIsNotNone(bridge._parse_codex_output("plain non-json output")[2])
 
         with self.assertRaises(ValueError):

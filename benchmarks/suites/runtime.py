@@ -811,12 +811,22 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-def download_cached(url: str, cache_dir: Path, *, filename: str = "", bearer_token: str = "", timeout_s: int = 120) -> Path:
+def download_cached(
+    url: str,
+    cache_dir: Path,
+    *,
+    filename: str = "",
+    bearer_token: str = "",
+    timeout_s: int = 120,
+    max_bytes: int | None = None,
+) -> Path:
     """Download a public or token-gated URL into cache_dir safely with PID/TID temp files & safe redirects."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     name = filename or re.sub(r"[^A-Za-z0-9._-]+", "_", url.split("?")[0].rsplit("/", 1)[-1]) or "asset"
     dest = cache_dir / name
     if dest.is_file() and dest.stat().st_size > 0:
+        if max_bytes is not None and dest.stat().st_size > max_bytes:
+            raise ValueError(f"Cached asset {name!r} exceeds limit ({dest.stat().st_size} > {max_bytes} bytes)")
         return dest
     headers = {"User-Agent": "openllms-bench/1.0"}
     if bearer_token:
@@ -831,7 +841,11 @@ def download_cached(url: str, cache_dir: Path, *, filename: str = "", bearer_tok
             cl_hdr = resp.headers.get("Content-Length") if hasattr(resp, "headers") else None
             if cl_hdr and cl_hdr.strip().isdigit():
                 expected_len = int(cl_hdr.strip())
+                if max_bytes is not None and expected_len > max_bytes:
+                    raise ValueError(f"Asset {name!r} exceeds limit ({expected_len} > {max_bytes} bytes)")
             while chunk := resp.read(1024 * 1024):
+                if max_bytes is not None and written + len(chunk) > max_bytes:
+                    raise ValueError(f"Asset {name!r} exceeds streaming limit ({max_bytes} bytes)")
                 out.write(chunk)
                 written += len(chunk)
         if written <= 0:
@@ -1024,15 +1038,31 @@ class OpenAICompatClient:
         else:
             raise RuntimeError(f"Malformed completion response: unsupported content type {type(raw_content).__name__}")
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
-        p_tok = int(usage["prompt_tokens"]) if (usage and isinstance(usage.get("prompt_tokens"), int) and not isinstance(usage.get("prompt_tokens"), bool)) else None
-        c_tok = int(usage["completion_tokens"]) if (usage and isinstance(usage.get("completion_tokens"), int) and not isinstance(usage.get("completion_tokens"), bool)) else None
+
+        def _u_int(obj: Any, key: str) -> int | None:
+            if not isinstance(obj, dict):
+                return None
+            v = obj.get(key)
+            return int(v) if (isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= _SQLITE_MAX_INT) else None
+
+        p_tok = _u_int(usage, "prompt_tokens")
+        c_tok = _u_int(usage, "completion_tokens")
+        r_tok = _u_int(usage.get("completion_tokens_details") if usage else None, "reasoning_tokens")
+        if r_tok is None:
+            r_tok = _u_int(usage, "reasoning_tokens")
+        cached_tok = _u_int(usage.get("prompt_tokens_details") if usage else None, "cached_tokens")
+        if cached_tok is None:
+            cached_tok = _u_int(usage, "cache_read_input_tokens")
         return {
             "content": content_str,
             "tool_calls": [tc for tc in tool_calls_raw if isinstance(tc, dict)],
             "reasoning_content": msg.get("reasoning_content") or msg.get("reasoning"),
+            "reasoning_details": msg.get("reasoning_details"),
             "finish_reason": choices[0].get("finish_reason"),
             "prompt_tokens": p_tok,
             "completion_tokens": c_tok,
+            "reasoning_tokens": r_tok,
+            "cached_tokens": cached_tok,
             "seconds": round(dt, 3),
             "leaks": detect_dsml_leak(content_str),
         }
@@ -1052,8 +1082,12 @@ class OpenAICompatClient:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
 
+        t_loop = time.perf_counter()
         total_out = 0
         total_in = 0
+        total_reas = 0
+        total_cached = 0
+        saw_in = saw_out = saw_reas = saw_cached = False
         total_s = 0.0
         leaks = 0
         calls_log: list[dict[str, Any]] = []
@@ -1061,25 +1095,46 @@ class OpenAICompatClient:
         next_gen_id = 1
         final_text = ""
 
+        def _pack(ft: str, turns: int, *, turn_limit: bool, finish_reason: Any = None) -> dict[str, Any]:
+            return {
+                "final_text": ft,
+                "turns": turns,
+                "calls": calls_log,
+                "completion_tokens": min(total_out, _SQLITE_MAX_INT) if saw_out else None,
+                "prompt_tokens": min(total_in, _SQLITE_MAX_INT) if saw_in else None,
+                "reasoning_tokens": min(total_reas, _SQLITE_MAX_INT) if saw_reas else None,
+                "cached_tokens": min(total_cached, _SQLITE_MAX_INT) if saw_cached else None,
+                "seconds": round(time.perf_counter() - t_loop, 3),
+                "model_seconds": round(total_s, 3),
+                "leaks": leaks,
+                "turn_limit": turn_limit,
+                "finish_reason": finish_reason,
+            }
+
         for turn in range(max_turns):
             reply = self.chat(messages, tools=tools, max_tokens=max_tokens)
-            total_out += int(reply["completion_tokens"] or 0)
-            total_in += int(reply["prompt_tokens"] or 0)
-            total_s += reply["seconds"]
-            leaks += reply["leaks"]
+            if isinstance(reply.get("completion_tokens"), int) and not isinstance(reply.get("completion_tokens"), bool):
+                total_out += int(reply["completion_tokens"])
+                saw_out = True
+            if isinstance(reply.get("prompt_tokens"), int) and not isinstance(reply.get("prompt_tokens"), bool):
+                total_in += int(reply["prompt_tokens"])
+                saw_in = True
+            if isinstance(reply.get("reasoning_tokens"), int) and not isinstance(reply.get("reasoning_tokens"), bool):
+                total_reas += int(reply["reasoning_tokens"])
+                saw_reas = True
+            if isinstance(reply.get("cached_tokens"), int) and not isinstance(reply.get("cached_tokens"), bool):
+                total_cached += int(reply["cached_tokens"])
+                saw_cached = True
+            total_s += float(reply.get("seconds") or 0.0)
+            leaks += int(reply.get("leaks") or 0)
+            fin = reply.get("finish_reason")
+            # Never dispatch truncated or content-filtered tool calls!
+            if fin in ("length", "max_tokens", "content_filter"):
+                return _pack(reply["content"], turn + 1, turn_limit=False, finish_reason=fin)
             tcs = reply["tool_calls"]
             if not tcs:
                 final_text = reply["content"]
-                return {
-                    "final_text": final_text,
-                    "turns": turn + 1,
-                    "calls": calls_log,
-                    "completion_tokens": total_out,
-                    "prompt_tokens": total_in,
-                    "seconds": round(total_s, 3),
-                    "leaks": leaks,
-                    "turn_limit": False,
-                }
+                return _pack(final_text, turn + 1, turn_limit=False, finish_reason=fin)
             # Normalize unique tool_call IDs & serialize dict arguments to JSON strings for strict replay.
             norm_tcs: list[dict[str, Any]] = []
             for tc in tcs:
@@ -1102,6 +1157,8 @@ class OpenAICompatClient:
                 norm_tcs.append(tc_copy)
 
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": reply["content"] or None, "tool_calls": norm_tcs}
+            if reply.get("reasoning_details"):
+                assistant_msg["reasoning_details"] = reply["reasoning_details"]
             if self.send_template_kwargs and reply.get("reasoning_content"):
                 assistant_msg["reasoning_content"] = reply["reasoning_content"]
             messages.append(assistant_msg)
@@ -1135,16 +1192,31 @@ class OpenAICompatClient:
                         "content": str(result_str),
                     }
                 )
-        return {
-            "final_text": final_text,
-            "turns": max_turns,
-            "calls": calls_log,
-            "completion_tokens": total_out,
-            "prompt_tokens": total_in,
-            "seconds": round(total_s, 3),
-            "leaks": leaks,
-            "turn_limit": True,
-        }
+        return _pack(final_text, max_turns, turn_limit=True, finish_reason="turn_limit")
+
+
+_SQLITE_MAX_INT = (1 << 63) - 1
+
+
+def _strict_nonneg_int(val: Any) -> int | None:
+    return val if (isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= _SQLITE_MAX_INT) else None
+
+
+def row_telemetry(rep: dict[str, Any], *, elapsed_s: float | None = None) -> dict[str, Any]:
+    """Normalize per-item duration, token counts, and leak count for suite rows."""
+    sec = round(max(0.0, float(elapsed_s)), 3) if (elapsed_s is not None and math.isfinite(elapsed_s)) else (
+        round(max(0.0, float(rep["seconds"])), 3)
+        if isinstance(rep.get("seconds"), (int, float)) and not isinstance(rep.get("seconds"), bool) and math.isfinite(rep["seconds"])
+        else None
+    )
+    return {
+        "prompt_tokens": _strict_nonneg_int(rep.get("prompt_tokens")),
+        "completion_tokens": _strict_nonneg_int(rep.get("completion_tokens")),
+        "reasoning_tokens": _strict_nonneg_int(rep.get("reasoning_tokens")),
+        "cached_tokens": _strict_nonneg_int(rep.get("cached_tokens")),
+        "seconds": sec,
+        "leaks": _strict_nonneg_int(rep.get("leaks")) or 0,
+    }
 
 
 _JUDGE_VERDICT_RE = re.compile(r"^\s*\*{0,2}(YES|NO)\*{0,2}\s*[.:!]?\s*(?:\r?\n|$)", re.IGNORECASE)
@@ -1277,8 +1349,45 @@ def summarize_rows(
     cuts = sum(1 for r in rows if r.get("status") == "cut")
     refusals = sum(1 for r in rows if r.get("status") == "refused")
     scored_n = n - errors
-    leaks = sum(int(r.get("leaks") or 0) for r in rows)
-    out_tok = sum(int(r.get("completion_tokens") or 0) for r in rows)
+    leaks = sum(_strict_nonneg_int(r.get("leaks")) or 0 for r in rows)
+    in_tok = sum(_strict_nonneg_int(r.get("prompt_tokens")) or 0 for r in rows)
+    out_tok = sum(_strict_nonneg_int(r.get("completion_tokens")) or 0 for r in rows)
+    reas_tok = sum(_strict_nonneg_int(r.get("reasoning_tokens")) or 0 for r in rows)
+    cached_tok = sum(_strict_nonneg_int(r.get("cached_tokens")) or 0 for r in rows)
+    in_rows = sum(1 for r in rows if _strict_nonneg_int(r.get("prompt_tokens")) is not None)
+    out_rows = sum(1 for r in rows if _strict_nonneg_int(r.get("completion_tokens")) is not None)
+    reas_rows = sum(1 for r in rows if _strict_nonneg_int(r.get("reasoning_tokens")) is not None)
+    cached_rows = sum(1 for r in rows if _strict_nonneg_int(r.get("cached_tokens")) is not None)
+    usage_rows = sum(
+        1 for r in rows
+        if _strict_nonneg_int(r.get("prompt_tokens")) is not None or _strict_nonneg_int(r.get("completion_tokens")) is not None
+    )
+    item_secs = sorted(
+        float(r["seconds"])
+        for r in rows
+        if isinstance(r.get("seconds"), (int, float))
+        and not isinstance(r.get("seconds"), bool)
+        and math.isfinite(r["seconds"])
+        and r["seconds"] >= 0
+    )
+    if item_secs:
+        m_len = len(item_secs)
+        mid = m_len // 2
+        median_item_s = round((item_secs[mid] if m_len % 2 == 1 else (item_secs[mid - 1] + item_secs[mid]) / 2.0), 3)
+        p95_idx = min(m_len - 1, math.ceil(0.95 * m_len) - 1)
+        mean_item_s = round(sum(item_secs) / m_len, 3)
+        p95_item_s = round(item_secs[p95_idx], 3)
+        max_item_s = round(item_secs[-1], 3)
+    else:
+        mean_item_s = median_item_s = p95_item_s = max_item_s = None
+    turns_vals = [
+        float(r["turns"])
+        for r in rows
+        if isinstance(r.get("turns"), (int, float))
+        and not isinstance(r.get("turns"), bool)
+        and math.isfinite(r["turns"])
+        and r["turns"] >= 0
+    ]
     count_ok = True if expected_n is None else (n == int(expected_n))
     is_valid = n > 0 and errors == 0 and count_ok
     if is_valid:
@@ -1295,10 +1404,18 @@ def summarize_rows(
             score_pct = round(100.0 * passed / n, 2)
     else:
         score_pct = None
-    tps = round(out_tok / wall_s, 2) if (out_tok > 0 and wall_s > 0) else None
+    tps = round(out_tok / wall_s, 2) if (out_rows > 0 and out_tok > 0 and wall_s > 0) else None
     used_judge = grading_mode == "llm_judge" or bool((extra or {}).get("used_judge"))
     if meta["provenance"] == "open_reconstructed":
-        disclaimer = "Clean-room zero-Docker visual coding suite with deterministic JS syntax verification."
+        disclaimer = "Clean-room zero-Docker reconstructed suite modeled from public benchmark specification."
+    elif meta["provenance"] == "docker_sandbox_public":
+        if used_judge:
+            disclaimer = (
+                f"Upstream public tasks executed in an offline Docker container; "
+                f"deliverables extracted on the host and graded via LLM judge ({judge_model or 'configured judge'})."
+            )
+        else:
+            disclaimer = "Upstream public tasks executed in an offline Docker container with deterministic host extraction."
     elif meta["provenance"] == "local_sandbox_public":
         disclaimer = "Upstream public tasks graded in a scrubbed-env local Python subprocess (zero Docker)."
     elif used_judge:
@@ -1316,11 +1433,24 @@ def summarize_rows(
         "leaks": leaks,
         "score_pct": score_pct,
         "wall_s": round(wall_s, 2),
-        "completion_tokens": out_tok,
+        "prompt_tokens": in_tok if in_rows > 0 else None,
+        "completion_tokens": out_tok if out_rows > 0 else None,
+        "reasoning_tokens": reas_tok if reas_rows > 0 else None,
+        "cached_tokens": cached_tok if cached_rows > 0 else None,
+        "total_tokens": (in_tok + out_tok) if (in_rows > 0 and out_rows > 0) else None,
+        "usage_rows": usage_rows,
+        "mean_item_s": mean_item_s,
+        "median_item_s": median_item_s,
+        "p95_item_s": p95_item_s,
+        "max_item_s": max_item_s,
+        "avg_prompt_tokens": round(in_tok / in_rows, 1) if in_rows > 0 else None,
+        "avg_completion_tokens": round(out_tok / out_rows, 1) if out_rows > 0 else None,
         "tps": tps,
         "grading_mode": "llm_judge" if used_judge else "deterministic",
         "state": "scored" if is_valid else "invalid",
     }
+    if turns_vals:
+        summary["avg_turns"] = round(sum(turns_vals) / len(turns_vals), 2)
     if judge_model:
         summary["judge_model"] = judge_model
     if not count_ok:

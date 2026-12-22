@@ -41,11 +41,23 @@ from dashboard.server import DashboardServerHandle
 
 
 class TestFullGambitRuntimeAndSuites(unittest.TestCase):
-    def test_all_6_self_checks_pass_oracle_and_negative_control(self) -> None:
+    def test_all_11_self_checks_pass_oracle_and_negative_control(self) -> None:
         checks = get_self_checks()
         self.assertEqual(
             sorted(checks.keys()),
-            ["healthbench_rubric", "livecode_local", "math_grader", "mcq_json_vision_parsers", "mlcr_aa_assembly", "voxel_worlds_re"],
+            [
+                "analyst_agent_re",
+                "automation_bench_re",
+                "calendar_bench_re",
+                "code2video_re",
+                "docker_workspace_extractors",
+                "healthbench_rubric",
+                "livecode_local",
+                "math_grader",
+                "mcq_json_vision_parsers",
+                "mlcr_aa_assembly",
+                "voxel_worlds_re",
+            ],
         )
         for sid, fn in sorted(checks.items()):
             pos, neg = fn()
@@ -103,8 +115,8 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
 
     def test_scorecard_v3_1_separates_upstream_and_reconstructed(self) -> None:
         gambit_docs = {
-            "math_500": {"schema": "openllms-gambit/1.0", "name": "MATH-500", "family": "Math & Science", "provenance": "upstream_public", "diagnostic_trait": False, "summary": {"state": "scored", "n": 50, "score_pct": 80.0, "leaks": 0}},
-            "livecode_local": {"schema": "openllms-gambit/1.0", "name": "LiveCodeBench", "family": "Coding & Terminal", "provenance": "local_sandbox_public", "diagnostic_trait": False, "summary": {"state": "scored", "n": 12, "score_pct": 60.0, "leaks": 0}},
+            "math_500": {"schema": "openllms-gambit/1.0", "name": "MATH-500", "family": "Math & Science", "provenance": "upstream_public", "diagnostic_trait": False, "summary": {"state": "scored", "n": 100, "score_pct": 80.0, "leaks": 0}},
+            "livecode_local": {"schema": "openllms-gambit/1.0", "name": "LiveCodeBench", "family": "Coding & Terminal", "provenance": "local_sandbox_public", "diagnostic_trait": False, "summary": {"state": "scored", "n": 40, "score_pct": 60.0, "leaks": 0}},
             "voxel_worlds_re": {"schema": "openllms-gambit/1.0", "name": "Voxel Worlds", "family": "Visual Coding & 3D", "provenance": "open_reconstructed", "diagnostic_trait": False, "summary": {"state": "scored", "n": 8, "score_pct": 75.0, "leaks": 0}},
         }
         sc = aggregate_artifacts(model="m", pack="p", gambit_docs=gambit_docs)
@@ -115,9 +127,9 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         self.assertNotIn("Visual Coding & 3D", sc["summary"]["family_scores"])
         self.assertEqual(sc["summary"]["family_scores_reconstructed"]["Visual Coding & 3D"], 75.0)
 
-    def test_dashboard_exposes_30_atomic_zero_overlap_zero_docker_stages(self) -> None:
-        self.assertEqual(len(GAMBIT_CATALOG), 10)
-        self.assertEqual(len(STAGES), 30)
+    def test_dashboard_exposes_42_atomic_zero_overlap_stages_with_docker_and_open_re(self) -> None:
+        self.assertEqual(len(GAMBIT_CATALOG), 18)
+        self.assertEqual(len(STAGES), 42)
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             with DashboardServerHandle(
@@ -129,17 +141,28 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 data = client.get("/api/presets").json()
                 stages = data["stages"]
                 presets = data["presets"]
-                self.assertEqual(len(stages), 30)
+                self.assertEqual(len(stages), 42)
                 for sid in GAMBIT_CATALOG:
                     self.assertIn(sid, stages)
                 for removed in ("iq_v2", "iq_fast", "iq_headroom", "benchcad_all", "scicode", "enterprise_ops_local"):
                     self.assertNotIn(removed, stages)
-                self.assertIn("full_gambit_all", presets)
-                self.assertIn("full_gambit_text", presets)
-                self.assertIn("visual_coding", presets)
-                for st in stages.values():
-                    self.assertNotIn("docker", st.get("provenance", "").lower())
-                    self.assertNotIn("mac_terminal", st.get("script", ""))
+                for pkey in ("full_gambit_all", "full_gambit_with_docker", "docker_agentic_aa", "full_gambit_text", "visual_coding"):
+                    self.assertIn(pkey, presets)
+                # Zero-Docker preset must stay strictly free of Docker stages; docker_agentic_aa holds all 7.
+                for sid in presets["full_gambit_all"]["stages"]:
+                    self.assertFalse(stages[sid].get("requires_docker"), f"Unexpected Docker stage {sid} in full_gambit_all")
+                docker_ids = {sid for sid, st in stages.items() if st.get("requires_docker")}
+                self.assertEqual(
+                    docker_ids,
+                    {"mac_terminal", "mac_science", "mac_enterprise", "mac_codeedit", "gdpval_docker", "aa_briefcase_lite", "atlas_finance_docker"},
+                )
+                self.assertEqual(set(presets["docker_agentic_aa"]["stages"]), docker_ids)
+                # /api/env must expose HF_TOKEN, and /api/docker/status must return a boolean.
+                env_vars = client.get("/api/env").json()["vars"]
+                self.assertIn("HF_TOKEN", env_vars)
+                ds = client.get("/api/docker/status").json()
+                self.assertIsInstance(ds["available"], bool)
+                self.assertIsInstance(ds["detail"], str)
 
     def test_voxel_worlds_saves_clean_html_and_run_parallel_order(self) -> None:
         done_counts: list[int] = []

@@ -197,6 +197,7 @@
     </div>
   </div>
   <div class="header-right">
+    <span id="dockerStatusPill" class="pill amber" title="Docker Desktop status">Docker: Checking</span>
     <span id="rigCountPill" class="pill cyan">0 Local Rigs Active</span>
     <span id="queuePill" class="pill">0 Queued</span>
     <button onclick="probeHealth()">Probe Health</button>
@@ -271,6 +272,8 @@
             <th>GPQA</th>
             <th>BFCL (leaks)</th>
             <th>Solo tok/s</th>
+            <th>Wall</th>
+            <th>Tokens</th>
           </tr>
         </thead>
         <tbody id="leaderboardBody"></tbody>
@@ -376,11 +379,11 @@
     </div>
     <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin:8px 0 6px;">
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <label style="margin:0;">Stages (<span id="selectedStageCount">0</span> selected · <span id="selectedItemEst">0</span> items · zero-Docker)</label>
+        <label style="margin:0;">Stages (<span id="selectedStageCount">0</span> selected · <span id="selectedItemEst">0</span> items)</label>
         <span id="overlapWarnPill" class="pill amber hidden" style="font-size:10px; padding:2px 7px;"></span>
       </div>
       <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-        <button type="button" class="btn-xs primary" onclick="selectCompatibleStages()" title="Select every compatible benchmark for the checked target rig(s); skips local-only serving stages on CLI/URL-less cloud rigs and gated HF datasets">Select All Compatible</button>
+        <button type="button" id="btnSelectCompatStages" class="btn-xs primary" onclick="selectCompatibleStages()" title="Select every compatible benchmark for the checked target rig(s); skips local-only serving stages on CLI/URL-less cloud rigs and gated HF datasets">Select All Compatible</button>
         <button type="button" class="btn-xs" id="btnSelectAllStages" onclick="selectAllStages(true)">Select All (0)</button>
         <button type="button" class="btn-xs" onclick="selectAllStages(false)">Clear All</button>
         <label class="check-item" style="margin:0; padding:4px 8px; text-transform:none; letter-spacing:0;">
@@ -498,7 +501,7 @@
 </div>
 
 <script>
-let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all', sseReloadTimer: null, reqSeq: { export: 0, leaderboard: 0, compare: 0, testRig: 0 } };
+let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, docker: { available: false, detail: '' }, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all', sseReloadTimer: null, reqSeq: { export: 0, leaderboard: 0, compare: 0, testRig: 0, docker: 0, env: 0 } };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -522,6 +525,38 @@ function notifyError(context, err) {
 }
 function fmtPct(v) { return (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(1) + '%' : '—'; }
 function fmtNum(v, sfx='') { return (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(1) + sfx : '—'; }
+function fmtDur(sec) {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
+  if (sec < 59.95) return sec.toFixed(1) + 's';
+  const totalS = Math.round(sec);
+  const m = Math.floor(totalS / 60);
+  const s = totalS % 60;
+  if (m < 60) return `${m}m ${s}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+function fmtTok(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '';
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+  return String(Math.round(n));
+}
+function formatStageMeta(st) {
+  const bits = [String(st.status ?? '')];
+  if (typeof st.score_pct === 'number' && Number.isFinite(st.score_pct)) bits.push(st.score_pct.toFixed(1) + '%');
+  if (typeof st.wall_s === 'number' && Number.isFinite(st.wall_s) && st.wall_s > 0) bits.push(fmtDur(st.wall_s));
+  const inT = (typeof st.prompt_tokens === 'number' && st.prompt_tokens > 0) ? st.prompt_tokens : 0;
+  const outT = (typeof st.completion_tokens === 'number' && st.completion_tokens > 0) ? st.completion_tokens : 0;
+  const rT = (typeof st.reasoning_tokens === 'number' && st.reasoning_tokens > 0) ? st.reasoning_tokens : 0;
+  if (inT > 0 || outT > 0) {
+    bits.push(`${fmtTok(inT) || '0'}/${fmtTok(outT) || '0'} tok` + (rT > 0 ? ` (reas ${fmtTok(rT)})` : ''));
+  }
+  if (typeof st.tps === 'number' && Number.isFinite(st.tps)) bits.push(st.tps.toFixed(1) + ' tok/s');
+  if (st.leaks) bits.push('leaks=' + st.leaks);
+  if (st.errors) bits.push('err=' + st.errors);
+  return bits.join(' · ');
+}
+function renderStageMeta(st) { return esc(formatStageMeta(st)); }
 function transportBadge(t) {
   const cls = t === 'api-native' ? 'green' : t === 'oauth-adc' || t === 'oauth-bearer' ? 'purple' : t === 'cli-headless' ? 'amber' : 'cyan';
   return `<span class="pill ${cls}">${esc(t || 'http-v1')}</span>`;
@@ -552,6 +587,23 @@ async function loadPresets() {
   const pData = await api('/api/presets');
   STATE.presets = pData.presets || {};
   STATE.stages = pData.stages || {};
+}
+async function checkDockerStatus() {
+  const seq = ++STATE.reqSeq.docker;
+  try {
+    const d = await api('/api/docker/status');
+    if (seq !== STATE.reqSeq.docker) return;
+    STATE.docker = { available: !!d.available, detail: d.detail || '' };
+  } catch {
+    if (seq !== STATE.reqSeq.docker) return;
+    STATE.docker = { available: false, detail: 'Docker status check failed' };
+  }
+  const pill = document.getElementById('dockerStatusPill');
+  if (pill) {
+    pill.textContent = STATE.docker.available ? `Docker: Ready` : `Docker: Off`;
+    pill.className = 'pill ' + (STATE.docker.available ? 'green' : 'amber');
+    pill.title = STATE.docker.detail || (STATE.docker.available ? 'Docker daemon online' : 'Start Docker Desktop for container benchmarks');
+  }
 }
 
 async function refreshRunsAndRigs() {
@@ -661,9 +713,26 @@ function renderRuns() {
           <b>${esc(st.stage)}</b><span class="mono stage-cnt">${st.completed}/${st.total || '?'} (${pct}%)</span>
         </div>
         <div class="bar-bg"><div class="bar-fill ${fillCls}" style="width:${pct}%"></div></div>
-        <div class="rig-meta stage-meta">${esc(st.status)} ${typeof st.score_pct === 'number' && Number.isFinite(st.score_pct) ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${typeof st.tps === 'number' && Number.isFinite(st.tps) ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}</div>
+        <div class="rig-meta stage-meta">${renderStageMeta(st)}</div>
       </div>`;
     }).join('');
+    const tel = r.summary?.scorecard_summary?.telemetry || {};
+    const stageWallSum = stages.reduce((acc, s) => acc + ((typeof s.wall_s === 'number' && Number.isFinite(s.wall_s) && s.wall_s > 0) ? s.wall_s : 0), 0);
+    const stageInSum = stages.reduce((acc, s) => acc + (Number(s.prompt_tokens) || 0), 0);
+    const stageOutSum = stages.reduce((acc, s) => acc + (Number(s.completion_tokens) || 0), 0);
+    const stageReasSum = stages.reduce((acc, s) => acc + (Number(s.reasoning_tokens) || 0), 0);
+    const runWall = (typeof tel.total_wall_s === 'number' && tel.total_wall_s > 0) ? tel.total_wall_s : stageWallSum;
+    const runIn = (typeof tel.prompt_tokens === 'number' && tel.prompt_tokens > 0) ? tel.prompt_tokens : stageInSum;
+    const runOut = (typeof tel.completion_tokens === 'number' && tel.completion_tokens > 0) ? tel.completion_tokens : stageOutSum;
+    const runReas = (typeof tel.reasoning_tokens === 'number' && tel.reasoning_tokens > 0) ? tel.reasoning_tokens : stageReasSum;
+    const stagePairedWall = stages.reduce((acc, s) => acc + ((typeof s.wall_s === 'number' && Number.isFinite(s.wall_s) && s.wall_s > 0 && Number(s.completion_tokens) > 0) ? s.wall_s : 0), 0);
+    const stagePairedOut = stages.reduce((acc, s) => acc + ((typeof s.wall_s === 'number' && Number.isFinite(s.wall_s) && s.wall_s > 0 && Number(s.completion_tokens) > 0) ? Number(s.completion_tokens) : 0), 0);
+    const runTps = (typeof tel.effective_output_tps === 'number' && Number.isFinite(tel.effective_output_tps)) ? tel.effective_output_tps : ((stagePairedWall > 0 && stagePairedOut > 0) ? (stagePairedOut / stagePairedWall) : null);
+    const telParts = [];
+    if (runWall > 0) telParts.push(`⏱ ${fmtDur(runWall)}`);
+    if (runIn > 0 || runOut > 0) telParts.push(`in ${fmtTok(runIn) || '0'} / out ${fmtTok(runOut) || '0'} tok` + (runReas > 0 ? ` (reas ${fmtTok(runReas)})` : ''));
+    if (typeof runTps === 'number' && Number.isFinite(runTps)) telParts.push(`${runTps.toFixed(1)} tok/s`);
+    const telHtml = telParts.length ? `<div class="rig-meta mono" style="margin-top:4px; color:#93c5fd;">${esc(telParts.join(' · '))}</div>` : '';
     const canCancel = r.status === 'queued' || r.status === 'running' || r.status === 'scoring';
     const logContent = STATE.openLogs[r.id] || '';
     return `<div class="run-card">
@@ -682,6 +751,7 @@ function renderRuns() {
           ${canCancel ? `<button type="button" class="danger" data-action="cancel-run" data-run-id="${esc(r.id)}">Cancel</button>` : ''}
         </div>
       </div>
+      ${telHtml}
       ${r.error ? `<div class="rig-meta" style="color:#fda4af; margin-top:6px;">${esc(r.error)}</div>` : ''}
       ${stageHtml ? `<div class="stages-grid">${stageHtml}</div>` : ''}
       ${logContent ? `<pre class="log-box">${esc(logContent)}</pre>` : ''}
@@ -776,6 +846,8 @@ function renderLeaderboard() {
       <td>${fmtPct(p(r, 'gpqa_diamond'))}</td>
       <td>${bfclStr}</td>
       <td>${fmtNum(r.solo_off_median_tps)}</td>
+      <td class="mono">${fmtDur(r.telemetry?.total_wall_s) || '—'}</td>
+      <td class="mono">${fmtTok(r.telemetry?.total_tokens) || '—'}</td>
     </tr>`;
   }).join('');
 
@@ -789,10 +861,10 @@ function renderLeaderboard() {
       <td>${fmtPct(byId.omniscience_all?.score_pct)}</td>
       <td>—</td><td>—</td><td>—</td>
       <td>${fmtPct(byId.gpqa_diamond?.score_pct)}</td>
-      <td>—</td><td>—</td>
+      <td>—</td><td>—</td><td>—</td><td>—</td>
     </tr>`;
   }
-  tb.innerHTML = html || `<tr><td colspan="15" style="text-align:center; padding:22px; color:var(--muted);">No scored runs yet.</td></tr>`;
+  tb.innerHTML = html || `<tr><td colspan="17" style="text-align:center; padding:22px; color:var(--muted);">No scored runs yet.</td></tr>`;
 }
 
 function renderScatter() {
@@ -898,7 +970,7 @@ function renderVisualGallery() {
   if (STATE.visFilter !== 'all') items = items.filter(it => it.kind === STATE.visFilter);
   if (pill) pill.textContent = `${items.length} artifact${items.length === 1 ? '' : 's'}`;
   if (!items.length) {
-    grid.innerHTML = '<div class="empty">No Pelican/SVG or 3D/Voxel artifacts found for this run yet. Run <b>Pelican &amp; SVG Visual Coding (8)</b>, <b>Voxel Worlds 3D Showcase (8)</b>, or <b>AA-3D &amp; Code2Video RE</b>.</div>';
+    grid.innerHTML = '<div class="empty">No Pelican/SVG or 3D/Voxel artifacts found for this run yet. Run <b>Pelican &amp; SVG Visual Coding (8)</b>, <b>Voxel Worlds 3D Showcase (8)</b>, or <b>Code2Video RE (12)</b>.</div>';
     return;
   }
   grid.innerHTML = items.map(it => {
@@ -973,7 +1045,12 @@ async function runCompare() {
     } else if (d.paired_holdout && d.paired_holdout.error) {
       ph = `<div class="pill red" style="display:inline-block; margin-bottom:8px;">Paired Holdout error: ${esc(d.paired_holdout.error)}</div>`;
     }
-    out.innerHTML = ph + `<div class="table-wrap"><table><thead><tr><th>Pillar</th><th>Ref</th><th>Cand</th><th>Delta</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    const rTel = d.reference?.telemetry || {};
+    const cTel = d.candidate?.telemetry || {};
+    const telCmp = (rTel.total_wall_s || cTel.total_wall_s || rTel.total_tokens || cTel.total_tokens)
+      ? `<div class="rig-meta mono" style="margin-bottom:8px;">Ref: ${fmtDur(rTel.total_wall_s) || '—'} · ${fmtTok(rTel.total_tokens) || '—'} tok &nbsp;|&nbsp; Cand: ${fmtDur(cTel.total_wall_s) || '—'} · ${fmtTok(cTel.total_tokens) || '—'} tok</div>`
+      : '';
+    out.innerHTML = ph + telCmp + `<div class="table-wrap"><table><thead><tr><th>Pillar</th><th>Ref</th><th>Cand</th><th>Delta</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   } catch (e) {
     if (seq !== STATE.reqSeq.compare) return;
     out.innerHTML = `<span class="pill red">${esc(e.message)}</span>`;
@@ -1055,6 +1132,7 @@ function downloadExport() {
 }
 
 function provTag(st) {
+  if (st.requires_docker || st.provenance === 'docker_sandbox_public') return '<span class="pill cyan" style="padding:1px 5px; font-size:9px;">DOCKER</span>';
   if (st.provenance === 'open_reconstructed') return '<span class="pill amber" style="padding:1px 5px; font-size:9px;">OPEN-RE</span>';
   if (st.provenance === 'local_sandbox_public') return '<span class="pill purple" style="padding:1px 5px; font-size:9px;">LOCAL-SBX</span>';
   if (st.provenance === 'serving') return '<span class="pill cyan" style="padding:1px 5px; font-size:9px;">SPEED</span>';
@@ -1067,12 +1145,14 @@ function updateSelectedStageCount() {
   if (el) el.textContent = String(checked.length);
   const fast = !!document.getElementById('launchFastMode')?.checked;
   let estItems = 0;
+  let dockerCnt = 0;
   for (const id of checked) {
     const st = STATE.stages[id] || {};
     estItems += Number((fast && st.fast_total) ? st.fast_total : (st.default_total || 0));
+    if (st.requires_docker) dockerCnt += 1;
   }
   const estEl = document.getElementById('selectedItemEst');
-  if (estEl) estEl.textContent = estItems.toLocaleString();
+  if (estEl) estEl.textContent = estItems.toLocaleString() + (dockerCnt ? ` · ${dockerCnt} Docker` : ' · zero-Docker');
   const hasIqV2 = checked.includes('iq_v2');
   const dupIq = checked.filter(id => id === 'iq_fast' || id === 'iq_headroom' || id.startsWith('iq_') && id !== 'iq_v2');
   const dupCad = checked.includes('benchcad') && checked.includes('benchcad_all');
@@ -1089,20 +1169,63 @@ function selectAllStages(checked) {
   document.querySelectorAll('.lr-stage').forEach(cb => cb.checked = checked);
   updateSelectedStageCount();
 }
+const DEFAULT_JUDGE_KEY_ENVS = {
+  anthropic: ['ANTHROPIC_API_KEY'],
+  openai: ['OPENAI_API_KEY'],
+  google: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  xai: ['XAI_API_KEY'],
+  openrouter: ['OPENROUTER_API_KEY'],
+};
+const SUPPORTED_JUDGE_PROVIDERS = new Set(['', 'local', 'openai-compat', 'anthropic', 'openai', 'google', 'xai', 'openrouter', 'cli-claude', 'cli-gemini', 'cli-codex']);
+function hasJudgeSelfCollision() {
+  const jm = (document.getElementById('launchJudgeModel')?.value || '').trim();
+  const ju = (document.getElementById('launchJudgeUrl')?.value || '').trim();
+  const jp = (document.getElementById('launchJudgeProvider')?.value || '').trim().toLowerCase();
+  if (!jm) return false;
+  const rigIds = Array.from(document.querySelectorAll('.lr-rig:checked')).map(cb => cb.value);
+  const candOverride = (document.getElementById('launchModel')?.value || '').trim();
+  const candModels = candOverride
+    ? [candOverride]
+    : rigIds.map(id => (STATE.rigs.find(r => r.id === id)?.default_model || '').trim()).filter(Boolean);
+  const autoSwapOk = (jp === 'anthropic' && !ju && jm.toLowerCase() === 'claude-haiku-5-5');
+  return !autoSwapOk && candModels.some(cm => cm.toLowerCase() === jm.toLowerCase());
+}
+function isLaunchJudgeReady() {
+  const jm = (document.getElementById('launchJudgeModel')?.value || '').trim();
+  const ju = (document.getElementById('launchJudgeUrl')?.value || '').trim();
+  const jp = (document.getElementById('launchJudgeProvider')?.value || '').trim().toLowerCase();
+  const jEnv = (document.getElementById('launchJudgeKeyEnv')?.value || '').trim();
+  if (!SUPPORTED_JUDGE_PROVIDERS.has(jp)) return false;
+  if (!jm || (!ju && (!jp || jp === 'local' || jp === 'openai-compat'))) return false;
+  if (hasJudgeSelfCollision()) return false;
+  if (jEnv) return !!STATE.envVars?.[jEnv]?.is_set;
+  const defaults = DEFAULT_JUDGE_KEY_ENVS[jp];
+  if (defaults) return defaults.some(k => !!STATE.envVars?.[k]?.is_set);
+  return true;
+}
 function selectCompatibleStages() {
   const rigIds = Array.from(document.querySelectorAll('.lr-rig:checked')).map(cb => cb.value);
   const selectedRigs = rigIds.map(id => STATE.rigs.find(r => r.id === id)).filter(Boolean);
-  const hasCli = selectedRigs.some(r => r.kind === 'cli_headless');
+  const hasCli = selectedRigs.some(r => r.kind === 'cli_headless' || (r.provider || '').startsWith('cli-'));
   const noLocalEndpoint = selectedRigs.length > 0 && selectedRigs.some(r =>
     r.kind === 'cli_headless' ||
     (r.provider !== 'local' && r.provider !== 'openai-compat') ||
     !(r.base_url || '').trim()
   );
+  const hfReady = !!(STATE.envVars?.HF_TOKEN?.is_set || STATE.envVars?.HUGGING_FACE_HUB_TOKEN?.is_set);
+  const judgeReady = isLaunchJudgeReady();
+  const judgeConflict = hasJudgeSelfCollision();
   document.querySelectorAll('.lr-stage').forEach(cb => {
     const st = STATE.stages[cb.value] || {};
-    if (st.requires_hf_token) {
+    if (st.requires_hf_token && !hfReady) {
       cb.checked = false;
-    } else if (hasCli && st.modality === 'vision') {
+    } else if (st.requires_judge && !judgeReady) {
+      cb.checked = false;
+    } else if (st.optional_judge && judgeConflict) {
+      cb.checked = false;
+    } else if (st.requires_docker && !STATE.docker.available) {
+      cb.checked = false;
+    } else if (hasCli && (st.modality === 'vision' || st.requires_tools)) {
       cb.checked = false;
     } else if (noLocalEndpoint && st.local_only) {
       cb.checked = false;
@@ -1116,7 +1239,7 @@ function toggleFamilyStages(fam, checked) {
   document.querySelectorAll(`.lr-stage[data-family="${CSS.escape(fam)}"]`).forEach(cb => cb.checked = checked);
   updateSelectedStageCount();
 }
-function openLaunchModal() {
+async function openLaunchModal() {
   const totalStages = Object.keys(STATE.stages).length;
   const allBtn = document.getElementById('btnSelectAllStages');
   if (allBtn) allBtn.textContent = `Select All (${totalStages})`;
@@ -1146,7 +1269,14 @@ function openLaunchModal() {
     </div>`
   ).join('');
   applyPresetStages();
+  const compatBtn = document.getElementById('btnSelectCompatStages');
+  if (compatBtn) compatBtn.disabled = true;
   openModal('launchModal');
+  try {
+    await Promise.all([checkDockerStatus(), loadEnvVars(false)]);
+  } finally {
+    if (compatBtn) compatBtn.disabled = false;
+  }
 }
 function applyPresetStages() {
   const pk = document.getElementById('launchPreset').value;
@@ -1389,24 +1519,29 @@ async function deleteRig(id) {
     notifyError('Delete rig failed', e);
   }
 }
-async function loadEnvVars() {
+async function loadEnvVars(showToast = true) {
+  const seq = ++STATE.reqSeq.env;
   try {
     const data = await api('/api/env');
+    if (seq !== STATE.reqSeq.env) return;
     STATE.envVars = data.vars || {};
-    document.getElementById('envVarsBody').innerHTML = Object.entries(STATE.envVars).map(([name, info]) => {
-      const badge = info.is_set ? `<span class="pill green">SET (${esc(info.source)})</span>` : `<span class="pill amber">UNSET</span>`;
-      return `<tr>
-        <td class="mono">${esc(name)}</td>
-        <td>${badge}</td>
-        <td><input type="password" id="env_${esc(name)}" placeholder="${info.is_set ? 'Enter new value to rotate' : 'Paste value'}"></td>
-        <td style="display:flex; gap:6px; justify-content:flex-end;">
-          <button type="button" class="btn-xs primary" data-action="save-env" data-env-name="${esc(name)}">Save</button>
-          <button type="button" class="btn-xs danger" data-action="clear-env" data-env-name="${esc(name)}">Clear</button>
-        </td>
-      </tr>`;
-    }).join('');
+    const body = document.getElementById('envVarsBody');
+    if (body) {
+      body.innerHTML = Object.entries(STATE.envVars).map(([name, info]) => {
+        const badge = info.is_set ? `<span class="pill green">SET (${esc(info.source)})</span>` : `<span class="pill amber">UNSET</span>`;
+        return `<tr>
+          <td class="mono">${esc(name)}</td>
+          <td>${badge}</td>
+          <td><input type="password" id="env_${esc(name)}" placeholder="${info.is_set ? 'Enter new value to rotate' : 'Paste value'}"></td>
+          <td style="display:flex; gap:6px; justify-content:flex-end;">
+            <button type="button" class="btn-xs primary" data-action="save-env" data-env-name="${esc(name)}">Save</button>
+            <button type="button" class="btn-xs danger" data-action="clear-env" data-env-name="${esc(name)}">Clear</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
   } catch (e) {
-    notifyError('Load API keys failed', e);
+    if (showToast && seq === STATE.reqSeq.env) notifyError('Load API keys failed', e);
   }
 }
 async function saveEnvVar(name) {
@@ -1482,7 +1617,12 @@ function patchStageProgressInPlace(ev) {
   if (typeof p.completed === 'number') st.completed = Math.max(st.completed || 0, p.completed);
   if (typeof p.total === 'number' && p.total > 0) st.total = p.total;
   if (p.score_pct != null) st.score_pct = p.score_pct;
+  else if ('score_pct' in p && p.status === 'failed') st.score_pct = null;
   if (p.tps != null) st.tps = p.tps;
+  if (typeof p.wall_s === 'number' && Number.isFinite(p.wall_s) && p.wall_s >= 0) st.wall_s = p.wall_s;
+  if (typeof p.prompt_tokens === 'number') st.prompt_tokens = Math.max(st.prompt_tokens || 0, p.prompt_tokens);
+  if (typeof p.completion_tokens === 'number') st.completion_tokens = Math.max(st.completion_tokens || 0, p.completion_tokens);
+  if (typeof p.reasoning_tokens === 'number') st.reasoning_tokens = Math.max(st.reasoning_tokens || 0, p.reasoning_tokens);
   if (typeof p.leaks === 'number') st.leaks = p.leaks;
   if (typeof p.errors === 'number') st.errors = p.errors;
   const box = document.querySelector(`[data-run-stage="${CSS.escape(runId + '::' + stage)}"]`);
@@ -1497,7 +1637,7 @@ function patchStageProgressInPlace(ev) {
   }
   const meta = box.querySelector('.stage-meta');
   if (meta) {
-    meta.textContent = `${st.status} ${typeof st.score_pct === 'number' && Number.isFinite(st.score_pct) ? '· ' + st.score_pct.toFixed(1) + '%' : ''} ${typeof st.tps === 'number' && Number.isFinite(st.tps) ? '· ' + st.tps.toFixed(1) + ' tok/s' : ''} ${st.leaks ? '· leaks=' + st.leaks : ''} ${st.errors ? '· err=' + st.errors : ''}`.trim();
+    meta.textContent = formatStageMeta(st);
   }
   return true;
 }
@@ -1541,7 +1681,7 @@ function connectSSE() {
   };
 }
 
-Promise.all([loadPresets(), refreshRunsAndRigs()])
+Promise.all([loadPresets(), refreshRunsAndRigs(), checkDockerStatus(), loadEnvVars(false)])
   .then(() => { probeHealth(); connectSSE(); })
   .catch(e => { notifyError('Dashboard startup failed', e); connectSSE(); });
 </script>

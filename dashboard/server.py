@@ -32,7 +32,7 @@ from dashboard.config import (
     validate_rig,
 )
 from dashboard.exporter import export_retina_card_json, export_wave_markdown
-from dashboard.orchestrator import PRESETS, STAGES, Orchestrator, build_leaderboard
+from dashboard.orchestrator import PRESETS, REPO_ROOT, STAGES, Orchestrator, build_leaderboard
 from dashboard.state import DashboardStore
 
 DASHBOARD_DIR = Path(__file__).resolve().parent
@@ -80,14 +80,42 @@ def _compare_runs(store: DashboardStore, ref: str, cand: str) -> tuple[int, dict
         )
         pillar_deltas[pid] = {"reference": rv, "candidate": cv, "delta_pp": delta}
 
+    def _resolve_holdout_path(doc: dict[str, Any]) -> Path | None:
+        rps = (doc.get("summary") or {}).get("receipt_paths") or {}
+        hp = rps.get("quant_holdout") or rps.get("holdout_json")
+        rdir = Path(str(doc.get("run_dir") or "")) if doc.get("run_dir") else None
+        allowed_roots = [(REPO_ROOT / "results").resolve(), (REPO_ROOT / "machines").resolve()]
+        if rdir is not None:
+            try:
+                allowed_roots.append(rdir.resolve())
+            except OSError:
+                pass
+        cands: list[Path] = []
+        if isinstance(hp, str) and hp.strip():
+            hp_p = Path(hp)
+            if hp_p.is_absolute():
+                cands.append(hp_p)
+            else:
+                if rdir is not None:
+                    cands.append(rdir / hp_p)
+                cands.append(REPO_ROOT / hp_p)
+        if rdir is not None:
+            cands.extend([rdir / "mac_quant_holdout" / "holdout.json", rdir / "mac_holdout" / "holdout.json"])
+        for c in cands:
+            try:
+                res = c.resolve()
+                if res.is_file() and any(res == rt or rt in res.parents for rt in allowed_roots):
+                    return res
+            except OSError:
+                continue
+        return None
+
     paired_holdout = None
-    r_rps = (r_doc.get("summary") or {}).get("receipt_paths") or {}
-    c_rps = (c_doc.get("summary") or {}).get("receipt_paths") or {}
-    r_hp = r_rps.get("quant_holdout") or r_rps.get("holdout_json")
-    c_hp = c_rps.get("quant_holdout") or c_rps.get("holdout_json")
-    if r_hp and c_hp and Path(r_hp).is_file() and Path(c_hp).is_file():
+    r_hp = _resolve_holdout_path(r_doc)
+    c_hp = _resolve_holdout_path(c_doc)
+    if r_hp is not None and c_hp is not None:
         try:
-            paired_holdout = _paired_holdout_diff(_read_json(r_hp), _read_json(c_hp))  # type: ignore[arg-type]
+            paired_holdout = _paired_holdout_diff(_read_json(str(r_hp)), _read_json(str(c_hp)))  # type: ignore[arg-type]
         except Exception as exc:
             paired_holdout = {"error": str(exc)}
 
@@ -97,10 +125,12 @@ def _compare_runs(store: DashboardStore, ref: str, cand: str) -> tuple[int, dict
         "reference": {
             "id": r_doc["id"], "model": r_doc["model"], "pack": r_doc["pack"], "transport": r_doc["transport"],
             "effort": r_opts.get("effort"), "iq_tier": r_opts.get("iq_tier"), "fast_mode": bool(r_opts.get("fast_mode")),
+            "telemetry": ((r_doc.get("summary") or {}).get("scorecard_summary") or {}).get("telemetry") or {},
         },
         "candidate": {
             "id": c_doc["id"], "model": c_doc["model"], "pack": c_doc["pack"], "transport": c_doc["transport"],
             "effort": c_opts.get("effort"), "iq_tier": c_opts.get("iq_tier"), "fast_mode": bool(c_opts.get("fast_mode")),
+            "telemetry": ((c_doc.get("summary") or {}).get("scorecard_summary") or {}).get("telemetry") or {},
         },
         "pillar_deltas": pillar_deltas,
         "paired_holdout": paired_holdout,
@@ -311,6 +341,12 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/rigs":
                 self._send_json(200, {"rigs": registry.list_rigs(), "locks": orch.locks.snapshot()})
+                return
+
+            if path == "/api/docker/status":
+                from benchmarks.mac_enterprise import check_docker_daemon
+                d_ok, d_info = check_docker_daemon(timeout_s=5.0)
+                self._send_json(200, {"available": d_ok, "detail": d_info})
                 return
 
             if path == "/api/env":

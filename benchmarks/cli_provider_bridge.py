@@ -55,12 +55,15 @@ _ANTHROPIC_TRANSIENT_HTTP = frozenset({429, 500, 502, 503, 504, 529})
 _CLI_MAX_STREAM_BYTES = 8 * 1024 * 1024
 _ALL_CLOUD_KEYS = (
     "OPENLLMS_BRIDGE_TOKEN",
+    "OPENLLMS_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "XAI_API_KEY",
     "OPENROUTER_API_KEY",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
 )
 
 
@@ -123,7 +126,7 @@ class _BridgeAuthError(ValueError):
     """Raised on explicit credential/authentication failure (maps to HTTP 401)."""
 
 
-def _extract_usage_from_claude(obj: dict[str, Any]) -> dict[str, int] | None:
+def _extract_usage_from_claude(obj: dict[str, Any]) -> dict[str, Any] | None:
     u = obj.get("usage")
     if not isinstance(u, dict):
         return None
@@ -134,10 +137,13 @@ def _extract_usage_from_claude(obj: dict[str, Any]) -> dict[str, int] | None:
     cache_read = _int_or_none(u.get("cache_read_input_tokens")) or 0
     cache_create = _int_or_none(u.get("cache_creation_input_tokens")) or 0
     total_in = inp + cache_read + cache_create
-    return {"prompt_tokens": total_in, "completion_tokens": out, "total_tokens": total_in + out}
+    res: dict[str, Any] = {"prompt_tokens": total_in, "completion_tokens": out, "total_tokens": total_in + out}
+    if cache_read > 0:
+        res["prompt_tokens_details"] = {"cached_tokens": cache_read}
+    return res
 
 
-def _extract_usage_from_gemini(obj: dict[str, Any]) -> dict[str, int] | None:
+def _extract_usage_from_gemini(obj: dict[str, Any]) -> dict[str, Any] | None:
     stats = obj.get("stats")
     if not isinstance(stats, dict):
         return None
@@ -146,6 +152,7 @@ def _extract_usage_from_gemini(obj: dict[str, Any]) -> dict[str, int] | None:
         return None
     inp_sum = 0
     out_sum = 0
+    th_sum = 0
     saw_any = False
     for m_stats in models.values():
         if not isinstance(m_stats, dict):
@@ -159,10 +166,14 @@ def _extract_usage_from_gemini(obj: dict[str, Any]) -> dict[str, int] | None:
         if p is not None and c is not None:
             inp_sum += p
             out_sum += c + th
+            th_sum += th
             saw_any = True
     if not saw_any:
         return None
-    return {"prompt_tokens": inp_sum, "completion_tokens": out_sum, "total_tokens": inp_sum + out_sum}
+    res: dict[str, Any] = {"prompt_tokens": inp_sum, "completion_tokens": out_sum, "total_tokens": inp_sum + out_sum}
+    if th_sum > 0:
+        res["completion_tokens_details"] = {"reasoning_tokens": th_sum}
+    return res
 
 
 def _parse_last_json_object(stdout: str) -> dict[str, Any] | None:
@@ -997,6 +1008,8 @@ class _BridgeState:
                 c_create = _int_or_none(usage_raw.get("cache_creation_input_tokens")) or 0
                 total_in = inp + c_read + c_create
                 usage = {"prompt_tokens": total_in, "completion_tokens": out, "total_tokens": total_in + out}
+                if c_read > 0:
+                    usage["prompt_tokens_details"] = {"cached_tokens": c_read}
         return 200, _make_openai_response(
             str(data.get("model") or model),
             text,

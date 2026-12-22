@@ -66,6 +66,17 @@ def pid_is_alive(pid: int | None) -> bool:
         return False
 
 
+_SQLITE_MAX_INT = (1 << 63) - 1
+
+
+def _clamp_sqlite_int(val: Any) -> int:
+    try:
+        iv = int(val or 0)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+    return max(0, min(_SQLITE_MAX_INT, iv))
+
+
 class DashboardStore:
     """SQLite persistence layer with WAL journaling."""
 
@@ -116,6 +127,10 @@ class DashboardStore:
                 total INTEGER NOT NULL DEFAULT 0,
                 score_pct REAL,
                 tps REAL,
+                wall_s REAL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
                 leaks INTEGER NOT NULL DEFAULT 0,
                 errors INTEGER NOT NULL DEFAULT 0,
                 message TEXT NOT NULL DEFAULT '',
@@ -138,6 +153,17 @@ class DashboardStore:
             CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
             """
         )
+        # Migrate legacy state.db files missing telemetry columns without losing run history.
+        existing_cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(stage_runs)").fetchall()}
+        migrations = (
+            ("wall_s", "ALTER TABLE stage_runs ADD COLUMN wall_s REAL"),
+            ("prompt_tokens", "ALTER TABLE stage_runs ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0"),
+            ("completion_tokens", "ALTER TABLE stage_runs ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0"),
+            ("reasoning_tokens", "ALTER TABLE stage_runs ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0"),
+        )
+        for col_name, ddl in migrations:
+            if col_name not in existing_cols:
+                self._conn.execute(ddl)
         self._conn.commit()
 
     def close(self) -> None:
@@ -277,34 +303,49 @@ class DashboardStore:
         completed: int = 0,
         total: int = 0,
         score_pct: float | None = None,
+        clear_score: bool = False,
         tps: float | None = None,
+        wall_s: float | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        reasoning_tokens: int = 0,
         leaks: int = 0,
         errors: int = 0,
         message: str = "",
         artifact_path: str = "",
     ) -> dict[str, Any]:
         now = utc_now()
+        score_clause = "excluded.score_pct" if clear_score else "COALESCE(excluded.score_pct, stage_runs.score_pct)"
         with self._lock, self._conn:
             self._conn.execute(
-                """
+                f"""
                 INSERT INTO stage_runs (
                     run_id, stage, status, pillar, completed, total, score_pct, tps,
+                    wall_s, prompt_tokens, completion_tokens, reasoning_tokens,
                     leaks, errors, message, artifact_path, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, stage) DO UPDATE SET
                     status=excluded.status,
                     pillar=CASE WHEN excluded.pillar != '' THEN excluded.pillar ELSE stage_runs.pillar END,
                     completed=CASE WHEN excluded.completed >= stage_runs.completed OR excluded.status='done' THEN excluded.completed ELSE stage_runs.completed END,
                     total=CASE WHEN excluded.total > 0 THEN excluded.total ELSE stage_runs.total END,
-                    score_pct=COALESCE(excluded.score_pct, stage_runs.score_pct),
+                    score_pct={score_clause},
                     tps=COALESCE(excluded.tps, stage_runs.tps),
+                    wall_s=COALESCE(excluded.wall_s, stage_runs.wall_s),
+                    prompt_tokens=MAX(stage_runs.prompt_tokens, excluded.prompt_tokens),
+                    completion_tokens=MAX(stage_runs.completion_tokens, excluded.completion_tokens),
+                    reasoning_tokens=MAX(stage_runs.reasoning_tokens, excluded.reasoning_tokens),
                     leaks=MAX(stage_runs.leaks, excluded.leaks),
                     errors=MAX(stage_runs.errors, excluded.errors),
                     message=CASE WHEN excluded.message != '' THEN excluded.message ELSE stage_runs.message END,
                     artifact_path=CASE WHEN excluded.artifact_path != '' THEN excluded.artifact_path ELSE stage_runs.artifact_path END,
                     updated_at=excluded.updated_at
                 """,
-                (run_id, stage, status, pillar, int(completed), int(total), score_pct, tps, int(leaks), int(errors), message, artifact_path, now),
+                (
+                    run_id, stage, status, pillar, _clamp_sqlite_int(completed), _clamp_sqlite_int(total), score_pct, tps,
+                    wall_s, _clamp_sqlite_int(prompt_tokens), _clamp_sqlite_int(completion_tokens), _clamp_sqlite_int(reasoning_tokens),
+                    _clamp_sqlite_int(leaks), _clamp_sqlite_int(errors), message, artifact_path, now,
+                ),
             )
             row = self._conn.execute(
                 "SELECT * FROM stage_runs WHERE run_id = ? AND stage = ?",

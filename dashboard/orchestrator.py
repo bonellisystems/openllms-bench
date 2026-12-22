@@ -22,6 +22,7 @@ from benchmarks.frontier_scorecard import (
 )
 from benchmarks.provider_router import (
     AUTH_MODES,
+    DEFAULT_API_KEY_ENVS,
     PROVIDERS,
     default_auth_mode_for,
     is_cli_provider,
@@ -48,6 +49,7 @@ _CLOUD_SECRET_ENV_VARS = (
     "OPENROUTER_API_KEY",
     "OPENLLMS_BRIDGE_TOKEN",
 )
+_HF_SECRET_ENV_VARS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 
 
 def _has_non_finite(obj: Any) -> bool:
@@ -115,13 +117,41 @@ _LEGACY_STAGE_EXPANSION: dict[str, list[str]] = {
     "benchcad_all": ["benchcad"],
 }
 
-# Strictly 30 atomic, zero-overlap, zero-Docker stages.
+# Strictly 42 atomic, zero-overlap stages (30 zero-Docker + 4 mac_bench Docker + 3 AA Docker + 5 Open-RE).
+_DOCKER_MAC_STAGES: dict[str, dict[str, Any]] = {
+    "mac_terminal": {
+        "label": "Terminal-Bench (Docker · 3)", "script": "mac_bench.py", "category": "intel",
+        "family": "Coding & Terminal", "provenance": "docker_sandbox_public", "modality": "text",
+        "needs_inspect": False, "default_total": 3, "local_only": False,
+        "requires_docker": True, "requires_tools": True, "mac_suite": "terminal", "mac_json": "terminal.json",
+    },
+    "mac_science": {
+        "label": "Terminal-Bench-Science (Docker · 5)", "script": "mac_bench.py", "category": "intel",
+        "family": "Math & Science", "provenance": "docker_sandbox_public", "modality": "text",
+        "needs_inspect": False, "default_total": 5, "local_only": False,
+        "requires_docker": True, "requires_tools": True, "mac_suite": "science", "mac_json": "science.json",
+    },
+    "mac_enterprise": {
+        "label": "EnterpriseOps-Gym (Docker MCP · 12)", "script": "mac_bench.py", "category": "intel",
+        "family": "Agentic & Enterprise", "provenance": "docker_sandbox_public", "modality": "text",
+        "needs_inspect": False, "default_total": 12, "local_only": False,
+        "requires_docker": True, "requires_tools": True, "mac_suite": "enterprise", "mac_json": "enterprise.json",
+    },
+    "mac_codeedit": {
+        "label": "BenchCAD Edit-Bench (Docker 3D IoU · 10)", "script": "mac_bench.py", "category": "intel",
+        "family": "Visual Coding & 3D", "provenance": "docker_sandbox_public", "modality": "text",
+        "needs_inspect": False, "default_total": 10, "local_only": False,
+        "requires_docker": True, "requires_tools": False, "mac_suite": "codeedit", "mac_json": "codeedit.json",
+    },
+}
+
 STAGES: dict[str, dict[str, Any]] = {
     **{
         k: {
             "label": lbl, "script": "iq_standard.py", "category": "intel",
             "family": fam, "provenance": "upstream_public", "modality": "text",
             "needs_inspect": True, "default_total": tot, "iq_only": only_arg, "iq_tier": tier_arg,
+            "requires_tools": (k == "iq_bfcl"),
             "local_only": False,
         }
         for k, (lbl, fam, only_arg, tot, tier_arg) in _IQ_INDIVIDUAL.items()
@@ -129,9 +159,10 @@ STAGES: dict[str, dict[str, Any]] = {
     "quant_screen": {"label": "Paired Screen (64)", "script": "mac_bench.py", "category": "intel", "family": "Quant & General", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 64, "local_only": False},
     "quant_holdout": {"label": "Paired Holdout (256)", "script": "mac_bench.py", "category": "intel", "family": "Quant & General", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 256, "local_only": False},
     "ifbench_all": {"label": "IFBench (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300, "local_only": False},
-    "omniscience_all": {"label": "AA-Omniscience (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300, "local_only": False},
+    "omniscience_all": {"label": "AA-Omniscience (300)", "script": "mac_bench.py", "category": "intel", "family": "General Reasoning", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 300, "optional_judge": True, "local_only": False},
     "benchcad": {"label": "BenchCAD QA (24)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "upstream_public", "modality": "text", "needs_inspect": False, "default_total": 24, "local_only": False},
     "svg_visual": {"label": "Pelican & SVG Visual Coding (8)", "script": "mac_bench.py", "category": "intel", "family": "Visual Coding & 3D", "provenance": "open_reconstructed", "modality": "text", "needs_inspect": False, "default_total": 8, "local_only": False},
+    **_DOCKER_MAC_STAGES,
     **{
         sid: {
             "label": meta["name"],
@@ -145,6 +176,10 @@ STAGES: dict[str, dict[str, Any]] = {
             "fast_total": meta["fast_n"],
             "aa_counterpart": meta.get("aa_counterpart", ""),
             "requires_hf_token": bool(meta.get("requires_hf_token")),
+            "requires_docker": bool(meta.get("requires_docker")),
+            "requires_tools": bool(meta.get("requires_tools")),
+            "requires_judge": bool(meta.get("requires_judge")),
+            "optional_judge": bool(meta.get("optional_judge")),
             "diagnostic_trait": bool(meta.get("diagnostic_trait")),
             "local_only": False,
         }
@@ -156,19 +191,36 @@ STAGES: dict[str, dict[str, Any]] = {
     "standard_prefill": {"label": "Prefill & Quality Bench", "script": "standard_bench.py", "category": "speed", "family": "Speed & Serving", "provenance": "serving", "modality": "text", "needs_inspect": False, "default_total": 9, "local_only": True},
 }
 
-_ALL_GAMBIT_TEXT = [sid for sid, m in GAMBIT_CATALOG.items() if m["modality"] == "text" and not m.get("requires_hf_token")]
-_ALL_GAMBIT_ALL = [sid for sid, m in GAMBIT_CATALOG.items() if not m.get("requires_hf_token")]
+_ALL_GAMBIT_ZERO_DOCKER_TEXT = [
+    sid for sid, m in GAMBIT_CATALOG.items()
+    if m["modality"] == "text" and not m.get("requires_hf_token") and not m.get("requires_docker")
+]
+_ALL_GAMBIT_ZERO_DOCKER_ALL = [
+    sid for sid, m in GAMBIT_CATALOG.items()
+    if not m.get("requires_hf_token") and not m.get("requires_docker")
+]
+_ALL_DOCKER_STAGES = [sid for sid, s in STAGES.items() if s.get("requires_docker")]
 
 PRESETS: dict[str, dict[str, Any]] = {
     "full_gambit_all": {
-        "label": "Full Gambit · ALL Verified Zero-Docker",
-        "description": "All 10 IQ v2 pillars + Holdout + Screen + IFBench + Omniscience + BenchCAD + Pelican SVG + verified upstream/Voxel suites + Speed & Audit",
-        "stages": [*_ALL_IQ_KEYS, "quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_ALL, "c1_5w", "concurrency_slo", "tool_audit"],
+        "label": "Full Gambit · Zero-Docker (All Verified)",
+        "description": "All 10 IQ v2 pillars + Holdout + Screen + IFBench + Omniscience + BenchCAD + Pelican SVG + verified zero-Docker upstream/RE suites + Speed & Audit",
+        "stages": [*_ALL_IQ_KEYS, "quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_ZERO_DOCKER_ALL, "c1_5w", "concurrency_slo", "tool_audit"],
+    },
+    "full_gambit_with_docker": {
+        "label": "Full Gambit · WITH Docker Containers (40 ungated)",
+        "description": "Everything in Zero-Docker plus all 7 isolated Docker container benchmarks (Terminal-Bench, Science, EnterpriseOps-Gym, CodeEdit, GDPval, AA-Briefcase-Lite, ATLAS-Finance)",
+        "stages": [*_ALL_IQ_KEYS, "quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_ZERO_DOCKER_ALL, *_ALL_DOCKER_STAGES, "c1_5w", "concurrency_slo", "tool_audit"],
+    },
+    "docker_agentic_aa": {
+        "label": "Docker · Agentic & Sandbox AA Suite (7)",
+        "description": "All 7 Docker container suites: Terminal-Bench, Terminal-Bench-Science, EnterpriseOps-Gym, CodeEdit, GDPval, AA-Briefcase-Lite, ATLAS-Finance",
+        "stages": list(_ALL_DOCKER_STAGES),
     },
     "full_gambit_text": {
-        "label": "Full Gambit · Text Only (Cloud & Local)",
-        "description": "All non-vision verified benchmarks (excludes MMMU-Pro, VIALS, and local serving scripts)",
-        "stages": [*_ALL_IQ_KEYS, "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_TEXT],
+        "label": "Full Gambit · Text Only (Cloud & Local, Zero-Docker)",
+        "description": "All non-vision zero-Docker benchmarks (excludes MMMU-Pro, VIALS, Docker containers, and local serving scripts)",
+        "stages": [*_ALL_IQ_KEYS, "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_ZERO_DOCKER_TEXT],
     },
     "tier1_fast_quant": {
         "label": "Tier 1 · Fast Quant Gate",
@@ -197,9 +249,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "stages": ["quant_screen", "quant_holdout", "ifbench_all"],
     },
     "visual_coding": {
-        "label": "Visual Coding Showcase (Pelican + 8 Voxel Worlds)",
-        "description": "Pelican & SVG Visual Coding (8) + Voxel Worlds 3D Showcase (8)",
-        "stages": ["svg_visual", "voxel_worlds_re"],
+        "label": "Visual Coding Showcase (Pelican + Voxel + Code2Video)",
+        "description": "Pelican & SVG Visual Coding (8) + Voxel Worlds 3D Showcase (8) + Code2Video RE (12)",
+        "stages": ["svg_visual", "voxel_worlds_re", "code2video_re"],
     },
     "speed_wave": {
         "label": "Speed, SLO & Tool Audit (Local Only)",
@@ -408,6 +460,43 @@ def _build_iq_command(
     return cmd, str(out_path)
 
 
+_CLOUD_JUDGE_API_PROVIDERS = frozenset({"anthropic", "openai", "google", "xai", "openrouter"})
+
+
+def _judge_configured(opts: dict[str, Any]) -> bool:
+    j_url = str(opts.get("judge_url") or "").strip()
+    j_model = str(opts.get("judge_model") or "").strip()
+    j_prov = str(opts.get("judge_provider") or "").strip().lower()
+    if not j_model:
+        return False
+    if j_prov and j_prov not in PROVIDERS:
+        return False
+    return bool(j_url or (j_prov and j_prov not in ("local", "openai-compat")))
+
+
+def _judge_env_keys_and_ready(opts: dict[str, Any]) -> tuple[tuple[str, ...], bool]:
+    j_prov = str(opts.get("judge_provider") or "").strip().lower()
+    j_env = str(opts.get("judge_api_key_env") or "").strip()
+    if j_env:
+        return (j_env,), bool(os.environ.get(j_env, "").strip())
+    if j_prov in _CLOUD_JUDGE_API_PROVIDERS:
+        keys = tuple(DEFAULT_API_KEY_ENVS.get(j_prov, ()))
+        return keys, any(os.environ.get(k, "").strip() for k in keys)
+    return (), True
+
+
+def _should_attach_gambit_judge(stage: str, opts: dict[str, Any]) -> bool:
+    meta = STAGES.get(stage) or GAMBIT_CATALOG.get(stage) or {}
+    if not _judge_configured(opts):
+        return False
+    _keys, ready = _judge_env_keys_and_ready(opts)
+    if meta.get("requires_judge"):
+        return True
+    if meta.get("optional_judge"):
+        return ready
+    return False
+
+
 def build_stage_command(
     stage: str,
     run_rec: dict[str, Any],
@@ -415,7 +504,7 @@ def build_stage_command(
     run_dir: Path,
     progress_file: Path,
 ) -> tuple[list[str], str]:
-    """Construct the exact zero-Docker CLI command and expected JSON artifact path for a stage."""
+    """Construct the exact CLI command and expected JSON artifact path for a stage."""
     opts = run_rec.get("options") or {}
     py = resolve_python_for(stage)
     provider = run_rec["provider"]
@@ -435,8 +524,12 @@ def build_stage_command(
         iq_list = _LEGACY_STAGE_EXPANSION.get(stage, [stage])
         return _build_iq_command(stage, iq_list, run_rec, rig, run_dir, progress_file)
 
-    if stage in ("quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "benchcad_all", "svg_visual"):
-        if stage == "benchcad" and opts.get("_benchcad_all"):
+    if stage in ("quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "benchcad_all", "svg_visual", *_DOCKER_MAC_STAGES.keys()):
+        if stage in _DOCKER_MAC_STAGES:
+            suite_name = _DOCKER_MAC_STAGES[stage]["mac_suite"]
+            json_name = _DOCKER_MAC_STAGES[stage]["mac_json"]
+            concurrency = 1
+        elif stage == "benchcad" and opts.get("_benchcad_all"):
             suite_name, json_name = "benchcad-all", "benchcad-all.json"
         else:
             suite_map = {
@@ -488,6 +581,8 @@ def build_stage_command(
             gambit_c = min(concurrency, 2)
         elif stage in ("aa_lcr", "mlcr_aa") and (stage == "aa_lcr" or provider in ("local", "openai-compat")):
             gambit_c = 1
+        elif GAMBIT_CATALOG[stage].get("requires_docker"):
+            gambit_c = 1
         elif GAMBIT_CATALOG[stage]["modality"] == "vision" and provider in ("local", "openai-compat"):
             gambit_c = 1
         else:
@@ -517,10 +612,10 @@ def build_stage_command(
             cmd.extend(["--cli-path", cli_path])
         if opts.get("fast_mode"):
             cmd.append("--fast")
-        j_url = str(opts.get("judge_url") or "").strip()
-        j_model = str(opts.get("judge_model") or "").strip()
-        j_prov = str(opts.get("judge_provider") or "").strip()
-        if j_model and (j_url or (j_prov and j_prov != "local")):
+        if _should_attach_gambit_judge(stage, opts):
+            j_url = str(opts.get("judge_url") or "").strip()
+            j_model = str(opts.get("judge_model") or "").strip()
+            j_prov = str(opts.get("judge_provider") or "").strip()
             cmd.extend(["--judge-model", j_model])
             if j_url:
                 cmd.extend(["--judge-url", j_url])
@@ -690,6 +785,10 @@ def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, 
     screen_path = stage_artifacts.get("quant_screen")
     benchcad_path = stage_artifacts.get("benchcad") or stage_artifacts.get("benchcad_all")
     svg_path = stage_artifacts.get("svg_visual")
+    term_path = stage_artifacts.get("mac_terminal")
+    sci_path = stage_artifacts.get("mac_science")
+    ent_path = stage_artifacts.get("mac_enterprise")
+    ce_path = stage_artifacts.get("mac_codeedit")
     prefill_path = stage_artifacts.get("standard_prefill")
     c1_path = stage_artifacts.get("c1_5w")
     conc_path = stage_artifacts.get("concurrency_slo")
@@ -716,6 +815,10 @@ def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, 
         screen_doc=_read_json_safe(screen_path) if screen_path else None,
         benchcad_doc=_read_json_safe(benchcad_path) if benchcad_path else None,
         svg_doc=_read_json_safe(svg_path) if svg_path else None,
+        terminal_doc=_read_json_safe(term_path) if term_path else None,
+        science_doc=_read_json_safe(sci_path) if sci_path else None,
+        enterprise_doc=_read_json_safe(ent_path) if ent_path else None,
+        codeedit_doc=_read_json_safe(ce_path) if ce_path else None,
         prefill_doc=_read_json_safe(prefill_path) if prefill_path else None,
         c1_doc=_read_json_safe(c1_path) if c1_path else None,
         concurrency_doc=_read_json_safe(conc_path) if conc_path else None,
@@ -729,11 +832,12 @@ def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, 
             json.dumps(_sanitize_non_finite(sc), indent=2, allow_nan=False) + "\n",
             encoding="utf-8",
         )
+    resolved_rps = {k: str(Path(v).resolve()) for k, v in stage_artifacts.items() if v}
     return {
         "scorecard_summary": sc["summary"],
         "pillars": sc["pillars"],
         "speed": sc["speed"],
-        "receipt_paths": sc["receipt_paths"],
+        "receipt_paths": resolved_rps,
     }
 
 
@@ -842,6 +946,22 @@ class Orchestrator:
         self._workers: dict[str, threading.Thread] = {}
         self._subscribers: list[Callable[[dict[str, Any]], None]] = []
 
+    @staticmethod
+    def _reap_run_containers(run_id: str) -> None:
+        rid_lbl = str(run_id or "").strip()
+        if not rid_lbl or not re.fullmatch(r"[A-Za-z0-9._-]+", rid_lbl):
+            return
+        try:
+            ps_r = subprocess.run(
+                ["docker", "ps", "-aq", "--filter", f"label=openllms.run_id={rid_lbl}"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
+            )
+            cids = [ln.strip() for ln in (ps_r.stdout or "").splitlines() if ln.strip()]
+            if cids:
+                subprocess.run(["docker", "rm", "-f", *cids], capture_output=True, timeout=20, check=False)
+        except Exception:
+            pass
+
     def start(self) -> None:
         """Reconcile orphaned jobs & start dispatching queued runs (call only AFTER binding listener!)."""
         with self._state_lock:
@@ -849,7 +969,9 @@ class Orchestrator:
                 return
             self._started = True
             self._shutting_down = False
-        self.store.reconcile_orphaned_runs()
+        recovered = self.store.reconcile_orphaned_runs() or []
+        for rid in recovered:
+            self._reap_run_containers(str(rid))
         self.dispatch_pending()
 
     def shutdown(self, timeout_s: float = 10.0) -> None:
@@ -928,6 +1050,29 @@ class Orchestrator:
             bad_vis = [s for s in stages if STAGES[s].get("modality") == "vision"]
             if bad_vis:
                 raise ValueError(f"Vision stage(s) {bad_vis} are not supported on CLI headless target {rig_id!r} ({provider})")
+            bad_tools = [s for s in stages if STAGES[s].get("requires_tools")]
+            if bad_tools:
+                raise ValueError(f"Tool-calling stage(s) {bad_tools} are not supported on CLI headless target {rig_id!r} ({provider})")
+        docker_stages = [s for s in stages if STAGES[s].get("requires_docker")]
+        if docker_stages and self._stage_executor is None:
+            from benchmarks.mac_enterprise import check_docker_daemon
+            d_ok, d_info = check_docker_daemon()
+            if not d_ok:
+                raise ValueError(f"Docker stage(s) {docker_stages} require Docker Desktop to be running: {d_info}")
+        judge_req_stages = [s for s in stages if STAGES[s].get("requires_judge")]
+        if judge_req_stages:
+            if not _judge_configured(opts):
+                raise ValueError(
+                    f"Judge-required stage(s) {judge_req_stages} require a configured judge "
+                    "(judge_model + judge_url or cloud judge_provider)"
+                )
+            j_keys, j_ready = _judge_env_keys_and_ready(opts)
+            if self._stage_executor is None and j_keys and not j_ready:
+                raise ValueError(f"Judge-required stage(s) {judge_req_stages} require environment variable {j_keys[0]!r} to be set")
+        hf_stages = [s for s in stages if STAGES[s].get("requires_hf_token")]
+        if hf_stages and self._stage_executor is None:
+            if not (os.environ.get("HF_TOKEN", "").strip() or os.environ.get("HUGGING_FACE_HUB_TOKEN", "").strip()):
+                raise ValueError(f"Gated stage(s) {hf_stages} require HF_TOKEN to be set in environment or API Keys (.env)")
         eff_url = str(opts.get("url") or rig.get("base_url") or "").strip()
         if is_cli_provider(provider) or not eff_url or provider not in ("local", "openai-compat"):
             bad_local = [s for s in stages if STAGES[s].get("local_only")]
@@ -969,10 +1114,19 @@ class Orchestrator:
             opts["token_cmd"] = rig["token_cmd"]
         if rig.get("cli_path") and not opts.get("cli_path"):
             opts["cli_path"] = rig["cli_path"]
-        # Prevent accidental self-judging when evaluating the default fixed judge model (e.g. claude-haiku-5-5).
+        # Prevent accidental self-judging across all providers (auto-swap default Anthropic Haiku judge only).
         j_mdl = str(opts.get("judge_model") or "").strip()
-        if j_mdl and j_mdl.lower() == model.lower() and (opts.get("judge_provider") or "").lower() in ("", "anthropic"):
-            opts["judge_model"] = "claude-haiku-4-5-20251001"
+        j_prov_low = str(opts.get("judge_provider") or "").strip().lower()
+        j_url_str = str(opts.get("judge_url") or "").strip()
+        any_judged = (
+            bool(judge_req_stages)
+            or any(_should_attach_gambit_judge(s, opts) for s in stages)
+        )
+        if j_mdl and any_judged and j_mdl.lower() == model.lower():
+            if j_prov_low == "anthropic" and not j_url_str and j_mdl.lower() == "claude-haiku-5-5":
+                opts["judge_model"] = "claude-haiku-4-5-20251001"
+            else:
+                raise ValueError(f"Judge model {j_mdl!r} cannot match candidate model {model!r} (self-judging is forbidden)")
         return rig, stages, opts, model, provider, auth_mode
 
     def _create_run_record(
@@ -1132,9 +1286,14 @@ class Orchestrator:
         keep_set = {str(x).strip() for x in keep_env_names if str(x or "").strip()}
         if env_name and auth_mode != "none":
             keep_set.add(env_name)
+        elif auth_mode == "api_key" and provider in _CLOUD_JUDGE_API_PROVIDERS:
+            keep_set.update(DEFAULT_API_KEY_ENVS.get(provider, ()))
 
         # Resolve OPENLLMS_API_KEY solely from the active target's auth policy before scrubbing.
-        if provider in ("local", "openai-compat"):
+        if "OPENLLMS_API_KEY" in keep_set and os.environ.get("OPENLLMS_API_KEY"):
+            # Judge override explicitly requested OPENLLMS_API_KEY: preserve it intact.
+            child_env["OPENLLMS_API_KEY"] = os.environ["OPENLLMS_API_KEY"]
+        elif provider in ("local", "openai-compat"):
             if env_name and auth_mode != "none":
                 tok = os.environ.get(env_name, "")
             elif not is_override and auth_mode != "none":
@@ -1149,10 +1308,16 @@ class Orchestrator:
             # Never leak ambient OPENLLMS_API_KEY to cloud APIs or CLI subscription targets.
             child_env.pop("OPENLLMS_API_KEY", None)
 
+        # Tag child processes so detached Docker containers can be reaped cleanly on cancel/exit.
+        child_env["OPENLLMS_RUN_ID"] = str(rec.get("id") or "")
         # Scrub all unrelated cloud/bridge secrets for EVERY provider (incl. cloud & cli-*).
         for secret_var in _CLOUD_SECRET_ENV_VARS:
             if secret_var not in keep_set:
                 child_env.pop(secret_var, None)
+        # Scrub Hugging Face tokens for EVERY provider unless explicitly authorized by stage (e.g. hle_diamond).
+        for hf_var in _HF_SECRET_ENV_VARS:
+            if hf_var not in keep_set:
+                child_env.pop(hf_var, None)
         return child_env
 
     def _run_subprocess_cmd(
@@ -1220,6 +1385,22 @@ class Orchestrator:
                     _terminate_proc(proc)
                 with self._state_lock:
                     self._active_procs.pop(rec["id"], None)
+                if cancel_ev.is_set() or STAGES.get(stage_label, {}).get("requires_docker"):
+                    rid_lbl = str(rec.get("id") or "").strip()
+                    if rid_lbl and re.fullmatch(r"[A-Za-z0-9._-]+", rid_lbl):
+                        try:
+                            ps_r = subprocess.run(
+                                ["docker", "ps", "-aq", "--filter", f"label=openllms.run_id={rid_lbl}"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
+                            )
+                            cids = [ln.strip() for ln in (ps_r.stdout or "").splitlines() if ln.strip()]
+                            if cids:
+                                subprocess.run(
+                                    ["docker", "rm", "-f", *cids],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
+                                )
+                        except Exception:
+                            pass
 
     def _run_subprocess_stage(
         self,
@@ -1234,9 +1415,13 @@ class Orchestrator:
         stage_pf = run_dir / f"progress_{stage}.jsonl"
         opts = rec.get("options") or {}
         cmd, artifact_path = build_stage_command(stage, rec, rig, run_dir, stage_pf)
-        keep_vars: tuple[str, ...] = ()
-        if stage in GAMBIT_CATALOG and opts.get("judge_api_key_env"):
-            keep_vars = (str(opts["judge_api_key_env"]).strip(),)
+        keep_list: list[str] = []
+        if stage in GAMBIT_CATALOG and _should_attach_gambit_judge(stage, opts):
+            j_keys, _ = _judge_env_keys_and_ready(opts)
+            keep_list.extend(j_keys)
+        if STAGES.get(stage, {}).get("requires_hf_token"):
+            keep_list.extend(_HF_SECRET_ENV_VARS)
+        keep_vars: tuple[str, ...] = tuple(dict.fromkeys(k for k in keep_list if k))
         rc, art_path, err_msg = self._run_subprocess_cmd(
             cmd,
             artifact_path,
@@ -1249,7 +1434,7 @@ class Orchestrator:
             stage_label=stage,
             keep_env_names=keep_vars,
         )
-        if rc == 0 and stage == "omniscience_all":
+        if rc == 0 and stage == "omniscience_all" and _should_attach_gambit_judge("omniscience_all", opts):
             j_model = str(opts.get("judge_model") or "").strip()
             j_url = str(opts.get("judge_url") or "").strip()
             j_prov = str(opts.get("judge_provider") or "").strip() or ("openai-compat" if j_url else "local")
@@ -1342,6 +1527,54 @@ class Orchestrator:
             return int(meta["fast_total"])
         return int(meta.get("default_total") or 0)
 
+    @staticmethod
+    def _extract_stage_artifact_metrics(stage: str, art_doc: dict[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(art_doc, dict):
+            return {}
+        summ = art_doc.get("summary")
+        if not isinstance(summ, dict):
+            return {}
+        _MAX_INT = (1 << 63) - 1
+        def _fin(v: Any) -> float | None:
+            return float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0) else None
+        def _nint(v: Any) -> int:
+            return min(_MAX_INT, int(v)) if (isinstance(v, int) and not isinstance(v, bool) and v >= 0) else 0
+        wall = _fin(summ.get("wall_s") if summ.get("wall_s") is not None else summ.get("wall_clock_s"))
+        in_t = _nint(summ.get("prompt_tokens") if summ.get("prompt_tokens") is not None else summ.get("input_tokens"))
+        out_t = _nint(summ.get("completion_tokens") if summ.get("completion_tokens") is not None else summ.get("output_tokens"))
+        reas_t = _nint(summ.get("reasoning_tokens"))
+        tps_raw = summ.get("tps")
+        if tps_raw is None:
+            tps_raw = summ.get("wall_output_tps")
+        if tps_raw is None:
+            tps_raw = summ.get("overall_comp_tps")
+        if tps_raw is None:
+            tps_raw = summ.get("agg_completion_tps")
+        tps = _fin(tps_raw)
+        sp_raw = summ.get("score_pct")
+        if sp_raw is None:
+            sp_raw = summ.get("pass_pct")
+        if sp_raw is None:
+            sp_raw = summ.get("composite_index")
+        if sp_raw is None and isinstance(art_doc.get("pillars"), dict) and len(art_doc["pillars"]) == 1:
+            sole_p = next(iter(art_doc["pillars"].values()))
+            if isinstance(sole_p, dict):
+                sp_raw = sole_p.get("score_pct")
+        if sp_raw is None and stage == "tool_audit":
+            p_cnt = summ.get("passed")
+            t_cnt = summ.get("total")
+            if isinstance(p_cnt, int) and not isinstance(p_cnt, bool) and isinstance(t_cnt, int) and not isinstance(t_cnt, bool) and t_cnt > 0:
+                sp_raw = 100.0 * p_cnt / t_cnt
+        sp = _fin(sp_raw)
+        return {
+            "wall_s": round(wall, 2) if wall is not None else None,
+            "prompt_tokens": in_t,
+            "completion_tokens": out_t,
+            "reasoning_tokens": reas_t,
+            "tps": round(tps, 2) if tps is not None else None,
+            "score_pct": round(sp, 2) if sp is not None else None,
+        }
+
     def _run_worker(self, run_id: str, rig: dict[str, Any], cancel_ev: threading.Event) -> None:
         stage_artifacts: dict[str, str] = {}
         failed_stages: list[tuple[str, str]] = []
@@ -1393,16 +1626,29 @@ class Orchestrator:
                         if mapped and mapped in _iqs:
                             sp_v = clean_ev.get("score_pct")
                             tps_v = clean_ev.get("tps")
+                            ws_v = clean_ev.get("wall_s")
                             sp_f = float(sp_v) if isinstance(sp_v, (int, float)) and not isinstance(sp_v, bool) and math.isfinite(sp_v) else None
                             tps_f = float(tps_v) if isinstance(tps_v, (int, float)) and not isinstance(tps_v, bool) and math.isfinite(tps_v) else None
+                            ws_f = float(ws_v) if isinstance(ws_v, (int, float)) and not isinstance(ws_v, bool) and math.isfinite(ws_v) and ws_v >= 0 else None
+                            try:
+                                in_t_v = int(clean_ev.get("prompt_tokens") or 0)
+                                out_t_v = int(clean_ev.get("completion_tokens") or 0)
+                                reas_t_v = int(clean_ev.get("reasoning_tokens") or 0)
+                            except (ValueError, TypeError):
+                                in_t_v = out_t_v = reas_t_v = 0
+                            eff_tot = self._stage_expected_total(target_st, opts) or tot
                             self.store.upsert_stage(
                                 run_id, target_st, status="running", pillar=pillar,
-                                completed=comp, total=tot or self._stage_expected_total(target_st, opts),
+                                completed=comp, total=eff_tot,
                                 score_pct=sp_f,
                                 tps=tps_f,
+                                wall_s=ws_f,
+                                prompt_tokens=in_t_v,
+                                completion_tokens=out_t_v,
+                                reasoning_tokens=reas_t_v,
                                 leaks=leaks_v, errors=errs_v, message=str(clean_ev.get("message") or ""),
                             )
-                        self._broadcast("stage_progress", {**clean_ev, "stage": target_st}, run_id=run_id, stage=target_st)
+                            self._broadcast("stage_progress", {**clean_ev, "stage": target_st, "total": eff_tot}, run_id=run_id, stage=target_st)
 
                     rc, art_path, err = self._run_subprocess_cmd(
                         cmd, art_path, rec, rig, run_dir / f"{group_key}.log", group_pf, cancel_ev, _on_iq_ev, stage_label=group_key
@@ -1417,10 +1663,10 @@ class Orchestrator:
                     if not art_doc:
                         err_text = redact_secrets(err) if rc != 0 else f"Missing or empty artifact JSON: {art_path}"
                         for st in iq_stages_in_run:
-                            self.store.upsert_stage(run_id, st, status="failed", errors=1, message=err_text, artifact_path=art_path)
+                            self.store.upsert_stage(run_id, st, status="failed", score_pct=None, clear_score=True, errors=1, message=err_text, artifact_path=art_path)
                             self._broadcast(
                                 "stage_done",
-                                {"stage": st, "status": "failed", "artifact": Path(art_path).name, "message": err_text},
+                                {"stage": st, "status": "failed", "score_pct": None, "artifact": Path(art_path).name, "message": err_text},
                                 run_id=run_id, stage=st,
                             )
                         failed_stages.append((group_key, err_text))
@@ -1454,6 +1700,18 @@ class Orchestrator:
                                 if isinstance(b.get("agg_completion_tps"), (int, float)) and not isinstance(b.get("agg_completion_tps"), bool) and math.isfinite(b["agg_completion_tps"])
                             ]
                             tps_st = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else None
+                            wall_vals = [
+                                float(b["wall_s"] if b.get("wall_s") is not None else b["wall_clock_s"])
+                                for b in srows
+                                if isinstance(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"), (int, float))
+                                and not isinstance(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"), bool)
+                                and math.isfinite(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"))
+                                and (b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s")) >= 0
+                            ]
+                            wall_st = round(max(wall_vals), 2) if wall_vals else None
+                            in_st = sum(int(b.get("prompt_tokens") or 0) for b in srows)
+                            out_st = sum(int(b.get("completion_tokens") or 0) for b in srows)
+                            reas_st = sum(int(b.get("reasoning_tokens") or 0) for b in srows)
                             leaks_st = sum(int(b.get("dsml_leaks") or 0) for b in srows)
                             errs_st = sum(int(b.get("sample_errors") or 0) for b in srows)
                             st_ok = (
@@ -1464,16 +1722,24 @@ class Orchestrator:
                             st_status = "done" if st_ok else "failed"
                             st_msg = "Completed" if st_ok else f"Incomplete ({comp_st}/{tot_st}, errors={errs_st})"
                         else:
-                            comp_st, sp_st, tps_st, leaks_st, errs_st, st_status = 0, None, None, 0, 1, "failed"
+                            comp_st, sp_st, tps_st, wall_st, in_st, out_st, reas_st, leaks_st, errs_st, st_status = 0, None, None, None, 0, 0, 0, 0, 1, "failed"
                             st_msg = redact_secrets(err) if err else f"Missing benchmark row for {st}"
                         self.store.upsert_stage(
                             run_id, st, status=st_status, completed=comp_st, total=tot_st,
-                            score_pct=sp_st, tps=tps_st, leaks=leaks_st, errors=errs_st,
+                            score_pct=sp_st, clear_score=True, tps=tps_st, wall_s=wall_st,
+                            prompt_tokens=in_st, completion_tokens=out_st, reasoning_tokens=reas_st,
+                            leaks=leaks_st, errors=errs_st,
                             artifact_path=art_path, message=st_msg,
                         )
                         self._broadcast(
                             "stage_done",
-                            {"stage": st, "status": st_status, "artifact": Path(art_path).name, "total": tot_st, "completed": comp_st, "score_pct": sp_st, "message": st_msg},
+                            {
+                                "stage": st, "status": st_status, "artifact": Path(art_path).name,
+                                "total": tot_st, "completed": comp_st, "score_pct": sp_st,
+                                "tps": tps_st, "wall_s": wall_st,
+                                "prompt_tokens": in_st, "completion_tokens": out_st, "reasoning_tokens": reas_st,
+                                "message": st_msg,
+                            },
                             run_id=run_id, stage=st,
                         )
                         if st_status != "done":
@@ -1499,12 +1765,24 @@ class Orchestrator:
                         return
                     sp_v = clean_ev.get("score_pct") if isinstance(clean_ev.get("score_pct"), (int, float)) and not isinstance(clean_ev.get("score_pct"), bool) and math.isfinite(clean_ev.get("score_pct")) else None
                     tps_v = clean_ev.get("tps") if isinstance(clean_ev.get("tps"), (int, float)) and not isinstance(clean_ev.get("tps"), bool) and math.isfinite(clean_ev.get("tps")) else None
-                    clean_ev.update({"stage": st, "completed": comp, "total": tot_val, "score_pct": sp_v, "tps": tps_v, "leaks": leaks_v, "errors": errs_v})
+                    ws_v = clean_ev.get("wall_s") if isinstance(clean_ev.get("wall_s"), (int, float)) and not isinstance(clean_ev.get("wall_s"), bool) and math.isfinite(clean_ev.get("wall_s")) and clean_ev.get("wall_s") >= 0 else None
+                    try:
+                        in_t_v = int(clean_ev.get("prompt_tokens") or 0)
+                        out_t_v = int(clean_ev.get("completion_tokens") or 0)
+                        reas_t_v = int(clean_ev.get("reasoning_tokens") or 0)
+                    except (ValueError, TypeError):
+                        in_t_v = out_t_v = reas_t_v = 0
+                    clean_ev.update({
+                        "stage": st, "completed": comp, "total": tot_val, "score_pct": sp_v, "tps": tps_v,
+                        "wall_s": ws_v, "prompt_tokens": in_t_v, "completion_tokens": out_t_v, "reasoning_tokens": reas_t_v,
+                        "leaks": leaks_v, "errors": errs_v,
+                    })
                     self.store.upsert_stage(
                         run_id, st,
                         status=str(clean_ev.get("status") or "running"),
                         pillar=str(clean_ev.get("pillar") or ""),
                         completed=comp, total=tot_val, score_pct=sp_v, tps=tps_v,
+                        wall_s=ws_v, prompt_tokens=in_t_v, completion_tokens=out_t_v, reasoning_tokens=reas_t_v,
                         leaks=leaks_v, errors=errs_v, message=str(clean_ev.get("message") or ""),
                     )
                     self._broadcast("stage_progress", clean_ev, run_id=run_id, stage=st)
@@ -1542,31 +1820,82 @@ class Orchestrator:
                             )
                             continue
                     err_text = redact_secrets(err)
-                    self.store.upsert_stage(run_id, stage, status="failed", errors=1, message=err_text, artifact_path=art_path)
+                    self.store.upsert_stage(run_id, stage, status="failed", score_pct=None, clear_score=True, errors=1, message=err_text, artifact_path=art_path)
                     self._broadcast(
                         "stage_done",
-                        {"stage": stage, "status": "failed", "artifact": Path(art_path).name if art_path else "", "message": err_text},
+                        {"stage": stage, "status": "failed", "score_pct": None, "artifact": Path(art_path).name if art_path else "", "message": err_text},
                         run_id=run_id, stage=stage,
                     )
                     failed_stages.append((stage, err_text))
                     continue
-                if self._stage_executor is None and not _read_json_safe(art_path):
-                    err_text = f"Stage {stage} exited 0 without producing valid non-empty JSON artifact: {art_path}"
-                    self.store.upsert_stage(run_id, stage, status="failed", errors=1, message=err_text, artifact_path=art_path)
-                    self._broadcast(
-                        "stage_done",
-                        {"stage": stage, "status": "failed", "artifact": Path(art_path).name if art_path else "", "message": err_text},
-                        run_id=run_id, stage=stage,
+                if self._stage_executor is None:
+                    done_doc = _read_json_safe(art_path)
+                    if not done_doc:
+                        err_text = f"Stage {stage} exited 0 without producing valid non-empty JSON artifact: {art_path}"
+                        self.store.upsert_stage(run_id, stage, status="failed", score_pct=None, clear_score=True, errors=1, message=err_text, artifact_path=art_path)
+                        self._broadcast(
+                            "stage_done",
+                            {"stage": stage, "status": "failed", "score_pct": None, "artifact": Path(art_path).name if art_path else "", "message": err_text},
+                            run_id=run_id, stage=stage,
+                        )
+                        failed_stages.append((stage, err_text))
+                        continue
+                    done_metrics = self._extract_stage_artifact_metrics(stage, done_doc)
+                    # Reject invalid/partial receipts exiting 0 so incomplete runs never masquerade as done.
+                    d_summ = done_doc.get("summary") if isinstance(done_doc.get("summary"), dict) else None
+                    d_state = str((d_summ or {}).get("state") or (d_summ or {}).get("suite_status") or "").lower()
+                    d_errs = (d_summ or {}).get("errors") if isinstance((d_summ or {}).get("errors"), int) and not isinstance((d_summ or {}).get("errors"), bool) else (
+                        (d_summ or {}).get("sample_errors") if isinstance((d_summ or {}).get("sample_errors"), int) and not isinstance((d_summ or {}).get("sample_errors"), bool) else 0
                     )
-                    failed_stages.append((stage, err_text))
-                    continue
+                    if stage == "c1_5w":
+                        receipt_invalid = not (isinstance(done_doc.get("workloads"), dict) and bool(done_doc["workloads"]))
+                    elif stage == "standard_prefill":
+                        receipt_invalid = not isinstance(done_doc.get("section2_speed"), dict)
+                    else:
+                        receipt_invalid = (
+                            d_summ is None
+                            or d_state in ("invalid", "failed", "incomplete", "partial")
+                            or d_errs > 0
+                        )
+                    if receipt_invalid:
+                        err_text = f"Stage {stage} receipt invalid (state={d_state or 'missing_summary'}, errors={d_errs})"
+                        self.store.upsert_stage(
+                            run_id, stage, status="failed",
+                            score_pct=None, clear_score=True,
+                            wall_s=done_metrics.get("wall_s"),
+                            prompt_tokens=int(done_metrics.get("prompt_tokens") or 0),
+                            completion_tokens=int(done_metrics.get("completion_tokens") or 0),
+                            reasoning_tokens=int(done_metrics.get("reasoning_tokens") or 0),
+                            errors=max(1, d_errs), message=err_text, artifact_path=art_path,
+                        )
+                        self._broadcast(
+                            "stage_done",
+                            {**done_metrics, "stage": stage, "status": "failed", "artifact": Path(art_path).name if art_path else "", "score_pct": None, "message": err_text},
+                            run_id=run_id, stage=stage,
+                        )
+                        failed_stages.append((stage, err_text))
+                        continue
+                else:
+                    done_metrics = {}
                 stage_artifacts[stage] = art_path
                 cur_row = next((s for s in (self.store.get_run(run_id) or {}).get("stage_progress", []) if s["stage"] == stage), {})
                 tot = int(cur_row.get("total") or default_total)
                 self.store.upsert_stage(
-                    run_id, stage, status="done", completed=tot, total=tot, artifact_path=art_path, message="Completed",
+                    run_id, stage, status="done", completed=tot, total=tot,
+                    score_pct=done_metrics.get("score_pct"),
+                    clear_score=(self._stage_executor is None),
+                    tps=done_metrics.get("tps"),
+                    wall_s=done_metrics.get("wall_s"),
+                    prompt_tokens=int(done_metrics.get("prompt_tokens") or 0),
+                    completion_tokens=int(done_metrics.get("completion_tokens") or 0),
+                    reasoning_tokens=int(done_metrics.get("reasoning_tokens") or 0),
+                    artifact_path=art_path, message="Completed",
                 )
-                self._broadcast("stage_done", {"stage": stage, "status": "done", "artifact": Path(art_path).name, "completed": tot, "total": tot}, run_id=run_id, stage=stage)
+                self._broadcast(
+                    "stage_done",
+                    {"stage": stage, "status": "done", "artifact": Path(art_path).name, "completed": tot, "total": tot, **done_metrics},
+                    run_id=run_id, stage=stage,
+                )
 
             if cancel_ev.is_set():
                 final_status = "cancelled"
@@ -1637,7 +1966,12 @@ class Orchestrator:
                     continue
                 vp = Path(v)
                 try:
-                    vres = (vp if vp.is_absolute() else (fallback_file.parent / vp)).resolve()
+                    if vp.is_absolute():
+                        vres = vp.resolve()
+                    else:
+                        cand1 = (fallback_file.parent / vp).resolve()
+                        cand2 = (REPO_ROOT / vp).resolve()
+                        vres = cand1 if cand1.is_file() else (cand2 if cand2.is_file() else cand1)
                 except OSError:
                     continue
                 if any(vres == r or r in vres.parents for r in roots):
@@ -1804,10 +2138,14 @@ def build_leaderboard(store: DashboardStore) -> list[dict[str, Any]]:
                         "accuracy_pct": p.get("accuracy_pct"),
                         "dsml_leaks": p.get("dsml_leaks"),
                         "n": p.get("n"),
+                        "wall_s": p.get("wall_s"),
+                        "total_tokens": p.get("total_tokens"),
+                        "tps": p.get("tps"),
                     }
                     for pid, p in pillars.items()
                     if isinstance(p, dict)
                 },
+                "telemetry": sc_sum.get("telemetry") or {},
                 "dsml_leaks": sc_sum.get("dsml_leaks"),
                 "solo_off_median_tps": speed.get("c1_off_median_tps"),
                 "max_slo_concurrency": speed.get("max_slo_concurrency"),

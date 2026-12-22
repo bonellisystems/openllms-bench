@@ -238,6 +238,7 @@ class TestStep1SvgQuantMacAndAgents(unittest.TestCase):
             # 4) run() rejects nop row carrying verifier_error
             bad_row = {"id": "demo", "status": "error", "reward": 0.0, "seconds": 0.1, "verifier_error": "CalledProcessError"}
             with (
+                mock.patch.object(mac_terminal, "check_docker_daemon", return_value=(True, "29.5.3")),
                 mock.patch.object(mac_terminal, "build", return_value="img"),
                 mock.patch.object(mac_terminal, "trial", return_value=bad_row),
             ):

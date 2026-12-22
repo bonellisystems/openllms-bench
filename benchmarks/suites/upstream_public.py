@@ -35,6 +35,7 @@ from .runtime import (
     judge_answer,
     judge_rubric_criteria,
     math_answers_match,
+    row_telemetry,
     run_isolated_python,
     run_parallel,
     summarize_rows,
@@ -72,15 +73,35 @@ _MLCR_JUDGE_SYSTEM = (
 )
 
 
-def _emit(cb: Callable[[dict[str, Any]], None] | None, stage: str, done: int, total: int, passed: int, errors: int, leaks: int) -> None:
+def _emit(
+    cb: Callable[[dict[str, Any]], None] | None,
+    stage: str,
+    done: int,
+    total: int,
+    passed: int,
+    errors: int,
+    leaks: int,
+    *,
+    wall_s: float = 0.0,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    reasoning_tokens: int = 0,
+) -> None:
     if cb is None:
         return
-    cb({
+    ev: dict[str, Any] = {
         "stage": stage, "status": "running", "pillar": stage,
         "completed": done, "total": total,
         "score_pct": round(100.0 * passed / done, 2) if done else None,
         "errors": errors, "leaks": leaks,
-    })
+        "wall_s": round(max(0.0, wall_s), 2),
+        "prompt_tokens": int(prompt_tokens),
+        "completion_tokens": int(completion_tokens),
+        "reasoning_tokens": int(reasoning_tokens),
+    }
+    if wall_s > 0 and completion_tokens > 0:
+        ev["tps"] = round(completion_tokens / wall_s, 1)
+    cb(ev)
 
 
 def sniff_image_mime(data: bytes) -> str:
@@ -177,35 +198,39 @@ def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
         if not isinstance(it, dict) or not str(it.get("problem") or "").strip() or it.get("answer") is None:
             raise RuntimeError(f"MATH-500 row {it.get('unique_id', idx_v) if isinstance(it, dict) else idx_v} missing problem/answer")
     t0 = time.perf_counter()
-    passed = errors = leaks = 0
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
         try:
             prompt = f"Solve the following math problem. Put your final answer inside \\boxed{{...}}.\n\n{it['problem']}"
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": str(it.get("unique_id") or idx), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": str(it.get("unique_id") or idx), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
             ok = _eval_math_500_row(it, rep["content"])
             raw_tgt = it.get("answer")
             return {
                 "id": str(it.get("unique_id") or idx),
                 "status": "pass" if ok else "wrong",
                 "finish_reason": rep.get("finish_reason"),
-                "completion_tokens": rep["completion_tokens"],
-                "leaks": rep["leaks"],
+                **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item),
                 "pred": extract_boxed(rep["content"])[:80],
                 "target": ("" if raw_tgt is None else str(raw_tgt))[:80],
             }
         except Exception as exc:
-            return {"id": str(it.get("unique_id") or idx), "status": "error", "error": _row_err_msg(exc)}
+            return {"id": str(it.get("unique_id") or idx), "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal passed, errors, leaks
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         passed += int(row.get("status") == "pass")
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
-        _emit(on_progress, "math_500", done, total, passed, errors, leaks)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(on_progress, "math_500", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("math_500", rows, time.perf_counter() - t0, meta=meta, expected_n=cap)
@@ -256,10 +281,12 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
             items.append(r)
 
     t0 = time.perf_counter()
-    passed = errors = leaks = 0
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         lang = it["_lang"]
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
         try:
             prompt = (
                 f"{it['question']}\n"
@@ -269,20 +296,23 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
             pick = extract_mcq(rep["content"], "ABCD")
             raw_ans = it.get("answer")
             ok = pick == ("" if raw_ans is None else str(raw_ans)).strip().upper()
-            return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+            return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
         except Exception as exc:
-            return {"id": f"{lang}/{idx}", "lang": lang, "status": "error", "error": _row_err_msg(exc)}
+            return {"id": f"{lang}/{idx}", "lang": lang, "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal passed, errors, leaks
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         passed += int(row.get("status") == "pass")
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
-        _emit(on_progress, "global_mmlu_lite", done, total, passed, errors, leaks)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(on_progress, "global_mmlu_lite", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
     expected_n = per_lang * len(GLOBAL_MMLU_LANGS)
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
@@ -379,10 +409,12 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
     with csv_path.open(encoding="utf-8-sig", newline="") as fh:
         items = list(csv.DictReader(fh))[:cap]
     t0 = time.perf_counter()
-    passed = errors = leaks = 0
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         qid = str(it.get("question_id") or idx)
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
         try:
             docs = _assemble_aa_lcr_docs(it, by_set_name, by_name)
             q = "" if it.get("question") is None else str(it.get("question"))
@@ -391,22 +423,25 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024), timeout_s=max(300.0, client.timeout_s))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": qid, "status": trunc_err[0], "reason": trunc_err[1], "doc_chars": len(docs), "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": qid, "status": trunc_err[0], "reason": trunc_err[1], "doc_chars": len(docs), "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
             pred = rep["content"].strip()
             if judge_client is not None:
                 ok = judge_answer(q, target, pred, judge_client, system_prompt=_AA_LCR_JUDGE_SYSTEM)
             else:
                 ok = _strict_answer_match(pred, target)
-            return {"id": qid, "status": "pass" if ok else "wrong", "doc_chars": len(docs), "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+            return {"id": qid, "status": "pass" if ok else "wrong", "doc_chars": len(docs), "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
         except Exception as exc:
-            return {"id": qid, "status": "error", "error": _row_err_msg(exc)}
+            return {"id": qid, "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal passed, errors, leaks
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         passed += int(row.get("status") == "pass")
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
-        _emit(on_progress, "aa_lcr", done, total, passed, errors, leaks)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(on_progress, "aa_lcr", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
     # Keep 100K long-context requests serialized so single >64K big slots are never contended.
     rows = run_parallel(items, _work, concurrency=1, on_item_done=_done)
@@ -434,31 +469,36 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
     raw = pq.read_table(path).to_pylist()
     items = [r for r in raw if not r.get("image")][:cap]
     t0 = time.perf_counter()
-    passed = errors = leaks = 0
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         q = "" if it.get("question") is None else str(it.get("question"))
         target = "" if it.get("answer") is None else str(it.get("answer"))
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
         try:
             rep = client.chat([{"role": "user", "content": q + "\n\nGive your concise final answer."}], max_tokens=client.effective_max_tokens(1024))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": str(it.get("id") or idx), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": str(it.get("id") or idx), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
             pred = extract_boxed(rep["content"]) if "\\boxed" in rep["content"] else rep["content"].strip()
             if judge_client is not None:
                 ok = judge_answer(q, target, pred, judge_client)
             else:
                 ok = _strict_answer_match(pred, target)
-            return {"id": str(it.get("id") or idx), "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+            return {"id": str(it.get("id") or idx), "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
         except Exception as exc:
-            return {"id": str(it.get("id") or idx), "status": "error", "error": _row_err_msg(exc)}
+            return {"id": str(it.get("id") or idx), "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal passed, errors, leaks
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         passed += int(row.get("status") == "pass")
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
-        _emit(on_progress, "hle_diamond", done, total, passed, errors, leaks)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(on_progress, "hle_diamond", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows(
@@ -493,10 +533,12 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
         if not parse_mmmu_options(it.get("options")):
             raise RuntimeError(f"MMMU-Pro row {rid} options failed to parse")
     t0 = time.perf_counter()
-    passed = errors = leaks = 0
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         rid = str(it.get("id") or idx)
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
         try:
             images: list[bytes] = []
             for k in range(1, 8):
@@ -516,20 +558,23 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
             rep = client.chat(msgs, max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": rid, "images": len(images), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": rid, "images": len(images), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
             pick = extract_mcq(rep["content"], letters)
             raw_ans = it.get("answer")
             ok = pick == ("" if raw_ans is None else str(raw_ans)).strip().upper()
-            return {"id": rid, "images": len(images), "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+            return {"id": rid, "images": len(images), "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
         except Exception as exc:
-            return {"id": rid, "status": "error", "error": _row_err_msg(exc)}
+            return {"id": rid, "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal passed, errors, leaks
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         passed += int(row.get("status") == "pass")
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
-        _emit(on_progress, "mmmu_pro", done, total, passed, errors, leaks)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(on_progress, "mmmu_pro", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
     # Local vision servers typically admit one full-size image request at a time.
     eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
@@ -621,10 +666,12 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
         if not has_img:
             raise RuntimeError(f"VIALS row {rid} contained zero images")
     t0 = time.perf_counter()
-    passed = errors = leaks = 0
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         rid = str(it.get("id") or idx)
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
         try:
             images: list[bytes] = []
             raw_imgs = it.get("images")
@@ -645,7 +692,7 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
             rep = client.chat(msgs, max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": rid, "images": len(images), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": rid, "images": len(images), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
             pred = rep["content"].strip()
             row_used_judge = False
             # Authoritative numeric bounds ALWAYS take precedence over LLM judge.
@@ -656,16 +703,19 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
                 ok = judge_answer(q, target, pred, judge_client)
             else:
                 ok = _vials_answer_matches(pred, target, it.get("metadata"))
-            return {"id": rid, "images": len(images), "used_judge": row_used_judge, "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+            return {"id": rid, "images": len(images), "used_judge": row_used_judge, "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
         except Exception as exc:
-            return {"id": rid, "status": "error", "error": _row_err_msg(exc)}
+            return {"id": rid, "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal passed, errors, leaks
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         passed += int(row.get("status") == "pass")
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
-        _emit(on_progress, "vials_vision", done, total, passed, errors, leaks)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(on_progress, "vials_vision", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
     eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
     rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
@@ -805,14 +855,16 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
         if not isinstance(it.get("target"), list) or not it["target"]:
             raise RuntimeError(f"LiveCodeBench row {it.get('id')!r} missing test cases")
     t0 = time.perf_counter()
-    passed = errors = leaks = 0
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(_idx: int, it: dict[str, Any]) -> dict[str, Any]:
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
         try:
             rep = client.chat([{"role": "user", "content": it["prompt"]}], max_tokens=client.effective_max_tokens(2048))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": it["id"], "difficulty": it["area"], "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": it["id"], "difficulty": it["area"], "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
             g = grade_livecode_local(rep["content"], it["target"])
             status = "error" if g["status"] == "dataset_error" else g["status"]
             row: dict[str, Any] = {
@@ -822,21 +874,23 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
                 "finish_reason": rep.get("finish_reason"),
                 "cases_passed": g["cases_passed"],
                 "cases_total": g["cases_total"],
-                "completion_tokens": rep["completion_tokens"],
-                "leaks": rep["leaks"],
+                **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item),
             }
             if status in ("compile_error", "runtime_error"):
                 row["pred_preview"] = str(rep.get("content") or "")[:200]
             return row
         except Exception as exc:
-            return {"id": it["id"], "difficulty": it["area"], "status": "error", "error": _row_err_msg(exc)}
+            return {"id": it["id"], "difficulty": it["area"], "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal passed, errors, leaks
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         passed += int(row.get("status") == "pass")
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
-        _emit(on_progress, "livecode_local", done, total, passed, errors, leaks)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(on_progress, "livecode_local", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
     by_diff_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -896,10 +950,12 @@ def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir
 
     t0 = time.perf_counter()
     done_sum = 0.0
-    errors = leaks = 0
+    errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         pid = str(it.get("prompt_id") or idx)
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
         try:
             msgs = [
                 {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
@@ -912,7 +968,7 @@ def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir
                 return {
                     "id": pid, "status": trunc_err[0], "reason": trunc_err[1],
                     "rubric_score": 0.0, "criteria_total": len(it["rubrics"]), "criteria_met": 0,
-                    "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"],
+                    "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item),
                 }
             met_flags = judge_rubric_criteria(msgs, rep["content"], it["rubrics"], judge_client)
             r_score = score_healthbench_rubrics(it["rubrics"], met_flags)
@@ -923,25 +979,33 @@ def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir
                 "criteria_total": len(it["rubrics"]),
                 "criteria_met": sum(1 for m in met_flags if m),
                 "finish_reason": rep.get("finish_reason"),
-                "completion_tokens": rep["completion_tokens"],
-                "leaks": rep["leaks"],
+                **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item),
             }
         except Exception as exc:
-            return {"id": pid, "status": "error", "error": _row_err_msg(exc)}
+            return {"id": pid, "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal done_sum, errors, leaks
+        nonlocal done_sum, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         if isinstance(row.get("rubric_score"), (int, float)):
             done_sum += float(row["rubric_score"])
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
         if on_progress is not None:
-            on_progress({
+            w_s = time.perf_counter() - t0
+            ev: dict[str, Any] = {
                 "stage": "healthbench", "status": "running", "pillar": "healthbench",
                 "completed": done, "total": total,
                 "score_pct": round(100.0 * done_sum / done, 2) if done else None,
                 "errors": errors, "leaks": leaks,
-            })
+                "wall_s": round(max(0.0, w_s), 2),
+                "prompt_tokens": in_tok_sum, "completion_tokens": out_tok_sum, "reasoning_tokens": reas_tok_sum,
+            }
+            if w_s > 0 and out_tok_sum > 0:
+                ev["tps"] = round(out_tok_sum / w_s, 1)
+            on_progress(ev)
 
     rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 8), on_item_done=_done)
     return summarize_rows(
@@ -1009,12 +1073,14 @@ def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
     picked.sort(key=lambda r: (str(r.get("case_uuid") or ""), str(r.get("prompt_id") or "")))
 
     t0 = time.perf_counter()
-    passed = errors = leaks = 0
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         cid = str(it.get("case_uuid") or "")
         pid = f"{cid[:8]}/{it.get('prompt_id') or idx}"
         diff = str(it.get("difficulty") or "unknown")
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
         try:
             record = case_texts[cid]
             q = "" if it.get("question") is None else str(it.get("question"))
@@ -1027,7 +1093,7 @@ def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1536), timeout_s=max(300.0, client.timeout_s))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": pid, "difficulty": diff, "doc_chars": len(record), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": pid, "difficulty": diff, "doc_chars": len(record), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
             ok = judge_answer(q, target, rep["content"].strip(), judge_client, system_prompt=_MLCR_JUDGE_SYSTEM)
             return {
                 "id": pid,
@@ -1035,18 +1101,20 @@ def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
                 "doc_chars": len(record),
                 "status": "pass" if ok else "wrong",
                 "finish_reason": rep.get("finish_reason"),
-                "completion_tokens": rep["completion_tokens"],
-                "leaks": rep["leaks"],
+                **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item),
             }
         except Exception as exc:
-            return {"id": pid, "difficulty": diff, "status": "error", "error": _row_err_msg(exc)}
+            return {"id": pid, "difficulty": diff, "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal passed, errors, leaks
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         passed += int(row.get("status") == "pass")
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
-        _emit(on_progress, "mlcr_aa", done, total, passed, errors, leaks)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(on_progress, "mlcr_aa", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
     # Serialize on local single-big-slot servers; allow modest concurrency on cloud APIs.
     eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)

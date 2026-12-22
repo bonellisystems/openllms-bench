@@ -255,7 +255,8 @@ class TestCloudFrontierCompat(unittest.TestCase):
             },
         }
         rig = {"id": "spark-4x", "base_url": "http://127.0.0.1:8888/v1", "api_key_env": ""}
-        cmd, _ = dorch.build_stage_command("aa_lcr", run_rec, rig, Path("/tmp/run"), Path("/tmp/p.jsonl"))
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test-dummy"}, clear=False):
+            cmd, _ = dorch.build_stage_command("aa_lcr", run_rec, rig, Path("/tmp/run"), Path("/tmp/p.jsonl"))
         self.assertIn("--judge-model", cmd)
         self.assertEqual(cmd[cmd.index("--judge-model") + 1], "claude-haiku-5-5")
         self.assertIn("--judge-provider", cmd)
@@ -587,12 +588,13 @@ class TestCloudFrontierCompat(unittest.TestCase):
             store = dstate.DashboardStore(tmp / "state.db")
             orch = dorch.Orchestrator(reg, store, runs_root=tmp / "runs")
             try:
-                _, _, opts, _, _, _ = orch._validate_run_spec({
-                    "rig_id": "anthropic-api",
-                    "model": "claude-haiku-5-5",
-                    "stages": ["omniscience_all"],
-                    "options": {"judge_model": "claude-haiku-5-5", "judge_provider": "anthropic", "judge_api_key_env": "ANTHROPIC_API_KEY"},
-                })
+                with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test-dummy"}, clear=False):
+                    _, _, opts, _, _, _ = orch._validate_run_spec({
+                        "rig_id": "anthropic-api",
+                        "model": "claude-haiku-5-5",
+                        "stages": ["omniscience_all"],
+                        "options": {"judge_model": "claude-haiku-5-5", "judge_provider": "anthropic", "judge_api_key_env": "ANTHROPIC_API_KEY"},
+                    })
                 self.assertEqual(opts["judge_model"], "claude-haiku-4-5-20251001")
             finally:
                 orch.shutdown()

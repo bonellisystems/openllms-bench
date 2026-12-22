@@ -1,6 +1,7 @@
 """Interactive 3D Voxel World Showcase with real Three.js import & Node JS syntax checks."""
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import GAMBIT_CATALOG
-from .runtime import OpenAICompatClient, extract_html_document, run_parallel, summarize_rows
+from .runtime import OpenAICompatClient, extract_html_document, redact_secrets, row_telemetry, run_parallel, summarize_rows
 
 _VOXEL_SUFFIX = (
     " Return a complete, self-contained single-file HTML document using Three.js WebGL "
@@ -68,6 +69,13 @@ def _extract_script_type(attrs: str) -> str:
     return (m.group(1) or m.group(2) or m.group(3) or "").strip().lower().split(";", 1)[0].strip()
 
 
+_NODE_CLASSIC_SCRIPT_CHECK = (
+    "const fs = require('fs'), vm = require('vm');"
+    "const src = fs.readFileSync(process.argv[1], 'utf8');"
+    "new vm.Script(src, { filename: process.argv[1] });"
+)
+
+
 def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str, bool]:
     """Return (ok, reason, is_infra_error)."""
     node_bin = shutil.which("node")
@@ -80,12 +88,14 @@ def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str, bool]:
         checked += 1
         stype = _extract_script_type(attrs)
         suffix = ".mjs" if stype == "module" else ".js"
-        with tempfile.NamedTemporaryFile("w", suffix=suffix, encoding="utf-8", delete=False) as tf:
-            tf.write(body)
-            tmp_path = Path(tf.name)
+        fd, tmp_name = tempfile.mkstemp(suffix=suffix)
+        tmp_path = Path(tmp_name)
         try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                tf.write(body)
+            cmd = [node_bin, "--check", str(tmp_path)] if stype == "module" else [node_bin, "-e", _NODE_CLASSIC_SCRIPT_CHECK, str(tmp_path)]
             proc = subprocess.run(
-                [node_bin, "--check", str(tmp_path)],
+                cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -94,13 +104,21 @@ def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str, bool]:
                 check=False,
             )
             if proc.returncode != 0:
-                msg = (proc.stderr or proc.stdout or "syntax error").strip().splitlines()
-                first = (msg[0] if msg else "error").replace(str(tmp_path), f"<script#{idx}>")
-                return False, f"js_syntax_error script#{idx}: {first[:160]}", False
+                err_txt = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+                if proc.returncode == 1 and re.search(r"\bSyntaxError\b", err_txt):
+                    msg = (proc.stderr or proc.stdout or "syntax error").strip().splitlines()
+                    first = (msg[0] if msg else "error").replace(str(tmp_path), f"<script#{idx}>")
+                    return False, f"js_syntax_error script#{idx}: {first[:160]}", False
+                return False, f"node_runtime_error script#{idx}", True
         except subprocess.TimeoutExpired:
             return False, f"js_syntax_timeout script#{idx}", True
+        except OSError:
+            return False, f"node_runtime_error script#{idx}", True
         finally:
-            tmp_path.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     if checked == 0:
         return False, "empty_inline_script", False
     return True, "", False
@@ -147,14 +165,34 @@ def _check_voxel_world_detailed(text: str) -> tuple[bool, str, bool]:
     return _check_js_syntax(inline_scripts)
 
 
-def _emit(cb: Callable[[dict[str, Any]], None] | None, stage: str, done: int, total: int, passed: int, errors: int, leaks: int) -> None:
+def _emit(
+    cb: Callable[[dict[str, Any]], None] | None,
+    stage: str,
+    done: int,
+    total: int,
+    passed: int,
+    errors: int,
+    leaks: int,
+    *,
+    wall_s: float = 0.0,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    reasoning_tokens: int = 0,
+) -> None:
     if cb is not None:
-        cb({
+        ev: dict[str, Any] = {
             "stage": stage, "status": "running", "pillar": stage,
             "completed": done, "total": total,
             "score_pct": round(100.0 * passed / done, 2) if done else None,
             "errors": errors, "leaks": leaks,
-        })
+            "wall_s": round(max(0.0, wall_s), 2),
+            "prompt_tokens": int(prompt_tokens),
+            "completion_tokens": int(completion_tokens),
+            "reasoning_tokens": int(reasoning_tokens),
+        }
+        if wall_s > 0 and completion_tokens > 0:
+            ev["tps"] = round(completion_tokens / wall_s, 1)
+        cb(ev)
 
 
 def run_voxel_worlds_re(
@@ -174,9 +212,12 @@ def run_voxel_worlds_re(
     else:
         stage_vis_dir = None
     t0 = time.perf_counter()
-    passed = errors = leaks = 0
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(_idx: int, t: dict[str, Any]) -> dict[str, Any]:
+        t_item = time.perf_counter()
+        rep: dict[str, Any] = {}
+        out_html = (stage_vis_dir / f"{t['id']}.html") if stage_vis_dir is not None else None
         try:
             rep = client.chat(
                 [{"role": "user", "content": t["prompt"]}],
@@ -184,6 +225,11 @@ def run_voxel_worlds_re(
             )
             fin = rep.get("finish_reason")
             if fin == "content_filter":
+                if out_html is not None:
+                    try:
+                        out_html.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 return {
                     "id": t["id"],
                     "title": t["title"],
@@ -191,8 +237,7 @@ def run_voxel_worlds_re(
                     "status": "refused",
                     "reason": "content_filter",
                     "finish_reason": fin,
-                    "completion_tokens": rep["completion_tokens"],
-                    "leaks": rep["leaks"],
+                    **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item),
                 }
             html_doc = extract_html_document(rep["content"])
             ok, reason, is_infra = _check_voxel_world_detailed(html_doc)
@@ -206,25 +251,52 @@ def run_voxel_worlds_re(
                 "theme": t["theme"],
                 "status": st,
                 "finish_reason": fin,
-                "completion_tokens": rep["completion_tokens"],
-                "leaks": rep["leaks"],
+                **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item),
             }
             if not ok and reason:
                 row["reason"] = reason
-            if stage_vis_dir is not None and "<html" in html_doc.casefold():
-                stage_vis_dir.mkdir(parents=True, exist_ok=True)
-                (stage_vis_dir / f"{t['id']}.html").write_text(html_doc, encoding="utf-8")
-                row["artifact"] = f"voxel_worlds_re/{t['id']}.html"
+            if out_html is not None:
+                if ok:
+                    stage_vis_dir.mkdir(parents=True, exist_ok=True)  # type: ignore[union-attr]
+                    tmp_p = stage_vis_dir / f".{t['id']}.{time.time_ns()}.tmp"  # type: ignore[operator]
+                    try:
+                        tmp_p.write_bytes(html_doc.encode("utf-8"))
+                        tmp_p.replace(out_html)
+                        row["artifact"] = f"voxel_worlds_re/{t['id']}.html"
+                    finally:
+                        try:
+                            tmp_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                else:
+                    try:
+                        out_html.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             return row
         except Exception as exc:
-            return {"id": t["id"], "title": t["title"], "theme": t["theme"], "status": "error", "error": str(exc)[:200]}
+            if out_html is not None:
+                try:
+                    out_html.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return {
+                "id": t["id"], "title": t["title"], "theme": t["theme"], "status": "error", "error": redact_secrets(str(exc))[:200],
+                **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item),
+            }
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
-        nonlocal passed, errors, leaks
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
         passed += int(row.get("status") == "pass")
         errors += int(row.get("status") == "error")
         leaks += int(row.get("leaks") or 0)
-        _emit(on_progress, "voxel_worlds_re", done, total, passed, errors, leaks)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(
+            on_progress, "voxel_worlds_re", done, total, passed, errors, leaks,
+            wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum,
+        )
 
     rows = run_parallel(selected, _work, concurrency=concurrency, on_item_done=_done)
     return summarize_rows("voxel_worlds_re", rows, time.perf_counter() - t0, meta=meta, expected_n=len(selected))

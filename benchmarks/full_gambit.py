@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified zero-Docker Full Gambit runner covering 8 verified upstream & visual coding suites.
+"""Unified Full Gambit runner covering upstream public, Docker workspace, and clean-room Open-RE suites.
 
 Usage:
   python benchmarks/full_gambit.py --list
@@ -13,6 +13,7 @@ import contextlib
 import json
 import math
 import os
+import signal
 import sys
 import tempfile
 from pathlib import Path
@@ -27,7 +28,14 @@ if str(_BENCH_DIR) not in sys.path:
 
 from benchmarks.cli_provider_bridge import BridgeHandle
 from benchmarks.progress_bus import ProgressEmitter
-from benchmarks.provider_router import redact_secrets, resolve_openai_compat_target
+from benchmarks.provider_router import (
+    PROVIDERS,
+    default_auth_mode_for,
+    is_cli_provider,
+    redact_secrets,
+    resolve_api_key,
+    resolve_openai_compat_target,
+)
 from benchmarks.suites import GAMBIT_CATALOG, get_self_checks, get_stage_runner, list_stages
 from benchmarks.suites.runtime import OpenAICompatClient
 
@@ -47,7 +55,14 @@ def run_self_checks() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="OpenLLMs Full Gambit Zero-Docker Benchmark Runner")
+    if os.name != "nt":
+        def _sigterm_exit(_signum, _frame):  # type: ignore[no-untyped-def]
+            raise SystemExit(143)
+        try:
+            signal.signal(signal.SIGTERM, _sigterm_exit)
+        except (ValueError, OSError):
+            pass
+    ap = argparse.ArgumentParser(description="OpenLLMs Full Gambit Benchmark Runner")
     ap.add_argument("--list", action="store_true", help="List all Full Gambit benchmark stages and provenance")
     ap.add_argument("--check", action="store_true", help="Run positive oracle + negative control self-checks")
     ap.add_argument("--suite", default="", help="Single stage ID or comma-separated stage IDs")
@@ -116,6 +131,44 @@ def main() -> int:
         ap.error("--judge-model is required when --judge-provider is provided")
     if args.judge_api_key_env and not os.environ.get(args.judge_api_key_env, "").strip():
         ap.error(f"--judge-api-key-env {args.judge_api_key_env!r} is not set in environment")
+    if args.judge_model and args.judge_model.strip().lower() == args.model.strip().lower():
+        ap.error("Judge model cannot match candidate model (self-judging is forbidden)")
+    if args.judge_model:
+        j_pref_prov = args.judge_provider.strip() or ("openai-compat" if args.judge_url.strip() else "local")
+        if j_pref_prov not in PROVIDERS:
+            ap.error(f"Unsupported --judge-provider {j_pref_prov!r}")
+        if not is_cli_provider(j_pref_prov):
+            j_pref_auth = "none" if (j_pref_prov in ("local", "openai-compat") and not args.judge_api_key_env) else default_auth_mode_for(j_pref_prov)
+            try:
+                resolve_api_key(j_pref_prov, api_key_env=args.judge_api_key_env, auth_mode=j_pref_auth)
+            except (ValueError, RuntimeError) as exc:
+                ap.error(f"Judge credentials preflight failed for --judge-provider {j_pref_prov!r}: {redact_secrets(str(exc))}")
+    if is_cli_provider(args.provider):
+        bad_vis = [s for s in stage_ids if GAMBIT_CATALOG[s].get("modality") == "vision"]
+        if bad_vis:
+            ap.error(f"Vision suite(s) {bad_vis} are not supported on CLI provider {args.provider!r}")
+        bad_tools = [s for s in stage_ids if GAMBIT_CATALOG[s].get("requires_tools")]
+        if bad_tools:
+            ap.error(f"Tool-calling suite(s) {bad_tools} are not supported on CLI provider {args.provider!r}")
+    req_judge = [s for s in stage_ids if GAMBIT_CATALOG[s].get("requires_judge")]
+    judge_ok = bool(
+        args.judge_model.strip()
+        and (
+            args.judge_url.strip()
+            or args.judge_provider.strip().lower() not in ("", "local", "openai-compat")
+        )
+    )
+    if req_judge and not judge_ok:
+        ap.error(f"Suite(s) {req_judge} require --judge-model and either --judge-url or a cloud --judge-provider")
+    req_hf = [s for s in stage_ids if GAMBIT_CATALOG[s].get("requires_hf_token")]
+    if req_hf and not (os.environ.get("HF_TOKEN", "").strip() or os.environ.get("HUGGING_FACE_HUB_TOKEN", "").strip()):
+        ap.error(f"Gated suite(s) {req_hf} require HF_TOKEN (or HUGGING_FACE_HUB_TOKEN) in environment")
+    req_docker = [s for s in stage_ids if GAMBIT_CATALOG[s].get("requires_docker")]
+    if req_docker:
+        from benchmarks.mac_enterprise import check_docker_daemon
+        d_ok, d_info = check_docker_daemon()
+        if not d_ok:
+            ap.error(f"Docker suite(s) {req_docker} require Docker Desktop to be running: {d_info}")
 
     tgt = resolve_openai_compat_target(
         args.provider,
@@ -128,6 +181,14 @@ def main() -> int:
     emitter = ProgressEmitter(args.progress_file)
     cache_dir = Path(args.cache_dir)
 
+    eff_timeout = int(args.timeout)
+    if (args.effort or "").lower() not in ("", "default", "off", "none"):
+        eff_timeout = max(eff_timeout, 900)
+    if any(s in stage_ids for s in ("aa_lcr", "mlcr_aa", "gdpval_docker", "aa_briefcase_lite", "atlas_finance_docker")):
+        eff_timeout = max(eff_timeout, 600)
+    if any(s in stage_ids for s in ("voxel_worlds_re", "code2video_re", "vials_vision", "mmmu_pro", "healthbench", "livecode_local")):
+        eff_timeout = max(eff_timeout, 480)
+
     any_failed = False
     with contextlib.ExitStack() as stack:
         eff_concurrency = max(1, int(args.concurrency or 1))
@@ -139,7 +200,7 @@ def main() -> int:
                 tgt["bridge_mode"],
                 default_model=args.model,
                 max_concurrency=bridge_max_c,
-                timeout_s=args.timeout,
+                timeout_s=eff_timeout,
                 cli_path=args.cli_path,
                 api_key_env=args.api_key_env,
                 auth_mode=args.auth_mode or "api_key",
@@ -180,19 +241,13 @@ def main() -> int:
                     args.judge_model,
                     api_key=j_key,
                     provider=j_prov,
+                    effort="default",
                     timeout_s=120.0,
                     max_tokens=2048,
                     no_template_kwargs=not j_tgt["send_template_kwargs"],
                 )
             )
 
-        eff_timeout = int(args.timeout)
-        if (args.effort or "").lower() not in ("", "default", "off", "none"):
-            eff_timeout = max(eff_timeout, 900)
-        if any(s in stage_ids for s in ("aa_lcr", "mlcr_aa")):
-            eff_timeout = max(eff_timeout, 600)
-        if any(s in stage_ids for s in ("voxel_worlds_re", "vials_vision", "mmmu_pro", "healthbench", "livecode_local")):
-            eff_timeout = max(eff_timeout, 480)
         client = stack.enter_context(
             OpenAICompatClient(
                 base_url,
@@ -225,6 +280,10 @@ def main() -> int:
                     total=int(ev.get("total") or total_hint),
                     score_pct=ev.get("score_pct"),
                     tps=ev.get("tps"),
+                    wall_s=ev.get("wall_s"),
+                    prompt_tokens=int(ev.get("prompt_tokens") or 0),
+                    completion_tokens=int(ev.get("completion_tokens") or 0),
+                    reasoning_tokens=int(ev.get("reasoning_tokens") or 0),
                     leaks=int(ev.get("leaks") or 0),
                     errors=int(ev.get("errors") or 0),
                 )
@@ -275,6 +334,10 @@ def main() -> int:
                     total=s["n"],
                     score_pct=s["score_pct"],
                     tps=s["tps"],
+                    wall_s=s.get("wall_s"),
+                    prompt_tokens=int(s.get("prompt_tokens") or 0),
+                    completion_tokens=int(s.get("completion_tokens") or 0),
+                    reasoning_tokens=int(s.get("reasoning_tokens") or 0),
                     leaks=s["leaks"],
                     errors=s["errors"],
                     message=f"{s['passed']}/{s['n']} ({s['score_pct']}%)" if ok_suite else f"invalid ({s['errors']} errors)",
