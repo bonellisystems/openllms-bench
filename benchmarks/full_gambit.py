@@ -187,9 +187,11 @@ def main() -> int:
             )
 
         eff_timeout = int(args.timeout)
+        if (args.effort or "").lower() not in ("", "default", "off", "none"):
+            eff_timeout = max(eff_timeout, 900)
         if any(s in stage_ids for s in ("aa_lcr", "mlcr_aa")):
             eff_timeout = max(eff_timeout, 600)
-        if any(s in stage_ids for s in ("voxel_worlds_re", "vials_vision", "mmmu_pro", "healthbench")):
+        if any(s in stage_ids for s in ("voxel_worlds_re", "vials_vision", "mmmu_pro", "healthbench", "livecode_local")):
             eff_timeout = max(eff_timeout, 480)
         client = stack.enter_context(
             OpenAICompatClient(

@@ -688,7 +688,7 @@ def _norm_stdout(s: str) -> str:
     return "\n".join(lines)
 
 
-def grade_livecode_local(code: str, cases: list[dict[str, str]], *, timeout_s: float = 4.0, total_timeout_s: float = 30.0) -> dict[str, Any]:
+def grade_livecode_local(code: str, cases: list[dict[str, str]], *, timeout_s: float = 4.0, total_timeout_s: float = 60.0) -> dict[str, Any]:
     """Grade stdin/stdout LiveCodeBench cases via scrubbed-env Python subprocess (fresh cwd per case, zero Docker)."""
     if not isinstance(cases, list) or len(cases) == 0:
         return {"status": "dataset_error", "cases_passed": 0, "cases_total": 0}
@@ -704,16 +704,25 @@ def grade_livecode_local(code: str, cases: list[dict[str, str]], *, timeout_s: f
         rem = deadline - time.monotonic()
         if rem <= 0:
             return {"status": "case_timeout", "cases_passed": i, "cases_total": len(cases)}
+        exp_out = str(case["output"])
+        # Legitimate AtCoder/LCB outputs can reach ~3.5 MB (e.g. abc388_d, abc392_c); scale stdout cap safely per case.
+        case_out_cap = min(16 * 1024 * 1024, max(131_072, len(exp_out.encode("utf-8")) * 2 + 65_536))
         # Fresh disposable temp directory per test case prevents cross-case filesystem leakage.
         with tempfile.TemporaryDirectory(prefix="openllms-lcb-") as td:
-            res = run_isolated_python(program, stdin=str(case["input"]), cwd=Path(td), timeout_s=min(timeout_s, rem))
+            res = run_isolated_python(
+                program,
+                stdin=str(case["input"]),
+                cwd=Path(td),
+                timeout_s=min(timeout_s, rem),
+                stdout_limit_bytes=case_out_cap,
+            )
         if res["status"] == "timeout":
             return {"status": "case_timeout", "cases_passed": i, "cases_total": len(cases)}
         if res["status"] == "output_limit_exceeded":
             return {"status": "output_limit_exceeded", "cases_passed": i, "cases_total": len(cases)}
         if not res["ok"]:
             return {"status": "runtime_error", "cases_passed": i, "cases_total": len(cases)}
-        if _norm_stdout(res["stdout"]) != _norm_stdout(str(case["output"])):
+        if _norm_stdout(res["stdout"]) != _norm_stdout(exp_out):
             return {"status": "wrong", "cases_passed": i, "cases_total": len(cases)}
     return {"status": "pass", "cases_passed": len(cases), "cases_total": len(cases)}
 

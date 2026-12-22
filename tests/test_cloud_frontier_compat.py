@@ -571,6 +571,12 @@ class TestCloudFrontierCompat(unittest.TestCase):
         evil_doctype = '<!DOCTYPE svg [<!ENTITY xxe "boom">]><svg xmlns="http://www.w3.org/2000/svg"><circle cx="10" cy="10" r="5"/></svg>'
         self.assertEqual(qp.svg_status(evil_doctype), "invalid_svg")
 
+        # 9. grade_livecode_local scales stdout_limit_bytes dynamically for >128KB legitimate AtCoder outputs
+        big_expected = " ".join(str(i) for i in range(40_000)) + "\n"
+        self.assertGreater(len(big_expected), 200_000)
+        big_prog = "```python\nprint(' '.join(str(i) for i in range(40_000)))\n```"
+        self.assertEqual(up.grade_livecode_local(big_prog, [{"input": "", "output": big_expected}])["status"], "pass")
+
     def test_orchestrator_swaps_self_judge_for_haiku_5_5(self) -> None:
         import tempfile
         from dashboard import config as dcfg, orchestrator as dorch, state as dstate
