@@ -903,8 +903,8 @@ def main() -> int:
     ap.add_argument("--concurrency", type=int, default=32, help="Max concurrent OpenAI requests")
     ap.add_argument("--temperature", type=float, default=None, help="Override temperature (None = server card default)")
     ap.add_argument("--top-p", type=float, default=None, help="Override top_p (None = server card default)")
-    ap.add_argument("--max-tokens", type=int, default=8192, help="Max completion tokens per request")
-    ap.add_argument("--apps-token-limit", type=int, default=32768, help="inspect_evals.apps output token_limit (default: 32768)")
+    ap.add_argument("--max-tokens", type=int, default=16384, help="Max completion tokens per request")
+    ap.add_argument("--apps-token-limit", type=int, default=24576, help="inspect_evals.apps output token_limit (default: 24576)")
     ap.add_argument("--timeout", type=int, default=1800, help="Per-request / per-attempt HTTP timeout in seconds (default: 1800)")
     ap.add_argument(
         "--stream-idle-timeout",

@@ -883,7 +883,7 @@ class OpenAICompatClient:
             return self.max_tokens
         base = max(self.max_tokens, int(floor))
         if (self.effort or "").lower() not in ("", "default", "off", "none"):
-            base += 2048
+            return min(24576, max(base + 8192, 12288))
         return base
 
     def close(self) -> None:

@@ -63,7 +63,7 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=None, help="Explicit hard completion token cap (unset = suite default)")
     ap.add_argument("--concurrency", type=int, default=4, help="Parallel item concurrency for supported suites")
     ap.add_argument("--visuals-dir", default="", help="Directory to save generated HTML/3D/Voxel visual artifacts")
-    ap.add_argument("--timeout", type=int, default=180)
+    ap.add_argument("--timeout", type=int, default=360)
     ap.add_argument("--fast", action="store_true", help="Run capped fast subset per suite")
     ap.add_argument("--no-template-kwargs", action="store_true")
     ap.add_argument("--cache-dir", default="results/quant-cache")
@@ -186,7 +186,11 @@ def main() -> int:
                 )
             )
 
-        eff_timeout = max(int(args.timeout), 300) if "aa_lcr" in stage_ids else int(args.timeout)
+        eff_timeout = int(args.timeout)
+        if "aa_lcr" in stage_ids:
+            eff_timeout = max(eff_timeout, 600)
+        if any(s in stage_ids for s in ("voxel_worlds_re", "vials_vision", "mmmu_pro")):
+            eff_timeout = max(eff_timeout, 480)
         client = stack.enter_context(
             OpenAICompatClient(
                 base_url,

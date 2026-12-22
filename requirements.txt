@@ -14,4 +14,7 @@ lark>=1.1.9
 levenshtein>=0.25.0
 antlr4-python3-runtime==4.11.0
 pylatexenc>=2.10
+lxml>=5.0.0
+beautifulsoup4>=4.12.0
+html5lib>=1.1
 instruction_following_eval @ git+https://github.com/josejg/instruction_following_eval.git@0c495b2f95155e8b10acb919ae283bfb4d5be6e2

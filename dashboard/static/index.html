@@ -402,10 +402,10 @@
       </div>
     </div>
     <div class="form-grid">
-      <div><label>Optional Omniscience Judge URL</label><input id="launchJudgeUrl" placeholder="http://127.0.0.1:8895/v1"></div>
-      <div><label>Optional Omniscience Judge Model</label><input id="launchJudgeModel" placeholder="separate fixed judge model"></div>
-      <div><label>Optional Judge Provider</label><input id="launchJudgeProvider" placeholder="openai-compat (default)"></div>
-      <div><label>Optional Judge API Key Env Var</label><input id="launchJudgeKeyEnv" placeholder="e.g. OPENAI_API_KEY"></div>
+      <div><label>Fixed Pinned Judge URL (blank for native cloud)</label><input id="launchJudgeUrl" value="" placeholder="blank for anthropic/cloud, or http://host:port/v1"></div>
+      <div><label>Fixed Pinned Judge Model</label><input id="launchJudgeModel" value="claude-haiku-5-5" placeholder="single fixed judge across all runs"></div>
+      <div><label>Fixed Judge Provider</label><input id="launchJudgeProvider" value="anthropic" placeholder="anthropic, openai, google, openai-compat"></div>
+      <div><label>Fixed Judge API Key Env Var</label><input id="launchJudgeKeyEnv" value="ANTHROPIC_API_KEY" placeholder="e.g. ANTHROPIC_API_KEY"></div>
     </div>
     <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
       <button onclick="closeModal('launchModal')">Cancel</button>

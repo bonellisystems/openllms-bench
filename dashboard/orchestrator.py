@@ -517,10 +517,15 @@ def build_stage_command(
             cmd.extend(["--cli-path", cli_path])
         if opts.get("fast_mode"):
             cmd.append("--fast")
-        if opts.get("judge_url") and opts.get("judge_model"):
-            cmd.extend(["--judge-url", str(opts["judge_url"]), "--judge-model", str(opts["judge_model"])])
-            if opts.get("judge_provider"):
-                cmd.extend(["--judge-provider", str(opts["judge_provider"])])
+        j_url = str(opts.get("judge_url") or "").strip()
+        j_model = str(opts.get("judge_model") or "").strip()
+        j_prov = str(opts.get("judge_provider") or "").strip()
+        if j_model and (j_url or (j_prov and j_prov != "local")):
+            cmd.extend(["--judge-model", j_model])
+            if j_url:
+                cmd.extend(["--judge-url", j_url])
+            if j_prov:
+                cmd.extend(["--judge-provider", j_prov])
             if opts.get("judge_api_key_env"):
                 cmd.extend(["--judge-api-key-env", str(opts["judge_api_key_env"])])
         if is_cloud_or_strict_openai(provider):
@@ -546,11 +551,13 @@ def build_stage_command(
         levels = str(opts.get("levels") or "1,2,4,8,16,32,64,128")
         eff_low = effort.lower()
         thinking_arg = "off" if eff_low in ("", "default", "off", "none") else eff_low
+        conc_max_tok = int(opts.get("concurrency_max_tokens") or (768 if thinking_arg != "off" else 256))
         cmd = [
             py, str(BENCH_DIR / "bench_concurrency.py"),
             "--backends", url,
             "--model", model,
             "--levels", levels,
+            "--max-tokens", str(conc_max_tok),
             "--thinking", thinking_arg,
             "--progress-file", str(progress_file),
             "--out", str(out_path),

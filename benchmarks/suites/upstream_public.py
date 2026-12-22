@@ -609,10 +609,8 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
             raise RuntimeError(f"VIALS row {rid} contained zero images")
     t0 = time.perf_counter()
     passed = errors = leaks = 0
-    used_judge_count = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
-        nonlocal used_judge_count
         rid = str(it.get("id") or idx)
         try:
             images: list[bytes] = []
@@ -642,7 +640,6 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
                 ok = _vials_answer_matches(pred, target, it.get("metadata"))
             elif judge_client is not None:
                 row_used_judge = True
-                used_judge_count += 1
                 ok = judge_answer(q, target, pred, judge_client)
             else:
                 ok = _vials_answer_matches(pred, target, it.get("metadata"))
@@ -659,6 +656,7 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
 
     eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
     rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
+    used_judge_count = sum(1 for r in rows if r.get("used_judge"))
     any_judged = used_judge_count > 0
     return summarize_rows(
         "vials_vision", rows, time.perf_counter() - t0, meta=meta,

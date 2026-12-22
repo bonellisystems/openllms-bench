@@ -199,8 +199,13 @@ def one_stream(
         dt = time.perf_counter() - t0
         toks = stream.usage.get("completion_tokens")
         finish_reason = stream.finish
-        if (not stream.has_visible_text or not toks or not (finish_reason == "stop" or
-                (finish_reason in ("length", "max_tokens") and toks == max_tok))):
+        valid_stop = (finish_reason == "stop" and stream.has_visible_text)
+        valid_budget = (
+            finish_reason in ("length", "max_tokens")
+            and toks == max_tok
+            and (stream.has_visible_text or (thinking != "off" and stream.has_reasoning_text))
+        )
+        if not toks or not (valid_stop or valid_budget):
             raise ValueError("Stream ended without visible output, valid stop, or full budget")
         return {
             "ok": True,

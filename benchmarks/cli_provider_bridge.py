@@ -853,10 +853,11 @@ class _BridgeState:
                 elif disable_parallel:
                     payload["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
 
+        is_adaptive_claude = bool(_ANTHROPIC_ADAPTIVE_THINKING_RE.search(model))
         if thinking_on:
             if forced_tool:
                 return 400, {"error": {"message": "Forced tool_choice ('required'/named) is incompatible with Anthropic extended thinking", "type": "invalid_request_error"}}
-            if _ANTHROPIC_ADAPTIVE_THINKING_RE.search(model):
+            if is_adaptive_claude:
                 adaptive_effort = "low" if effort == "minimal" else effort
                 payload["thinking"] = {"type": "adaptive"}
                 payload["output_config"] = {"effort": adaptive_effort}
@@ -872,12 +873,14 @@ class _BridgeState:
             raw_temp = body["temperature"]
             if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)) or not math.isfinite(float(raw_temp)):
                 return 400, {"error": {"message": "temperature must be a finite number", "type": "invalid_request_error"}}
-            payload["temperature"] = float(raw_temp)
+            if not is_adaptive_claude:
+                payload["temperature"] = float(raw_temp)
         elif body.get("top_p") is not None:
             raw_tp = body["top_p"]
             if isinstance(raw_tp, bool) or not isinstance(raw_tp, (int, float)) or not math.isfinite(float(raw_tp)):
                 return 400, {"error": {"message": "top_p must be a finite number", "type": "invalid_request_error"}}
-            payload["top_p"] = float(raw_tp)
+            if not is_adaptive_claude:
+                payload["top_p"] = float(raw_tp)
 
         base_ep = (self.upstream_url or "https://api.anthropic.com").rstrip("/")
         if base_ep.endswith("/v1/messages"):

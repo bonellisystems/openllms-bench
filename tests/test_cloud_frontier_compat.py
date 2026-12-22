@@ -195,6 +195,139 @@ class TestCloudFrontierCompat(unittest.TestCase):
         lb = next(s for s in specs if s["id"] == "livebench")
         self.assertIsNone(lb["task"].config.temperature)
 
+    def test_anthropic_strips_deprecated_sampling_on_claude_5_even_without_thinking(self) -> None:
+        seen: list[dict] = []
+
+        def _fake_urlopen(req, timeout=None):
+            seen.append(json.loads(req.data.decode("utf-8")))
+            return _FakeUrlopenResp({
+                "model": seen[-1]["model"],
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "A"}],
+                "usage": {"input_tokens": 4, "output_tokens": 1},
+            })
+
+        st = bridge._BridgeState(mode="anthropic", token="t", default_model="claude-haiku-5-5", api_key="k" * 20)
+        with mock.patch.object(bridge.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            code, _ = st.handle_anthropic({
+                "model": "claude-haiku-5-5",
+                "max_tokens": 32,
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            self.assertEqual(code, 200)
+            self.assertNotIn("temperature", seen[-1])
+            self.assertNotIn("top_p", seen[-1])
+
+            code_nan, _ = st.handle_anthropic({
+                "model": "claude-haiku-5-5",
+                "max_tokens": 32,
+                "temperature": float("nan"),
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            self.assertEqual(code_nan, 400)
+
+            code_leg, _ = st.handle_anthropic({
+                "model": "claude-3-7-sonnet",
+                "max_tokens": 32,
+                "temperature": 0.0,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            self.assertEqual(code_leg, 200)
+            self.assertEqual(seen[-1]["temperature"], 0.0)
+
+    def test_orchestrator_gambit_judge_without_url(self) -> None:
+        from dashboard import orchestrator as dorch
+
+        run_rec = {
+            "provider": "local",
+            "auth_mode": "api_key",
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "pack": "p",
+            "wave": "w",
+            "options": {
+                "effort": "low",
+                "judge_provider": "anthropic",
+                "judge_url": "",
+                "judge_model": "claude-haiku-5-5",
+                "judge_api_key_env": "ANTHROPIC_API_KEY",
+            },
+        }
+        rig = {"id": "spark-4x", "base_url": "http://127.0.0.1:8888/v1", "api_key_env": ""}
+        cmd, _ = dorch.build_stage_command("aa_lcr", run_rec, rig, Path("/tmp/run"), Path("/tmp/p.jsonl"))
+        self.assertIn("--judge-model", cmd)
+        self.assertEqual(cmd[cmd.index("--judge-model") + 1], "claude-haiku-5-5")
+        self.assertIn("--judge-provider", cmd)
+        self.assertEqual(cmd[cmd.index("--judge-provider") + 1], "anthropic")
+        self.assertIn("--judge-api-key-env", cmd)
+        self.assertEqual(cmd[cmd.index("--judge-api-key-env") + 1], "ANTHROPIC_API_KEY")
+        self.assertNotIn("--judge-url", cmd)
+
+    def test_pandas_read_html_lxml_available(self) -> None:
+        import pandas as pd
+
+        tables = pd.read_html(io.StringIO("<table><tr><th>a</th></tr><tr><td>1</td></tr></table>"))
+        self.assertEqual(len(tables), 1)
+        self.assertEqual(int(tables[0]["a"].iloc[0]), 1)
+
+    def test_iq_standard_defaults_fit_small_slot(self) -> None:
+        src = Path(iq_standard.__file__).read_text("utf-8")
+        self.assertIn('ap.add_argument("--max-tokens", type=int, default=16384', src)
+        self.assertIn('ap.add_argument("--apps-token-limit", type=int, default=24576', src)
+
+    def test_runtime_effective_max_tokens_thinking_budget_and_cap(self) -> None:
+        from benchmarks.suites.runtime import OpenAICompatClient
+
+        with OpenAICompatClient("http://127.0.0.1:8080/v1", "m", effort="low") as c_low:
+            self.assertEqual(c_low.effective_max_tokens(512), 12288)
+            self.assertEqual(c_low.effective_max_tokens(8192), 16384)
+        with OpenAICompatClient("http://127.0.0.1:8080/v1", "m", effort="low", max_tokens=20000) as c_cap:
+            self.assertEqual(c_cap.effective_max_tokens(20000), 24576)
+        with OpenAICompatClient("http://127.0.0.1:8080/v1", "m", effort="off") as c_off:
+            self.assertEqual(c_off.effective_max_tokens(8192), 8192)
+        with OpenAICompatClient("http://127.0.0.1:8080/v1", "m", effort="low", max_tokens=1024, explicit_max_tokens=True) as c_exp:
+            self.assertEqual(c_exp.effective_max_tokens(8192), 1024)
+
+    def test_bench_concurrency_thinking_budget_and_reasoning_only_rules(self) -> None:
+        from benchmarks import bench_concurrency
+
+        class _FakeSSEResp:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = lines
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        len_full = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"step 1..."}}]}\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":16,"completion_tokens_details":{"reasoning_tokens":16}}}\n',
+            b"data: [DONE]\n",
+        ]
+        stop_early = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"step 1..."}}]}\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":5}}}\n',
+            b"data: [DONE]\n",
+        ]
+        with mock.patch.object(bench_concurrency.urllib.request, "urlopen", return_value=_FakeSSEResp(len_full)):
+            ok_think = bench_concurrency.one_stream("http://127.0.0.1:9999/v1", "m", 0, max_tok=16, thinking="low")
+        self.assertTrue(ok_think["ok"])
+        self.assertEqual(ok_think["toks"], 16)
+
+        with mock.patch.object(bench_concurrency.urllib.request, "urlopen", return_value=_FakeSSEResp(stop_early)):
+            bad_stop = bench_concurrency.one_stream("http://127.0.0.1:9999/v1", "m", 0, max_tok=16, thinking="low")
+        self.assertFalse(bad_stop["ok"])
+
+        with mock.patch.object(bench_concurrency.urllib.request, "urlopen", return_value=_FakeSSEResp(len_full)):
+            bad_off = bench_concurrency.one_stream("http://127.0.0.1:9999/v1", "m", 0, max_tok=16, thinking="off")
+        self.assertFalse(bad_off["ok"])
+
     @unittest.skipUnless(os.name == "nt", "Windows AMPS_Hard multiprocessing spawn fix")
     def test_windows_livebench_amps_hard_no_closure_pickle_error(self) -> None:
         iq_standard._configure_windows_livebench_compat()
