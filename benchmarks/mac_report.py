@@ -95,9 +95,15 @@ def render(batches, diffs, cross, path):
         req = config["request"]
         concurrency = "See batch sizes below" if panel == "svg-load" else f"Concurrency cap {int(config['concurrency'])}"
         tasks = f"{n} fixed briefs · timings and usage for all streams" if panel == "svg-load" else f"{n} tasks"
+        max_tok = req.get("max_tokens") if req.get("max_tokens") is not None else req.get("max_completion_tokens")
+        max_tok_txt = f"{int(max_tok):,}" if isinstance(max_tok, int) and not isinstance(max_tok, bool) else "default"
+        temp_val = req.get("temperature")
+        temp_txt = f"{float(temp_val)}" if isinstance(temp_val, (int, float)) and not isinstance(temp_val, bool) else "default"
+        top_p_val = req.get("top_p")
+        top_p_txt = f"{float(top_p_val)}" if isinstance(top_p_val, (int, float)) and not isinstance(top_p_val, bool) else "default"
         html.append(f"<h2>{escape(panel)} · {tasks}</h2><p>{concurrency} · "
-                    f"{req['max_tokens']:,} tokens per request · {escape(str(req.get('reasoning_effort','default')))}"
-                    f" effort · temperature {float(req['temperature'])} · top p {float(req['top_p'])} · "
+                    f"{max_tok_txt} tokens per request · {escape(str(req.get('reasoning_effort','default')))}"
+                    f" effort · temperature {temp_txt} · top p {top_p_txt} · "
                     f"{int(config['timeout_s'])}s limit</p>")
         if "judge" in runs[0]:
             judge = runs[0]["judge"]

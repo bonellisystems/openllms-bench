@@ -339,7 +339,7 @@ class TestCloudFrontierCompat(unittest.TestCase):
 
         low_args = SimpleNamespace(effort="low", max_tokens=None, timeout=None, concurrency=8)
         off_args = SimpleNamespace(effort="off", max_tokens=None, timeout=None, concurrency=8)
-        self.assertGreaterEqual(mb.options(low_args, "holdout").timeout, 600)
+        self.assertGreaterEqual(mb.options(low_args, "holdout").timeout, 900)
         self.assertEqual(mb.options(off_args, "holdout").timeout, 120)
 
     def test_orchestrator_continues_after_stage_failure_and_writes_partial_scorecard(self) -> None:
@@ -411,6 +411,66 @@ class TestCloudFrontierCompat(unittest.TestCase):
         self.assertEqual(res["summary"]["score_pct"], 50.0)
         self.assertEqual(res["summary"]["cuts"], 1)
         self.assertEqual(res["summary"]["errors"], 0)
+
+    def test_mac_report_renders_without_temperature_or_max_tokens(self) -> None:
+        import tempfile
+        from benchmarks import mac_report
+
+        batch = {
+            "screen": {
+                "panel": "screen",
+                "pack": "p",
+                "model": "gpt-6.3-astra",
+                "grade_s": 0.1,
+                "wall_s": 1.0,
+                "areas": ["a"],
+                "ids": ["q1"],
+                "rows": [{"id": "q1", "status": "pass", "seconds": 1.0, "input": 10, "output": 5, "reasoning": 0}],
+                "summary": {
+                    "attempts": 1, "solved": 1, "pass_pct": 100.0, "outcomes": {"pass": 1},
+                    "budget_misses": 0, "wall_s": 1.0, "median_s": 1.0, "p95_s": 1.0,
+                    "input_tokens": 10, "output_tokens": 5, "reasoning_tokens": 0,
+                    "wall_output_tps": 5.0, "solved_per_hour": 3600.0, "output_per_solve": 5.0,
+                },
+                "config": {
+                    "smoke": False, "machine": "m", "engine": "e", "base_revision": "r",
+                    "settings": "s", "concurrency": 1, "timeout_s": 900,
+                    "request": {"max_completion_tokens": 2048, "reasoning_effort": "medium"},
+                },
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_html = Path(td) / "index.html"
+            mac_report.render([batch], [], False, out_html)
+            html = out_html.read_text(encoding="utf-8")
+            self.assertIn("2,048 tokens per request", html)
+            self.assertIn("temperature default", html)
+            self.assertIn("top p default", html)
+
+    def test_anthropic_bridge_shrinks_oversized_base64_image(self) -> None:
+        import base64
+        from PIL import Image
+
+        # Create a noisy high-entropy RGB PNG > 100 KB so JPEG compression meaningfully shrinks it
+        buf = io.BytesIO()
+        noise = os.urandom(512 * 512 * 3)
+        img = Image.frombytes("RGB", (512, 512), noise)
+        img.save(buf, format="PNG")
+        big_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        self.assertGreater(len(big_b64), 500_000)
+        mime, shrunk = bridge._fit_anthropic_base64_image("image/png", big_b64, max_b64_bytes=200_000)
+        self.assertEqual(mime, "image/jpeg")
+        self.assertLessEqual(len(shrunk), 200_000)
+        self.assertLess(len(shrunk), len(big_b64))
+
+        # Small image passes through untouched
+        tiny_mime, tiny_b64 = bridge._fit_anthropic_base64_image("image/png", "AAAA", max_b64_bytes=200_000)
+        self.assertEqual(tiny_mime, "image/png")
+        self.assertEqual(tiny_b64, "AAAA")
+
+    def test_full_gambit_judge_max_tokens_2048(self) -> None:
+        src = (BENCH / "full_gambit.py").read_text("utf-8")
+        self.assertIn("max_tokens=2048,", src)
 
     @unittest.skipUnless(os.name == "nt", "Windows AMPS_Hard multiprocessing spawn fix")
     def test_windows_livebench_amps_hard_no_closure_pickle_error(self) -> None:

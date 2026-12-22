@@ -450,6 +450,36 @@ def _has_image_content(messages: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _fit_anthropic_base64_image(media_type: str, b64: str, max_b64_bytes: int = 4_800_000) -> tuple[str, str]:
+    """Downscale/re-encode oversized base64 images so Anthropic API accepts them."""
+    eff_mime = media_type or "image/png"
+    if len(b64) <= max_b64_bytes:
+        return eff_mime, b64
+    import base64
+    import io
+    from PIL import Image
+
+    raw = base64.b64decode(b64)
+    with Image.open(io.BytesIO(raw)) as img:
+        if img.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            rgba = img.convert("RGBA")
+            bg.paste(rgba, mask=rgba.split()[-1])
+            rgb = bg
+        else:
+            rgb = img.convert("RGB")
+        for max_side, quality in ((2048, 85), (1536, 80), (1280, 75), (1024, 70), (768, 60)):
+            work = rgb.copy()
+            if max(work.size) > max_side:
+                work.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            work.save(buf, format="JPEG", quality=quality, optimize=True)
+            new_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            if len(new_b64) <= max_b64_bytes:
+                return "image/jpeg", new_b64
+        return "image/jpeg", new_b64
+
+
 def _openai_content_to_anthropic_blocks(content: Any) -> list[dict[str, Any]]:
     if content is None:
         return []
@@ -470,9 +500,10 @@ def _openai_content_to_anthropic_blocks(content: Any) -> list[dict[str, Any]]:
                     url = str((part.get("image_url") or {}).get("url") or "")
                     if url.startswith("data:") and ";base64," in url:
                         hdr, b64 = url[5:].split(";base64,", 1)
+                        fit_mime, fit_b64 = _fit_anthropic_base64_image(hdr or "image/png", b64)
                         blocks.append({
                             "type": "image",
-                            "source": {"type": "base64", "media_type": hdr or "image/png", "data": b64},
+                            "source": {"type": "base64", "media_type": fit_mime, "data": fit_b64},
                         })
                     elif url.startswith("http"):
                         blocks.append({"type": "image", "source": {"type": "url", "url": url}})

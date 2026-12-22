@@ -81,7 +81,7 @@ def options(args, panel):
     default = {"livecode": 4096, "svg": 8192, "svg-load": 8192, "codeedit": 8192,
                "ifbench": 2048, "omniscience": 512}.get(key, 1024)
     opts.max_tokens = args.max_tokens or (default if args.effort == "off" else max(4096, default))
-    min_to = 600 if args.effort not in ("", "off", "none", "default") else 120
+    min_to = 900 if args.effort not in ("", "off", "none", "default") else 120
     opts.timeout = args.timeout or (900 if panel in AGENTS else max(min_to, opts.max_tokens // 10))
     if panel in AGENTS:
         opts.concurrency = 1

@@ -181,7 +181,7 @@ def main() -> int:
                     api_key=j_key,
                     provider=j_prov,
                     timeout_s=120.0,
-                    max_tokens=512,
+                    max_tokens=2048,
                     no_template_kwargs=not j_tgt["send_template_kwargs"],
                 )
             )

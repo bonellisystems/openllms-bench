@@ -180,7 +180,7 @@ def run_voxel_worlds_re(
         try:
             rep = client.chat(
                 [{"role": "user", "content": t["prompt"]}],
-                max_tokens=client.effective_max_tokens(8192),
+                max_tokens=client.effective_max_tokens(12288),
             )
             html_doc = extract_html_document(rep["content"])
             ok, reason, is_infra = _check_voxel_world_detailed(html_doc)
