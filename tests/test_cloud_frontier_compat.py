@@ -507,14 +507,27 @@ class TestCloudFrontierCompat(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             rt.judge_answer("Q?", "ref", "pred", fake_j)
 
-        # 3. judge_rubric_criteria & HealthBench continuous scoring
-        fake_j.chat.return_value = {
-            "content": '{"results": [{"idx": 0, "met": true}, {"idx": 1, "met": false}, {"idx": 2, "met": false}]}',
-            "finish_reason": "stop",
-        }
+        # 3. judge_rubric_criteria chunking, truncation retry & HealthBench continuous scoring
+        fake_j.chat.reset_mock()
+        fake_j.chat.side_effect = [
+            {"content": "", "finish_reason": "length"},
+            {"content": '{"results": [{"idx": 0, "met": true}, {"idx": 1, "met": false}, {"idx": 2, "met": false}]}', "finish_reason": "stop"},
+        ]
         rubrics = [{"criterion": "a", "points": 10}, {"criterion": "b", "points": 5}, {"criterion": "bad", "points": -8}]
         flags = rt.judge_rubric_criteria([{"role": "user", "content": "hi"}], "resp", rubrics, fake_j)
         self.assertEqual(flags, [True, False, False])
+        self.assertEqual(fake_j.chat.call_count, 2)
+        self.assertEqual(fake_j.chat.call_args_list[1].kwargs["max_tokens"], 8192)
+        fake_j.chat.side_effect = None
+        # Verify >12 criteria chunk into two separate judge calls
+        big_rubrics = [{"criterion": f"c{i}", "points": 1} for i in range(15)]
+        fake_j.chat.side_effect = [
+            {"content": json.dumps({"results": [{"idx": i, "met": True} for i in range(12)]}), "finish_reason": "stop"},
+            {"content": json.dumps({"results": [{"idx": i, "met": False} for i in range(3)]}), "finish_reason": "stop"},
+        ]
+        big_flags = rt.judge_rubric_criteria([{"role": "user", "content": "hi"}], "resp", big_rubrics, fake_j)
+        self.assertEqual(big_flags, [True] * 12 + [False] * 3)
+        fake_j.chat.side_effect = None
         sc = up.score_healthbench_rubrics(rubrics, flags)
         self.assertAlmostEqual(sc, 0.6667, places=4)
         hb_sum = rt.summarize_rows(
