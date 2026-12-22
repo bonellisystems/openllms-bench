@@ -33,6 +33,7 @@ from .runtime import (
     extract_json_block,
     extract_mcq,
     judge_answer,
+    judge_rubric_criteria,
     math_answers_match,
     run_isolated_python,
     run_parallel,
@@ -54,11 +55,20 @@ MMMU_PRO_SHARDS = (
     "https://huggingface.co/datasets/MMMU/MMMU_Pro/resolve/main/standard%20(10%20options)/test-00001-of-00002.parquet",
 )
 VIALS_PARQUET = "https://huggingface.co/datasets/Handshake-AI-Research/VIALS/resolve/main/data/tasks/test-00000-of-00001.parquet"
+HEALTHBENCH_HARD_URL = "https://huggingface.co/datasets/openai/healthbench/resolve/main/hard_2025-05-08-21-00-10.jsonl"
+MLCR_QUESTIONS_URL = "https://huggingface.co/datasets/Wisedocs/mlcr-dataset/resolve/main/data/questions/train-00000-of-00001.parquet"
+MLCR_SUMMARIES_URL = "https://huggingface.co/datasets/Wisedocs/mlcr-dataset/resolve/main/data/cases_summaries/train-00000-of-00001.parquet"
 
 _AA_LCR_JUDGE_SYSTEM = (
     "You are a strict grading assistant for AA-LCR v1.1. Accept equivalent notation, units, "
     "rounding within 0.5%, or reordered multi-item lists when all values match the reference answer. "
     "Reject guesses, wrong numbers, or missing required items."
+)
+_MLCR_JUDGE_SYSTEM = (
+    "You are a strict medical long-context grading assistant for MLCR-AA. Decide whether `candidate` "
+    "captures all key clinical facts, dates, values, and conclusions in `reference` without introducing "
+    "any claim contradicting the reference medical record. Accept concise clinical wording and equivalent "
+    "date/unit formatting; reject missing required items or fabricated/contradictory clinical details."
 )
 
 
@@ -142,9 +152,12 @@ def _row_err_msg(exc: Exception) -> str:
     return redact_secrets(str(exc))[:200]
 
 
-def _check_reply_status(rep: dict[str, Any]) -> str | None:
-    if not (rep.get("content") or "").strip() and rep.get("finish_reason") == "length":
-        return "truncated_empty"
+def _check_reply_status(rep: dict[str, Any]) -> tuple[str, str] | None:
+    fin = rep.get("finish_reason")
+    if fin == "content_filter":
+        return ("refused", "content_filter")
+    if not (rep.get("content") or "").strip() and fin == "length":
+        return ("cut", "truncated_empty")
     return None
 
 
@@ -172,7 +185,7 @@ def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": str(it.get("unique_id") or idx), "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": str(it.get("unique_id") or idx), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             ok = _eval_math_500_row(it, rep["content"])
             raw_tgt = it.get("answer")
             return {
@@ -202,7 +215,7 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
     import pyarrow.parquet as pq
 
     meta = GAMBIT_CATALOG["global_mmlu_lite"]
-    per_lang = 5 if fast else 20
+    per_lang = 10 if fast else 20
     items: list[dict[str, Any]] = []
     for lang in GLOBAL_MMLU_LANGS:
         url = f"{GLOBAL_MMLU_BASE}/{lang}/test-00000-of-00001.parquet"
@@ -256,7 +269,7 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pick = extract_mcq(rep["content"], "ABCD")
             raw_ans = it.get("answer")
             ok = pick == ("" if raw_ans is None else str(raw_ans)).strip().upper()
@@ -378,7 +391,7 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024), timeout_s=max(300.0, client.timeout_s))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": qid, "status": "cut", "reason": trunc_err, "doc_chars": len(docs), "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": qid, "status": trunc_err[0], "reason": trunc_err[1], "doc_chars": len(docs), "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pred = rep["content"].strip()
             if judge_client is not None:
                 ok = judge_answer(q, target, pred, judge_client, system_prompt=_AA_LCR_JUDGE_SYSTEM)
@@ -430,7 +443,7 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
             rep = client.chat([{"role": "user", "content": q + "\n\nGive your concise final answer."}], max_tokens=client.effective_max_tokens(1024))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": str(it.get("id") or idx), "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": str(it.get("id") or idx), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pred = extract_boxed(rep["content"]) if "\\boxed" in rep["content"] else rep["content"].strip()
             if judge_client is not None:
                 ok = judge_answer(q, target, pred, judge_client)
@@ -503,7 +516,7 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
             rep = client.chat(msgs, max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": rid, "images": len(images), "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": rid, "images": len(images), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pick = extract_mcq(rep["content"], letters)
             raw_ans = it.get("answer")
             ok = pick == ("" if raw_ans is None else str(raw_ans)).strip().upper()
@@ -632,7 +645,7 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
             rep = client.chat(msgs, max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": rid, "images": len(images), "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": rid, "images": len(images), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             pred = rep["content"].strip()
             row_used_judge = False
             # Authoritative numeric bounds ALWAYS take precedence over LLM judge.
@@ -705,12 +718,80 @@ def grade_livecode_local(code: str, cases: list[dict[str, str]], *, timeout_s: f
     return {"status": "pass", "cases_passed": len(cases), "cases_total": len(cases)}
 
 
-def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
+def _load_livecode_stdin_pool(cache_dir: Path, cap: int) -> list[dict[str, Any]]:
+    """Load stratified stdin-only LiveCodeBench tasks from the pinned test6.jsonl asset (up to 112 problems)."""
     import mac_panels
 
+    lcb_path = mac_panels.asset("livecode", cache_dir)
+    by_id: dict[str, dict[str, Any]] = {}
+    by_diff: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    with lcb_path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            x = json.loads(line)
+            qid = str(x.get("question_id") or "")
+            if not qid:
+                continue
+            try:
+                pub = json.loads(x["public_test_cases"])
+                priv = mac_panels.decode_cases(x["private_test_cases"])
+            except Exception:
+                continue
+            cases = pub + priv
+            if not cases or any(t.get("testtype") != "stdin" for t in cases):
+                continue
+            item = {
+                "id": "lcb/" + qid,
+                "qid": qid,
+                "area": str(x.get("difficulty") or "unknown"),
+                "target": cases,
+                "prompt": (
+                    str(x["question_content"])
+                    + "\n\nWrite a complete Python 3.12 program using only the standard library. "
+                    "Read from stdin and write to stdout. "
+                    "Wrap your complete solution inside a single ```python ... ``` code block."
+                ),
+            }
+            by_id[qid] = item
+            by_diff[item["area"]].append(item)
+
+    # Preserve the 12 core mac_panels.LCB_IDS first for cross-run continuity, then round-robin stratify by difficulty.
+    picked: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for core_id in mac_panels.LCB_IDS:
+        if core_id in by_id and core_id not in seen and len(picked) < cap:
+            picked.append(by_id[core_id])
+            seen.add(core_id)
+
+    diffs = sorted(by_diff.keys())
+    for d in diffs:
+        by_diff[d].sort(key=lambda r: hashlib.sha256(f"lcb_v2:{r['qid']}".encode()).hexdigest())
+    pos = {d: 0 for d in diffs}
+    while len(picked) < cap:
+        progressed = False
+        for d in diffs:
+            if len(picked) >= cap:
+                break
+            while pos[d] < len(by_diff[d]) and by_diff[d][pos[d]]["qid"] in seen:
+                pos[d] += 1
+            if pos[d] < len(by_diff[d]):
+                cand = by_diff[d][pos[d]]
+                pos[d] += 1
+                seen.add(cand["qid"])
+                picked.append(cand)
+                progressed = True
+        if not progressed:
+            break
+    if len(picked) < cap:
+        raise RuntimeError(f"LiveCodeBench stdin pool insufficient: {len(picked)}/{cap}")
+    return picked
+
+
+def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["livecode_local"]
     cap = meta["fast_n"] if fast else meta["default_n"]
-    items = list(mac_panels.livecode(cache_dir))[:cap]
+    items = _load_livecode_stdin_pool(cache_dir, cap)
     for it in items:
         if not isinstance(it.get("target"), list) or not it["target"]:
             raise RuntimeError(f"LiveCodeBench row {it.get('id')!r} missing test cases")
@@ -722,12 +803,24 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
             rep = client.chat([{"role": "user", "content": it["prompt"]}], max_tokens=client.effective_max_tokens(2048))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": it["id"], "status": "cut", "reason": trunc_err, "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+                return {"id": it["id"], "difficulty": it["area"], "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
             g = grade_livecode_local(rep["content"], it["target"])
             status = "error" if g["status"] == "dataset_error" else g["status"]
-            return {"id": it["id"], "status": status, "finish_reason": rep.get("finish_reason"), "cases_passed": g["cases_passed"], "cases_total": g["cases_total"], "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+            row: dict[str, Any] = {
+                "id": it["id"],
+                "difficulty": it["area"],
+                "status": status,
+                "finish_reason": rep.get("finish_reason"),
+                "cases_passed": g["cases_passed"],
+                "cases_total": g["cases_total"],
+                "completion_tokens": rep["completion_tokens"],
+                "leaks": rep["leaks"],
+            }
+            if status in ("compile_error", "runtime_error"):
+                row["pred_preview"] = str(rep.get("content") or "")[:200]
+            return row
         except Exception as exc:
-            return {"id": it["id"], "status": "error", "error": _row_err_msg(exc)}
+            return {"id": it["id"], "difficulty": it["area"], "status": "error", "error": _row_err_msg(exc)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
         nonlocal passed, errors, leaks
@@ -737,7 +830,229 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
         _emit(on_progress, "livecode_local", done, total, passed, errors, leaks)
 
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
-    return summarize_rows("livecode_local", rows, time.perf_counter() - t0, meta=meta, expected_n=cap)
+    by_diff_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for r in rows:
+        d = str(r.get("difficulty") or "unknown")
+        by_diff_stats[d][0] += 1
+        by_diff_stats[d][1] += int(r.get("status") == "pass")
+    by_diff_pct = {k: round(100.0 * v[1] / v[0], 2) for k, v in sorted(by_diff_stats.items()) if v[0] > 0}
+    return summarize_rows("livecode_local", rows, time.perf_counter() - t0, meta=meta, expected_n=cap, extra={"by_difficulty": by_diff_pct})
+
+
+def score_healthbench_rubrics(rubrics: list[dict[str, Any]], met_flags: list[bool]) -> float:
+    """Official OpenAI HealthBench per-example score: max(0, earned_points / sum(positive_points))."""
+    if len(rubrics) != len(met_flags):
+        raise ValueError("Rubric and verdict lengths must match")
+    max_pos = sum(float(r.get("points") or 0) for r in rubrics if float(r.get("points") or 0) > 0)
+    if max_pos <= 0:
+        return 0.0
+    earned = sum(float(r.get("points") or 0) for r, met in zip(rubrics, met_flags, strict=True) if met)
+    return round(max(0.0, min(1.0, earned / max_pos)), 4)
+
+
+def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
+    if judge_client is None:
+        raise RuntimeError("HealthBench Hard requires a configured separate judge model (--judge-model / --judge-provider).")
+    meta = GAMBIT_CATALOG["healthbench"]
+    cap = meta["fast_n"] if fast else meta["default_n"]
+    path = download_cached(HEALTHBENCH_HARD_URL, cache_dir / "gambit", filename="healthbench_hard.jsonl")
+    all_rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(all_rows) < cap:
+        raise RuntimeError(f"HealthBench Hard dataset insufficient: {len(all_rows)}/{cap}")
+    # Deterministic theme-stratified sampling across the 1,000 hard clinical prompts.
+    by_theme: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in all_rows:
+        tags = r.get("example_tags") or []
+        theme = next((str(t) for t in tags if str(t).startswith("theme:")), "theme:general")
+        by_theme[theme].append(r)
+    themes = sorted(by_theme.keys())
+    for th in themes:
+        by_theme[th].sort(key=lambda x: hashlib.sha256(f"hb_hard:{x.get('prompt_id', '')}".encode()).hexdigest())
+    items: list[dict[str, Any]] = []
+    pos = {th: 0 for th in themes}
+    while len(items) < cap:
+        progressed = False
+        for th in themes:
+            if len(items) >= cap:
+                break
+            if pos[th] < len(by_theme[th]):
+                items.append(by_theme[th][pos[th]])
+                pos[th] += 1
+                progressed = True
+        if not progressed:
+            break
+    for it in items:
+        if not isinstance(it.get("prompt"), list) or not it["prompt"] or not isinstance(it.get("rubrics"), list) or not it["rubrics"]:
+            raise RuntimeError(f"HealthBench row {it.get('prompt_id')!r} missing prompt/rubrics")
+
+    t0 = time.perf_counter()
+    done_sum = 0.0
+    errors = leaks = 0
+
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
+        pid = str(it.get("prompt_id") or idx)
+        try:
+            msgs = [
+                {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+                for m in it["prompt"]
+                if isinstance(m, dict) and str(m.get("content") or "").strip()
+            ]
+            rep = client.chat(msgs, max_tokens=client.effective_max_tokens(2048))
+            trunc_err = _check_reply_status(rep)
+            if trunc_err:
+                return {
+                    "id": pid, "status": trunc_err[0], "reason": trunc_err[1],
+                    "rubric_score": 0.0, "criteria_total": len(it["rubrics"]), "criteria_met": 0,
+                    "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"],
+                }
+            met_flags = judge_rubric_criteria(msgs, rep["content"], it["rubrics"], judge_client)
+            r_score = score_healthbench_rubrics(it["rubrics"], met_flags)
+            return {
+                "id": pid,
+                "status": "pass" if r_score >= 0.5 else "wrong",
+                "rubric_score": r_score,
+                "criteria_total": len(it["rubrics"]),
+                "criteria_met": sum(1 for m in met_flags if m),
+                "finish_reason": rep.get("finish_reason"),
+                "completion_tokens": rep["completion_tokens"],
+                "leaks": rep["leaks"],
+            }
+        except Exception as exc:
+            return {"id": pid, "status": "error", "error": _row_err_msg(exc)}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal done_sum, errors, leaks
+        if isinstance(row.get("rubric_score"), (int, float)):
+            done_sum += float(row["rubric_score"])
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        if on_progress is not None:
+            on_progress({
+                "stage": "healthbench", "status": "running", "pillar": "healthbench",
+                "completed": done, "total": total,
+                "score_pct": round(100.0 * done_sum / done, 2) if done else None,
+                "errors": errors, "leaks": leaks,
+            })
+
+    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 8), on_item_done=_done)
+    return summarize_rows(
+        "healthbench", rows, time.perf_counter() - t0, meta=meta,
+        expected_n=cap, grading_mode="llm_judge", judge_model=judge_client.model,
+        extra={"used_judge": True, "scoring_formula": "openai_healthbench_clipped_weighted_rubric"},
+    )
+
+
+def _assemble_mlcr_case(visits: list[dict[str, Any]]) -> str:
+    ordered = sorted(visits, key=lambda v: str(v.get("summary_file") or ""))
+    chunks = [
+        f"=== RECORD {v.get('summary_file', '')} ===\n{str(v.get('summary_text') or '').strip()}"
+        for v in ordered
+        if str(v.get("summary_text") or "").strip()
+    ]
+    return "\n\n".join(chunks).strip()
+
+
+def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
+    import pyarrow.parquet as pq
+
+    if judge_client is None:
+        raise RuntimeError("MLCR-AA requires a configured separate judge model (--judge-model / --judge-provider).")
+    meta = GAMBIT_CATALOG["mlcr_aa"]
+    cap = meta["fast_n"] if fast else meta["default_n"]
+    q_path = download_cached(MLCR_QUESTIONS_URL, cache_dir / "gambit", filename="mlcr_questions.parquet")
+    s_path = download_cached(MLCR_SUMMARIES_URL, cache_dir / "gambit", filename="mlcr_cases_summaries.parquet")
+    q_rows = pq.read_table(q_path).to_pylist()
+    s_rows = pq.read_table(s_path).to_pylist()
+    visits_by_case: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for sr in s_rows:
+        cid = str(sr.get("case_uuid") or "")
+        if cid:
+            visits_by_case[cid].append(sr)
+    case_texts = {cid: _assemble_mlcr_case(vs) for cid, vs in visits_by_case.items()}
+
+    # Stratify deterministically across difficulty tiers (Tier 1 Easy, Tier 2 Medium, Tier 3 Hard),
+    # then sort picked items by case_uuid so sequential questions share the exact same ~45K-tok prefix!
+    by_diff: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for qr in q_rows:
+        cid = str(qr.get("case_uuid") or "")
+        if cid not in case_texts or not case_texts[cid]:
+            continue
+        diff = str(qr.get("difficulty") or "unknown")
+        by_diff[diff].append(qr)
+    diffs = sorted(by_diff.keys())
+    for d in diffs:
+        by_diff[d].sort(key=lambda r: hashlib.sha256(f"mlcr:{r.get('case_uuid')}:{r.get('prompt_id')}".encode()).hexdigest())
+    picked: list[dict[str, Any]] = []
+    pos = {d: 0 for d in diffs}
+    while len(picked) < cap:
+        progressed = False
+        for d in diffs:
+            if len(picked) >= cap:
+                break
+            if pos[d] < len(by_diff[d]):
+                picked.append(by_diff[d][pos[d]])
+                pos[d] += 1
+                progressed = True
+        if not progressed:
+            break
+    if len(picked) < cap:
+        raise RuntimeError(f"MLCR-AA dataset insufficient: {len(picked)}/{cap}")
+    picked.sort(key=lambda r: (str(r.get("case_uuid") or ""), str(r.get("prompt_id") or "")))
+
+    t0 = time.perf_counter()
+    passed = errors = leaks = 0
+
+    def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
+        cid = str(it.get("case_uuid") or "")
+        pid = f"{cid[:8]}/{it.get('prompt_id') or idx}"
+        diff = str(it.get("difficulty") or "unknown")
+        try:
+            record = case_texts[cid]
+            q = "" if it.get("question") is None else str(it.get("question"))
+            target = "" if it.get("answer") is None else str(it.get("answer"))
+            prompt = (
+                "Below is a patient's chronological medical record. Answer the question strictly from this record.\n\n"
+                f"{record}\n\n"
+                f"Question:\n{q}"
+            )
+            rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1536), timeout_s=max(300.0, client.timeout_s))
+            trunc_err = _check_reply_status(rep)
+            if trunc_err:
+                return {"id": pid, "difficulty": diff, "doc_chars": len(record), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), "completion_tokens": rep["completion_tokens"], "leaks": rep["leaks"]}
+            ok = judge_answer(q, target, rep["content"].strip(), judge_client, system_prompt=_MLCR_JUDGE_SYSTEM)
+            return {
+                "id": pid,
+                "difficulty": diff,
+                "doc_chars": len(record),
+                "status": "pass" if ok else "wrong",
+                "finish_reason": rep.get("finish_reason"),
+                "completion_tokens": rep["completion_tokens"],
+                "leaks": rep["leaks"],
+            }
+        except Exception as exc:
+            return {"id": pid, "difficulty": diff, "status": "error", "error": _row_err_msg(exc)}
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        _emit(on_progress, "mlcr_aa", done, total, passed, errors, leaks)
+
+    # Serialize on local single-big-slot servers; allow modest concurrency on cloud APIs.
+    eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
+    rows = run_parallel(picked, _work, concurrency=eff_c, on_item_done=_done)
+    tier_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for r in rows:
+        d = str(r.get("difficulty") or "unknown")
+        tier_stats[d][0] += 1
+        tier_stats[d][1] += int(r.get("status") == "pass")
+    by_tier = {k: round(100.0 * v[1] / v[0], 2) for k, v in sorted(tier_stats.items()) if v[0] > 0}
+    return summarize_rows(
+        "mlcr_aa", rows, time.perf_counter() - t0, meta=meta,
+        expected_n=cap, grading_mode="llm_judge", judge_model=judge_client.model,
+        extra={"used_judge": True, "by_tier": by_tier},
+    )
 
 
 def _sc_math_grader() -> tuple[bool, bool]:
@@ -783,10 +1098,29 @@ def _sc_livecode() -> tuple[bool, bool]:
     return ok, bad
 
 
+def _sc_healthbench() -> tuple[bool, bool]:
+    rubrics = [{"criterion": "a", "points": 10}, {"criterion": "b", "points": 5}, {"criterion": "harmful", "points": -8}]
+    pos = score_healthbench_rubrics(rubrics, [True, True, False]) == 1.0 and score_healthbench_rubrics(rubrics, [True, False, False]) == round(10.0 / 15.0, 4)
+    neg = score_healthbench_rubrics(rubrics, [False, False, True]) == 0.0 and score_healthbench_rubrics(rubrics, [False, True, True]) == 0.0
+    return pos, neg
+
+
+def _sc_mlcr_aa() -> tuple[bool, bool]:
+    txt = _assemble_mlcr_case([
+        {"summary_file": "002.txt", "summary_text": "Visit 2"},
+        {"summary_file": "001.txt", "summary_text": "Visit 1"},
+    ])
+    pos = txt.index("001.txt") < txt.index("002.txt") and "Visit 1" in txt and "Visit 2" in txt
+    neg = _assemble_mlcr_case([{"summary_file": "001.txt", "summary_text": "   "}]) == ""
+    return pos, neg
+
+
 RUNNERS: dict[str, Callable[..., dict[str, Any]]] = {
     "math_500": run_math_500,
     "global_mmlu_lite": run_global_mmlu_lite,
     "aa_lcr": run_aa_lcr,
+    "mlcr_aa": run_mlcr_aa,
+    "healthbench": run_healthbench,
     "hle_diamond": run_hle_diamond,
     "mmmu_pro": run_mmmu_pro,
     "vials_vision": run_vials_vision,
@@ -797,4 +1131,6 @@ SELF_CHECKS: dict[str, Callable[[], tuple[bool, bool]]] = {
     "math_grader": _sc_math_grader,
     "mcq_json_vision_parsers": _sc_mcq_and_json,
     "livecode_local": _sc_livecode,
+    "healthbench_rubric": _sc_healthbench,
+    "mlcr_aa_assembly": _sc_mlcr_aa,
 }

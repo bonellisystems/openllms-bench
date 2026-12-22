@@ -42,9 +42,14 @@ def drawings(runs, labels):
     if runs[0]["panel"] in ("svg", "svg-load"):
         if len(runs) > 1:
             return ""
+        try:
+            from quant_panels import extract_svg_markup
+        except ImportError:
+            from benchmarks.quant_panels import extract_svg_markup
         items = []
         for row in runs[0]["rows"]:
-            data = base64.b64encode(row["answer"].strip().encode()).decode() if row["status"] == "review" else None
+            markup = extract_svg_markup(row["answer"]) if row["status"] == "review" else ""
+            data = base64.b64encode(markup.encode()).decode() if markup else None
             items.append(preview(data, escape(row["id"]), escape(row["status"])))
         return '<div class="parts">' + "".join(items) + "</div>"
     parts = ['<details open><summary>Geometry · target and generated parts</summary>']

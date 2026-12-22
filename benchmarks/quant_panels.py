@@ -277,17 +277,36 @@ def _normalize_css(css, *, strip_comments=True):
 
 
 _BAD_CSS_RE = re.compile(r"@import|@keyframes|\banimation(?:-name)?\s*:|url\s*\((?!\s*['\"]?#)", re.I)
+_SVG_DOC_RE = re.compile(r"<svg\b[\s\S]*?</svg>", re.I)
+
+
+def extract_svg_markup(answer):
+    """Extract a standalone <svg ...>...</svg> block (handles markdown ```svg fences or 1-line intros)."""
+    if not isinstance(answer, str):
+        return ""
+    raw = answer.strip()
+    if not raw:
+        return ""
+    # Reject XML DOCTYPE/ENTITY/stylesheet anywhere in the raw response before slicing.
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b|<\?xml-stylesheet", raw, re.I):
+        return ""
+    if raw.startswith("<svg") or raw.startswith("<?xml"):
+        return raw
+    m = _SVG_DOC_RE.search(raw)
+    return m.group(0).strip() if m else raw
 
 
 def svg_status(answer):
     """Structural screen only. A human still has to check visibility and quality."""
     if not isinstance(answer, str):
         return "invalid_svg"
-    answer = answer.strip()
     if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b|<\?xml-stylesheet", answer, re.I):
         return "invalid_svg"
+    extracted = extract_svg_markup(answer)
+    if not extracted:
+        return "invalid_svg"
     try:
-        root = ElementTree.fromstring(answer)
+        root = ElementTree.fromstring(extracted)
     except (ElementTree.ParseError, ValueError):
         return "invalid_svg"
     ns = "{http://www.w3.org/2000/svg}"

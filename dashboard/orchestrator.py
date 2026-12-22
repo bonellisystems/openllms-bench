@@ -115,7 +115,7 @@ _LEGACY_STAGE_EXPANSION: dict[str, list[str]] = {
     "benchcad_all": ["benchcad"],
 }
 
-# Strictly 28 atomic, zero-overlap, zero-Docker stages.
+# Strictly 30 atomic, zero-overlap, zero-Docker stages.
 STAGES: dict[str, dict[str, Any]] = {
     **{
         k: {
@@ -486,7 +486,7 @@ def build_stage_command(
         out_path = run_dir / f"{stage}.json"
         if is_cli_provider(provider):
             gambit_c = min(concurrency, 2)
-        elif stage == "aa_lcr":
+        elif stage in ("aa_lcr", "mlcr_aa") and (stage == "aa_lcr" or provider in ("local", "openai-compat")):
             gambit_c = 1
         elif GAMBIT_CATALOG[stage]["modality"] == "vision" and provider in ("local", "openai-compat"):
             gambit_c = 1
@@ -969,6 +969,10 @@ class Orchestrator:
             opts["token_cmd"] = rig["token_cmd"]
         if rig.get("cli_path") and not opts.get("cli_path"):
             opts["cli_path"] = rig["cli_path"]
+        # Prevent accidental self-judging when evaluating the default fixed judge model (e.g. claude-haiku-5-5).
+        j_mdl = str(opts.get("judge_model") or "").strip()
+        if j_mdl and j_mdl.lower() == model.lower() and (opts.get("judge_provider") or "").lower() in ("", "anthropic"):
+            opts["judge_model"] = "claude-haiku-4-5-20251001"
         return rig, stages, opts, model, provider, auth_mode
 
     def _create_run_record(

@@ -180,15 +180,32 @@ def run_voxel_worlds_re(
         try:
             rep = client.chat(
                 [{"role": "user", "content": t["prompt"]}],
-                max_tokens=client.effective_max_tokens(12288),
+                max_tokens=client.effective_max_tokens(16384),
             )
+            fin = rep.get("finish_reason")
+            if fin == "content_filter":
+                return {
+                    "id": t["id"],
+                    "title": t["title"],
+                    "theme": t["theme"],
+                    "status": "refused",
+                    "reason": "content_filter",
+                    "finish_reason": fin,
+                    "completion_tokens": rep["completion_tokens"],
+                    "leaks": rep["leaks"],
+                }
             html_doc = extract_html_document(rep["content"])
             ok, reason, is_infra = _check_voxel_world_detailed(html_doc)
+            if not ok and fin == "length" and reason == "incomplete_html":
+                st = "cut"
+            else:
+                st = "pass" if ok else ("error" if is_infra else "wrong")
             row: dict[str, Any] = {
                 "id": t["id"],
                 "title": t["title"],
                 "theme": t["theme"],
-                "status": "pass" if ok else ("error" if is_infra else "wrong"),
+                "status": st,
+                "finish_reason": fin,
                 "completion_tokens": rep["completion_tokens"],
                 "leaks": rep["leaks"],
             }

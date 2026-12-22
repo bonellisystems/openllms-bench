@@ -200,10 +200,53 @@ def instruction_grade(item, answer):
     return {"strict": scores[0], "loose": scores[1], "status": "pass" if scores[1] else "wrong"}
 
 
+_CAD_NUM_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _extract_cad_scalar(response: str) -> str | None:
+    """Extract a single unambiguous scalar from bare, markdown-wrapped, or standalone final/first numeric lines."""
+    raw = str(response or "").strip()
+    if not raw:
+        return None
+
+    def _clean_single_num(tok: str) -> str | None:
+        s = tok.strip()
+        # Strip pure markdown bold/code/latex wrappers around a single number (e.g., **3.9364**, `0`, $1.5$, \boxed{4.2}).
+        for _ in range(3):
+            m_box = re.fullmatch(r"\\boxed\{([^{}]+)\}", s)
+            if m_box:
+                s = m_box.group(1).strip()
+                continue
+            m_wrap = re.fullmatch(r"(?:\*\*|__|`|\$)([^`*_$]+)(?:\*\*|__|`|\$)", s)
+            if m_wrap:
+                s = m_wrap.group(1).strip()
+                continue
+            break
+        s = s.rstrip(".")
+        if _CAD_NUM_RE.fullmatch(s):
+            return s
+        return None
+
+    direct = _clean_single_num(raw)
+    if direct is not None:
+        return direct
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        # Accept a standalone final numeric line (e.g. reasoning followed by "**0**") or bold first numeric line.
+        last_num = _clean_single_num(lines[-1])
+        if last_num is not None:
+            return last_num
+        first_num = _clean_single_num(lines[0])
+        if first_num is not None:
+            return first_num
+    return None
+
+
 def cad_grade(item, response):
-    if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", response.strip()):
+    num_str = _extract_cad_scalar(response)
+    if num_str is None:
         return {"ratio": 0, "status": "format"}
-    pred = float(response.strip())
+    pred = float(num_str)
     if not math.isfinite(pred):
         return {"ratio": 0, "status": "format"}
     expected = float(item["target"])

@@ -21,7 +21,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from benchmarks.frontier_scorecard import _paired_holdout_diff, _read_json
-from benchmarks.quant_panels import svg_status
+from benchmarks.quant_panels import extract_svg_markup, svg_status
 from dashboard.config import (
     RigRegistry,
     get_env_status,
@@ -155,16 +155,17 @@ def _collect_run_visuals(run_dir: Path, run_id: str) -> list[dict[str, Any]]:
                 continue
             rid = str(row["id"])
             ans = str(row.get("answer") or "")
-            is_valid = svg_status(ans) == "review"
+            svg_markup = extract_svg_markup(ans)
+            is_valid = bool(svg_markup) and svg_status(ans) == "review"
             entry: dict[str, Any] = {
                 "kind": "svg",
                 "stage": "svg_visual",
                 "id": rid,
                 "title": briefs.get(rid) or rid,
-                "status": str(row.get("status") or ("review" if is_valid else "invalid_svg")),
+                "status": "review" if is_valid else str(row.get("status") or "invalid_svg"),
                 "completion_tokens": row.get("output"),
                 "seconds": row.get("seconds"),
-                "svg_b64": base64.b64encode(ans.strip().encode("utf-8")).decode("ascii") if is_valid else None,
+                "svg_b64": base64.b64encode(svg_markup.encode("utf-8")).decode("ascii") if is_valid else None,
             }
             items.append(entry)
         break

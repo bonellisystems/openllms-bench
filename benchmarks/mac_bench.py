@@ -9,6 +9,7 @@ import json
 import math
 import os
 import platform
+import re
 import subprocess
 import time
 import uuid
@@ -80,7 +81,8 @@ def options(args, panel):
     key = panel.removesuffix("-all")
     default = {"livecode": 4096, "svg": 8192, "svg-load": 8192, "codeedit": 8192,
                "ifbench": 2048, "omniscience": 512}.get(key, 1024)
-    opts.max_tokens = args.max_tokens or (default if args.effort == "off" else max(4096, default))
+    thinking_floor = 12288 if key in ("svg", "svg-load") else 4096
+    opts.max_tokens = args.max_tokens or (default if args.effort == "off" else max(thinking_floor, default))
     min_to = 900 if args.effort not in ("", "off", "none", "default") else 120
     opts.timeout = args.timeout or (900 if panel in AGENTS else max(min_to, opts.max_tokens // 10))
     if panel in AGENTS:
@@ -300,10 +302,17 @@ def save(dest, run):
     print(run["panel"], json.dumps(run["summary"], ensure_ascii=False), flush=True)
 
 
+_JUDGE_LABEL_RE = re.compile(r"^\s*\*{0,2}([ABCD])\*{0,2}\s*[.:)]?\s*(?:\r?\n|$)")
+
+
 def judge_label(match, key):
     if not isinstance(match, dict) or not isinstance(match.get("answer"), str):
         raise ValueError(f"Invalid judge output for {key}")
-    label = match["answer"].strip()
+    raw = match["answer"].strip()
+    label = raw
+    if label not in LABELS:
+        m = _JUDGE_LABEL_RE.match(raw)
+        label = m.group(1) if m else ""
     if (match.get("id") != key or match.get("finish") != "stop"
             or match.get("status") != "pending" or label not in LABELS):
         raise ValueError(f"Invalid judge output for {key}")
@@ -390,7 +399,8 @@ def verify_grade(panel, row, judged):
             raise ValueError("Format failure cannot carry a CAD ratio")
         if status == "pass" and ratio < 0.99:
             try:
-                pred_mag = abs(float(raw_ans.strip()))
+                num_s = grades._extract_cad_scalar(raw_ans)
+                pred_mag = abs(float(num_s)) if num_s is not None else float("inf")
             except (TypeError, ValueError):
                 pred_mag = float("inf")
             if pred_mag >= 0.01:
@@ -558,10 +568,26 @@ def judge(args):
     args.panel = panel
     args.settings = args.engine = args.base_revision = args.pack = args.machine = "matcher"
     result = asyncio.run(qc.run(questions, args, classify=grades.pending))
-    served = qc.check_model(result["rows"])
+    matches = {r["id"]: r for r in result["rows"]}
+    # Retry once for any individual row whose judge output failed strict label parsing (e.g. 1-in-300 prose hiccup).
+    retry_qs = []
+    for q in questions:
+        m_row = matches.get(q["id"])
+        try:
+            judge_label(m_row, q["id"])
+        except ValueError:
+            retry_qs.append({
+                "id": q["id"],
+                "prompt": q["prompt"] + "\n\nIMPORTANT: Output ONLY a single capital letter (A, B, C, or D) on the first line. No other text.",
+            })
+    if retry_qs:
+        retry_res = asyncio.run(qc.run(retry_qs, args, classify=grades.pending))
+        for r_row in retry_res["rows"]:
+            matches[r_row["id"]] = r_row
+        result["wall_s"] = round(float(result.get("wall_s") or 0) + float(retry_res.get("wall_s") or 0), 3)
+    served = qc.check_model(list(matches.values()))
     if served and served in cand_ids:
         raise ValueError("Judge endpoint returned the evaluated model")
-    matches = {r["id"]: r for r in result["rows"]}
     original["judge"] = {"model": args.model, "revision": args.judge_revision, "prompt": digest(template),
                          "request": qc.request_options(args), "concurrency": args.concurrency, "timeout": args.timeout,
                          "served_model": served, "controls": digest(JUDGE_CONTROLS)}

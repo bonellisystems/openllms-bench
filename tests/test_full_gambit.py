@@ -41,11 +41,11 @@ from dashboard.server import DashboardServerHandle
 
 
 class TestFullGambitRuntimeAndSuites(unittest.TestCase):
-    def test_all_4_self_checks_pass_oracle_and_negative_control(self) -> None:
+    def test_all_6_self_checks_pass_oracle_and_negative_control(self) -> None:
         checks = get_self_checks()
         self.assertEqual(
             sorted(checks.keys()),
-            ["livecode_local", "math_grader", "mcq_json_vision_parsers", "voxel_worlds_re"],
+            ["healthbench_rubric", "livecode_local", "math_grader", "mcq_json_vision_parsers", "mlcr_aa_assembly", "voxel_worlds_re"],
         )
         for sid, fn in sorted(checks.items()):
             pos, neg = fn()
@@ -115,9 +115,9 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         self.assertNotIn("Visual Coding & 3D", sc["summary"]["family_scores"])
         self.assertEqual(sc["summary"]["family_scores_reconstructed"]["Visual Coding & 3D"], 75.0)
 
-    def test_dashboard_exposes_28_atomic_zero_overlap_zero_docker_stages(self) -> None:
-        self.assertEqual(len(GAMBIT_CATALOG), 8)
-        self.assertEqual(len(STAGES), 28)
+    def test_dashboard_exposes_30_atomic_zero_overlap_zero_docker_stages(self) -> None:
+        self.assertEqual(len(GAMBIT_CATALOG), 10)
+        self.assertEqual(len(STAGES), 30)
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             with DashboardServerHandle(
@@ -129,7 +129,7 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 data = client.get("/api/presets").json()
                 stages = data["stages"]
                 presets = data["presets"]
-                self.assertEqual(len(stages), 28)
+                self.assertEqual(len(stages), 30)
                 for sid in GAMBIT_CATALOG:
                     self.assertIn(sid, stages)
                 for removed in ("iq_v2", "iq_fast", "iq_headroom", "benchcad_all", "scicode", "enterprise_ops_local"):
@@ -185,8 +185,8 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             vis = Path(td) / "visuals"
             res = run_voxel_worlds_re(fake_client, fast=True, concurrency=4, visuals_dir=vis)
-            self.assertEqual(res["summary"]["passed"], 4)
-            self.assertEqual([r["id"] for r in res["rows"]], [t["id"] for t in VOXEL_WORLD_TASKS[:4]])
+            self.assertEqual(res["summary"]["passed"], 8)
+            self.assertEqual([r["id"] for r in res["rows"]], [t["id"] for t in VOXEL_WORLD_TASKS[:8]])
             for r in res["rows"]:
                 p = vis / r["artifact"]
                 self.assertTrue(p.is_file())

@@ -396,20 +396,22 @@ class TestCloudFrontierCompat(unittest.TestCase):
 
         src = Path(up.__file__).read_text("utf-8")
         self.assertNotIn('"status": "error", "error": trunc_err', src)
-        self.assertGreaterEqual(src.count('"status": "cut", "reason": trunc_err'), 7)
+        self.assertGreaterEqual(src.count('"status": trunc_err[0], "reason": trunc_err[1]'), 9)
         res = summarize_rows(
             "mmmu_pro",
             [
                 {"id": "1", "status": "pass", "completion_tokens": 100, "leaks": 0},
                 {"id": "2", "status": "cut", "reason": "truncated_empty", "completion_tokens": 12288, "leaks": 0},
+                {"id": "3", "status": "refused", "reason": "content_filter", "completion_tokens": 0, "leaks": 0},
             ],
             10.0,
             meta=GAMBIT_CATALOG["mmmu_pro"],
-            expected_n=2,
+            expected_n=3,
         )
         self.assertEqual(res["summary"]["state"], "scored")
-        self.assertEqual(res["summary"]["score_pct"], 50.0)
+        self.assertEqual(res["summary"]["score_pct"], 33.33)
         self.assertEqual(res["summary"]["cuts"], 1)
+        self.assertEqual(res["summary"]["refusals"], 1)
         self.assertEqual(res["summary"]["errors"], 0)
 
     def test_mac_report_renders_without_temperature_or_max_tokens(self) -> None:
@@ -483,6 +485,99 @@ class TestCloudFrontierCompat(unittest.TestCase):
         bad = [str(w.message) for w in caught if "Can't get local object" in str(w.message)]
         self.assertEqual(bad, [])
         self.assertEqual(score, 1)
+
+    def test_forensic_fixes_mcq_judge_cad_tokens_rubric(self) -> None:
+        from benchmarks import mac_bench, mac_grading
+        from benchmarks.suites import GAMBIT_CATALOG, runtime as rt, upstream_public as up
+
+        # 1. extract_mcq handles Opus-style leading bold/formatted letter followed by multilingual explanation
+        self.assertEqual(rt.extract_mcq("**A**\n\nDarwin desconocía la existencia de los genes.", "ABCD"), "A")
+        self.assertEqual(rt.extract_mcq("B.\nExplanation follows here.", "ABCD"), "B")
+        self.assertEqual(rt.extract_mcq("C\nBecause of Newton's law.", "ABCD"), "C")
+        self.assertIsNone(rt.extract_mcq("I\nthink this question is underspecified.", "ABCDEFGHIJ"))
+
+        # 2. judge_answer accepts standalone first-line YES/NO + explanation, still rejects inline hedging
+        fake_j = mock.MagicMock()
+        fake_j.max_tokens = 2048
+        fake_j.chat.return_value = {"content": "YES\n\nThe candidate answer matches the reference.", "finish_reason": "stop"}
+        self.assertTrue(rt.judge_answer("Q?", "ref", "pred", fake_j))
+        fake_j.chat.return_value = {"content": "**NO**\nMissing required value.", "finish_reason": "stop"}
+        self.assertFalse(rt.judge_answer("Q?", "ref", "pred", fake_j))
+        fake_j.chat.return_value = {"content": "YES, but actually wrong", "finish_reason": "stop"}
+        with self.assertRaises(RuntimeError):
+            rt.judge_answer("Q?", "ref", "pred", fake_j)
+
+        # 3. judge_rubric_criteria & HealthBench continuous scoring
+        fake_j.chat.return_value = {
+            "content": '{"results": [{"idx": 0, "met": true}, {"idx": 1, "met": false}, {"idx": 2, "met": false}]}',
+            "finish_reason": "stop",
+        }
+        rubrics = [{"criterion": "a", "points": 10}, {"criterion": "b", "points": 5}, {"criterion": "bad", "points": -8}]
+        flags = rt.judge_rubric_criteria([{"role": "user", "content": "hi"}], "resp", rubrics, fake_j)
+        self.assertEqual(flags, [True, False, False])
+        sc = up.score_healthbench_rubrics(rubrics, flags)
+        self.assertAlmostEqual(sc, 0.6667, places=4)
+        hb_sum = rt.summarize_rows(
+            "healthbench",
+            [{"id": "1", "status": "pass", "rubric_score": 0.8}, {"id": "2", "status": "wrong", "rubric_score": 0.2}],
+            5.0,
+            meta=GAMBIT_CATALOG["healthbench"],
+            expected_n=2,
+        )
+        self.assertEqual(hb_sum["summary"]["score_pct"], 50.0)
+
+        # 4. cad_grade handles markdown bold & standalone numeric lines while keeping strict rejections
+        self.assertEqual(mac_grading.cad_grade({"target": 3.9364}, "**3.9364**")["status"], "pass")
+        self.assertEqual(mac_grading.cad_grade({"target": 1.7136}, "**1.7136**\n\nExplanation here.")["status"], "pass")
+        self.assertEqual(mac_grading.cad_grade({"target": 0}, "Reasoning...\n\n**0**")["status"], "pass")
+        for bad_val in ("NaN", "inf", "2 or 3", "1_0"):
+            self.assertEqual(mac_grading.cad_grade({"target": 2}, bad_val)["status"], "format")
+
+        # 5. mac_bench.judge_label accepts leading-line formatted A/B/C/D and rejects invalid
+        self.assertEqual(
+            mac_bench.judge_label({"id": "aa/1", "finish": "stop", "status": "pending", "answer": "**A**\nExact match."}, "aa/1"),
+            "A",
+        )
+        with self.assertRaises(ValueError):
+            mac_bench.judge_label({"id": "aa/1", "finish": "stop", "status": "pending", "answer": "A or B"}, "aa/1")
+
+        # 6. Cloud effective_max_tokens allows 32768 while local caps at 24576
+        with rt.OpenAICompatClient("http://127.0.0.1:8888/v1", "m", provider="anthropic", effort="medium") as c_cloud:
+            self.assertEqual(c_cloud.effective_max_tokens(16384), 32768)
+        with rt.OpenAICompatClient("http://127.0.0.1:8888/v1", "m", provider="local", effort="low") as c_loc:
+            self.assertEqual(c_loc.effective_max_tokens(16384), 24576)
+
+        # 7. extract_code_block recovers unclosed trailing python fence
+        self.assertEqual(rt.extract_code_block("Here is the code:\n```python\nprint(42)\n", "python"), "print(42)")
+
+        # 8. svg_status extracts fenced ```svg``` pelican drawings while still rejecting scripts/DOCTYPE
+        from benchmarks import quant_panels as qp
+        fenced_svg = 'Here is a pelican:\n```svg\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="20"/></svg>\n```'
+        self.assertEqual(qp.svg_status(fenced_svg), "review")
+        self.assertTrue(qp.extract_svg_markup(fenced_svg).startswith("<svg"))
+        evil_doctype = '<!DOCTYPE svg [<!ENTITY xxe "boom">]><svg xmlns="http://www.w3.org/2000/svg"><circle cx="10" cy="10" r="5"/></svg>'
+        self.assertEqual(qp.svg_status(evil_doctype), "invalid_svg")
+
+    def test_orchestrator_swaps_self_judge_for_haiku_5_5(self) -> None:
+        import tempfile
+        from dashboard import config as dcfg, orchestrator as dorch, state as dstate
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            reg = dcfg.RigRegistry(tmp / "rigs.json")
+            store = dstate.DashboardStore(tmp / "state.db")
+            orch = dorch.Orchestrator(reg, store, runs_root=tmp / "runs")
+            try:
+                _, _, opts, _, _, _ = orch._validate_run_spec({
+                    "rig_id": "anthropic-api",
+                    "model": "claude-haiku-5-5",
+                    "stages": ["omniscience_all"],
+                    "options": {"judge_model": "claude-haiku-5-5", "judge_provider": "anthropic", "judge_api_key_env": "ANTHROPIC_API_KEY"},
+                })
+                self.assertEqual(opts["judge_model"], "claude-haiku-4-5-20251001")
+            finally:
+                orch.shutdown()
+                store.close()
 
 
 if __name__ == "__main__":
