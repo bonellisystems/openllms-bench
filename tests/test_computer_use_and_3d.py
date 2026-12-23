@@ -166,6 +166,63 @@ class TestComputerUseAnd3D(unittest.TestCase):
                 cua_item = next(x for x in vis_res if x["stage"] == "browser_cua_re")
                 self.assertEqual(cua_item["kind"], "screenshot")
 
+    def test_browser_cua_forwards_reasoning_details_and_normalizes_tool_calls(self) -> None:
+        import copy
+
+        seen_calls: list[list[dict]] = []
+        rd = [{"type": "thinking", "thinking": "check button position", "signature": "sig-123"}]
+        replies = [
+            {
+                "content": "",
+                "finish_reason": "tool_calls",
+                "reasoning_details": rd,
+                "tool_calls": [
+                    {"id": "", "type": "function", "function": {"name": "click", "arguments": {"x": 500, "y": 500}}},
+                    {"id": "call_1", "type": "function", "function": {"name": "press_key", "arguments": {"key": "Tab"}}},
+                ],
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "leaks": 0,
+            },
+            {
+                "content": "done",
+                "finish_reason": "tool_calls",
+                "tool_calls": [
+                    {"id": "fin_1", "type": "function", "function": {"name": "finish", "arguments": "{}"}},
+                ],
+                "prompt_tokens": 110,
+                "completion_tokens": 10,
+                "leaks": 0,
+            },
+        ]
+
+        fake_client = mock.MagicMock()
+        fake_client.send_template_kwargs = False
+        fake_client.provider = "anthropic"
+        fake_client.effective_max_tokens.return_value = 16384
+
+        def _fake_chat(msgs, **_kwargs):
+            seen_calls.append(copy.deepcopy(msgs))
+            return replies[len(seen_calls) - 1]
+
+        fake_client.chat.side_effect = _fake_chat
+        task = computer_use.BROWSER_CUA_TASKS[0]
+        row = computer_use._run_cua_episode(fake_client, task)
+        self.assertEqual(row["turns"], 2)
+        self.assertEqual(len(seen_calls), 2)
+        asst_turn1 = seen_calls[1][2]
+        self.assertEqual(asst_turn1["role"], "assistant")
+        self.assertIsNone(asst_turn1["content"])
+        self.assertEqual(asst_turn1["reasoning_details"], rd)
+        tc_ids = [tc["id"] for tc in asst_turn1["tool_calls"]]
+        self.assertEqual(len(set(tc_ids)), 2)
+        self.assertTrue(all(tc_ids))
+        for tc in asst_turn1["tool_calls"]:
+            self.assertIsInstance(tc["function"]["arguments"], str)
+            self.assertIsInstance(json.loads(tc["function"]["arguments"]), dict)
+        tool_msg_ids = [m["tool_call_id"] for m in seen_calls[1][3:5]]
+        self.assertEqual(tool_msg_ids, tc_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

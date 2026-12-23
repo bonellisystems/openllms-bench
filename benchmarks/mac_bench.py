@@ -81,9 +81,19 @@ def options(args, panel):
     key = panel.removesuffix("-all")
     default = {"livecode": 4096, "svg": 8192, "svg-load": 8192, "codeedit": 8192,
                "ifbench": 2048, "omniscience": 512}.get(key, 1024)
-    thinking_floor = 12288 if key in ("svg", "svg-load") else 4096
-    opts.max_tokens = args.max_tokens or (default if args.effort == "off" else max(thinking_floor, default))
-    min_to = 900 if args.effort not in ("", "off", "none", "default") else 120
+    eff_low = str(getattr(args, "effort", "") or "").strip().lower()
+    is_thinking = eff_low not in ("", "off", "none", "default")
+    prov = str(getattr(args, "provider", "local") or "local").strip().lower()
+    is_local = prov in ("local", "openai-compat")
+    if is_thinking:
+        if key in ("svg", "svg-load", "codeedit"):
+            thinking_floor = 24576 if not is_local else 16384
+        else:
+            thinking_floor = 16384 if not is_local else 12288
+    else:
+        thinking_floor = 4096 if eff_low == "default" else default
+    opts.max_tokens = args.max_tokens or max(thinking_floor, default)
+    min_to = 900 if is_thinking else 120
     opts.timeout = args.timeout or (900 if panel in AGENTS else max(min_to, opts.max_tokens // 10))
     if panel in AGENTS:
         opts.concurrency = 1

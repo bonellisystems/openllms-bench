@@ -600,6 +600,25 @@ class TestCloudFrontierCompat(unittest.TestCase):
                 orch.shutdown()
                 store.close()
 
+    def test_mac_bench_options_thinking_floors(self) -> None:
+        from benchmarks import mac_bench as mb
+
+        cloud_med = SimpleNamespace(effort="medium", provider="anthropic", max_tokens=None, timeout=None, concurrency=4)
+        local_med = SimpleNamespace(effort="medium", provider="local", max_tokens=None, timeout=None, concurrency=4)
+        cloud_off = SimpleNamespace(effort="off", provider="anthropic", max_tokens=None, timeout=None, concurrency=4)
+        explicit = SimpleNamespace(effort="medium", provider="anthropic", max_tokens=4096, timeout=None, concurrency=4)
+
+        self.assertEqual(mb.options(cloud_med, "ifbench-all").max_tokens, 16384)
+        self.assertEqual(mb.options(cloud_med, "holdout").max_tokens, 16384)
+        self.assertEqual(mb.options(local_med, "ifbench-all").max_tokens, 12288)
+        self.assertEqual(mb.options(local_med, "holdout").max_tokens, 12288)
+        self.assertEqual(mb.options(cloud_med, "svg").max_tokens, 24576)
+        self.assertEqual(mb.options(local_med, "svg").max_tokens, 16384)
+        self.assertEqual(mb.options(cloud_off, "ifbench-all").max_tokens, 2048)
+        self.assertEqual(mb.options(cloud_off, "holdout").max_tokens, 1024)
+        self.assertEqual(mb.options(cloud_off, "svg").max_tokens, 8192)
+        self.assertEqual(mb.options(explicit, "ifbench-all").max_tokens, 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

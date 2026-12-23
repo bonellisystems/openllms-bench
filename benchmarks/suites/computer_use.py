@@ -1028,6 +1028,8 @@ def _run_cua_episode(
                 {"role": "user", "content": [{"type": "text", "text": f"Task: {task['prompt']}"}, _screenshot_part(shot)]},
             ]
             finished = False
+            used_ids: set[str] = set()
+            next_gen_id = 1
             for _t in range(_CUA_MAX_TURNS):
                 if time.perf_counter() >= deadline:
                     reason = "task_timeout"
@@ -1059,19 +1061,43 @@ def _run_cua_episode(
                     break
 
                 tcs = rep.get("tool_calls") or []
-                asst_msg: dict[str, Any] = {"role": "assistant", "content": rep.get("content") or ""}
-                if tcs:
-                    asst_msg["tool_calls"] = tcs
+                norm_tcs: list[dict[str, Any]] = []
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_copy = dict(tc)
+                    tid = str(tc_copy.get("id") or "").strip()
+                    if not tid or tid in used_ids:
+                        while f"call_{next_gen_id}" in used_ids:
+                            next_gen_id += 1
+                        tid = f"call_{next_gen_id}"
+                        next_gen_id += 1
+                    used_ids.add(tid)
+                    tc_copy["id"] = tid
+                    raw_fn = tc_copy.get("function")
+                    fn = dict(raw_fn) if isinstance(raw_fn, dict) else {}
+                    if isinstance(fn.get("arguments"), dict):
+                        fn["arguments"] = json.dumps(fn["arguments"])
+                    elif fn.get("arguments") is None or fn.get("arguments") == "":
+                        fn["arguments"] = "{}"
+                    tc_copy["function"] = fn
+                    norm_tcs.append(tc_copy)
+
+                asst_msg: dict[str, Any] = {"role": "assistant", "content": rep.get("content") or None}
+                if norm_tcs:
+                    asst_msg["tool_calls"] = norm_tcs
+                if rep.get("reasoning_details"):
+                    asst_msg["reasoning_details"] = rep["reasoning_details"]
                 if rep.get("reasoning_content") and (client.send_template_kwargs or client.provider == "openai-compat"):
                     asst_msg["reasoning_content"] = rep["reasoning_content"]
                 messages.append(asst_msg)
 
-                if not tcs:
+                if not norm_tcs:
                     reason = "stopped_without_finish"
                     break
 
                 tool_outs: list[dict[str, Any]] = []
-                for tc in tcs:
+                for tc in norm_tcs:
                     fn = tc.get("function") or {}
                     tname = str(fn.get("name") or "")
                     try:
@@ -1081,7 +1107,7 @@ def _run_cua_episode(
                     except ValueError:
                         targs = {}
                     res_s, is_fin = _exec_gui_action(page, tname, targs)
-                    tool_outs.append({"role": "tool", "tool_call_id": str(tc.get("id") or f"call_{turns}"), "content": res_s})
+                    tool_outs.append({"role": "tool", "tool_call_id": str(tc["id"]), "content": res_s})
                     if is_fin:
                         finished = True
                         break
