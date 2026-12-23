@@ -1252,7 +1252,7 @@ def judge_answer(
             messages + [{"role": "user", "content": "Reply with ONLY one word on the first line: YES or NO."}]
         )
         res = judge_client.chat(req_msgs, temperature=0.0, max_tokens=max(64, int(judge_client.max_tokens)))
-        if res.get("finish_reason") == "length":
+        if res.get("finish_reason") in ("length", "max_tokens"):
             raise RuntimeError("Judge response truncated at max_tokens")
         ans = str(res.get("content") or "")
         last_ans = ans
@@ -1296,7 +1296,7 @@ def judge_rubric_criteria(
                 messages + [{"role": "user", "content": f"Output ONLY compact JSON with key 'results' containing {n} objects with integer 'idx' (0..{n - 1}) and boolean 'met'. No extra prose."}]
             )
             res = judge_client.chat(req_msgs, temperature=0.0, max_tokens=tok_budget)
-            if res.get("finish_reason") == "length":
+            if res.get("finish_reason") in ("length", "max_tokens"):
                 last_err = "Rubric judge response truncated at max_tokens"
                 continue
             last_raw = str(res.get("content") or "")

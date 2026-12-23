@@ -22,4 +22,5 @@ openpyxl>=3.1.0
 python-pptx>=1.0.0
 python-docx>=1.1.0
 pypdf>=5.0.0
+tzdata>=2024.1
 instruction_following_eval @ git+https://github.com/josejg/instruction_following_eval.git@0c495b2f95155e8b10acb919ae283bfb4d5be6e2
