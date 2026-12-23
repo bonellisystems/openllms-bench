@@ -223,6 +223,143 @@ class TestComputerUseAnd3D(unittest.TestCase):
         tool_msg_ids = [m["tool_call_id"] for m in seen_calls[1][3:5]]
         self.assertEqual(tool_msg_ids, tc_ids)
 
+    def test_repo_no_undefined_names_ast(self) -> None:
+        import ast
+        import builtins
+
+        builtin_names = set(dir(builtins)) | {
+            "__file__", "__name__", "__doc__", "__package__", "__spec__", "__annotations__",
+        }
+
+        def target_names(node: ast.AST) -> set[str]:
+            return {
+                n.id for n in ast.walk(node)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))
+            }
+
+        def collect_walrus_targets(node: ast.AST) -> set[str]:
+            out: set[str] = set()
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(child, ast.NamedExpr) and isinstance(child.target, ast.Name):
+                    out.add(child.target.id)
+                out |= collect_walrus_targets(child)
+            return out
+
+        def collect_assigned(node: ast.AST) -> set[str]:
+            names: set[str] = set()
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(child.name)
+                    continue
+                if isinstance(child, ast.Import):
+                    for a in child.names:
+                        names.add(a.asname or a.name.split(".")[0])
+                    continue
+                if isinstance(child, ast.ImportFrom):
+                    for a in child.names:
+                        if a.name != "*":
+                            names.add(a.asname or a.name)
+                    continue
+                if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                    names.add(child.id)
+                elif isinstance(child, ast.ExceptHandler) and child.name:
+                    names.add(child.name)
+                elif isinstance(child, ast.arg):
+                    names.add(child.arg)
+                elif isinstance(child, (ast.Global, ast.Nonlocal)):
+                    names.update(child.names)
+                elif isinstance(child, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    names |= collect_walrus_targets(child)
+                    continue
+                elif isinstance(child, ast.Lambda):
+                    continue
+                names |= collect_assigned(child)
+            return names
+
+        def check_file(path: Path) -> list[tuple[int, str]]:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+            issues: list[tuple[int, str]] = []
+
+            def visit(node: ast.AST, scopes: list[set[str]]) -> None:
+                if isinstance(node, ast.Module):
+                    s = collect_assigned(node)
+                    for c in ast.iter_child_nodes(node):
+                        visit(c, scopes + [s])
+                    return
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for d in node.decorator_list:
+                        visit(d, scopes)
+                    for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+                        visit(d, scopes)
+                    local = collect_assigned(node)
+                    for a in (node.args.posonlyargs + node.args.args + node.args.kwonlyargs):
+                        local.add(a.arg)
+                    if node.args.vararg:
+                        local.add(node.args.vararg.arg)
+                    if node.args.kwarg:
+                        local.add(node.args.kwarg.arg)
+                    for stmt in node.body:
+                        visit(stmt, scopes + [local])
+                    return
+                if isinstance(node, ast.ClassDef):
+                    for d in node.decorator_list:
+                        visit(d, scopes)
+                    for b in node.bases:
+                        visit(b, scopes)
+                    for kw in node.keywords:
+                        visit(kw.value, scopes)
+                    cls_s = collect_assigned(node)
+                    for stmt in node.body:
+                        visit(stmt, scopes + [cls_s])
+                    return
+                if isinstance(node, ast.Lambda):
+                    for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+                        visit(d, scopes)
+                    local = {a.arg for a in (node.args.posonlyargs + node.args.args + node.args.kwonlyargs)}
+                    if node.args.vararg:
+                        local.add(node.args.vararg.arg)
+                    if node.args.kwarg:
+                        local.add(node.args.kwarg.arg)
+                    visit(node.body, scopes + [local])
+                    return
+                if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    comp_s: set[str] = set()
+                    for gen in node.generators:
+                        visit(gen.iter, scopes + [comp_s])
+                        comp_s |= target_names(gen.target)
+                        for cond in gen.ifs:
+                            visit(cond, scopes + [comp_s])
+                    if isinstance(node, ast.DictComp):
+                        visit(node.key, scopes + [comp_s])
+                        visit(node.value, scopes + [comp_s])
+                    else:
+                        visit(node.elt, scopes + [comp_s])
+                    return
+                if isinstance(node, ast.AnnAssign):
+                    if node.value is not None:
+                        visit(node.value, scopes)
+                    return
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    if node.id not in builtin_names and not any(node.id in s for s in scopes):
+                        issues.append((node.lineno, node.id))
+                    return
+                for c in ast.iter_child_nodes(node):
+                    visit(c, scopes)
+
+            visit(tree, [])
+            return issues
+
+        repo_root = Path(__file__).resolve().parent.parent
+        all_issues: dict[str, list[tuple[int, str]]] = {}
+        for folder in ("benchmarks", "dashboard"):
+            for py_path in sorted((repo_root / folder).rglob("*.py")):
+                iss = check_file(py_path)
+                if iss:
+                    all_issues[str(py_path.relative_to(repo_root))] = iss
+        self.assertEqual(all_issues, {}, f"Undefined names detected: {all_issues}")
+
 
 if __name__ == "__main__":
     unittest.main()

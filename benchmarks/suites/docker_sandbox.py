@@ -2423,7 +2423,7 @@ def run_swebench_verified_docker(
     import pyarrow.parquet as pq
 
     meta = GAMBIT_CATALOG["swebench_verified_docker"]
-    ok_dk, dk_info = check_docker_daemon()
+    ok_dk, dk_info = _check_docker()
     if not ok_dk:
         raise RuntimeError(f"Docker daemon unavailable for swebench_verified_docker: {dk_info}")
     cap = meta["fast_n"] if fast else meta["default_n"]

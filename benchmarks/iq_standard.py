@@ -1006,9 +1006,9 @@ def main() -> int:
     if not args.dry_run and not args.from_eval_dir and args.provider in ("local", "openai-compat") and not args.url:
         ap.error("--url is required for provider=%r unless --from-eval-dir or --dry-run is provided" % args.provider)
     try:
-        from provider_router import default_auth_mode_for
+        from provider_router import default_auth_mode_for, is_cli_provider
     except ImportError:
-        from benchmarks.provider_router import default_auth_mode_for
+        from benchmarks.provider_router import default_auth_mode_for, is_cli_provider
     args.auth_mode = args.auth_mode or default_auth_mode_for(args.provider)
     effort_sent = bool(args.send_effort and args.effort not in ("", "default"))
     if not args.dry_run and not args.from_eval_dir and args.effort not in ("", "default") and not effort_sent:
