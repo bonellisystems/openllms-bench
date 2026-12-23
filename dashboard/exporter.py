@@ -89,7 +89,11 @@ def _pillar_pct(run: dict[str, Any] | None, pid: str) -> float | None:
     summ = run.get("summary") or {}
     pillars = summ.get("pillars") or {}
     p = pillars.get(pid)
-    if isinstance(p, dict) and _is_finite_num(p.get("score_pct")):
+    if not isinstance(p, dict) or p.get("eligible") is False:
+        return None
+    if pid in ("bbeh_extra_hard", "livebench", "musr_deductive") and p.get("is_fast") is True:
+        return None
+    if _is_finite_num(p.get("score_pct")):
         return float(p["score_pct"])
     return None
 

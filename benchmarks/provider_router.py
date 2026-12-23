@@ -64,7 +64,7 @@ DEFAULT_API_KEY_ENVS: dict[str, tuple[str, ...]] = {
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@", re.IGNORECASE),
-    re.compile(r"(x-api-key\s*[:=]\s*)[A-Za-z0-9._\-~+/=]{8,}", re.IGNORECASE),
+    re.compile(r"((?:x-api-key|api[_-]?key)[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9._\-~+/=]{8,}", re.IGNORECASE),
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}", re.IGNORECASE),
     re.compile(r"([?&](?:api_?key|key|token)=)[^&\s\"']+", re.IGNORECASE),
     re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{12,}(?![A-Za-z0-9_\-])"),
@@ -136,7 +136,7 @@ def normalize_v1_url(url: str) -> str:
             break
     if not path:
         path = "/v1"
-    elif not (path.endswith("/v1") or path.endswith("/v1beta/openai") or path.endswith("/endpoints/openapi")):
+    elif not (re.search(r"/v\d+$", path) or path.endswith("/v1beta/openai") or path.endswith("/endpoints/openapi")):
         path += "/v1"
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
@@ -492,16 +492,17 @@ def resolve_inspect_target(
 
     if p == "google" and am == "oauth_adc":
         # Inspect natively supports Vertex AI via ADC when GOOGLE_CLOUD_PROJECT is configured.
-        key = ""
-        if token_cmd:
-            key = _fetch_token_via_cmd(token_cmd)
-        elif api_key_env:
-            val = os.environ.get(api_key_env, "").strip()
-            if not val:
-                raise ValueError(f"Environment variable {api_key_env!r} is not set for auth_mode='oauth_adc'")
-            key = val
-        elif api_key and api_key != "local":
-            key = api_key
+        if token_cmd or api_key_env:
+            return {
+                "model_spec": f"openai-api/google-vertex/{model}",
+                "base_url": "",
+                "api_key": "",
+                "transport": "oauth-adc",
+                "needs_bridge": True,
+                "bridge_mode": "google-vertex",
+                "send_template_kwargs": False,
+            }
+        key = api_key if (api_key and api_key != "local") else ""
         return {
             "model_spec": f"google/vertex/{model}",
             "base_url": normalize_v1_url(url) if url else "",

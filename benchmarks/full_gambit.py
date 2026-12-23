@@ -45,10 +45,14 @@ def run_self_checks() -> int:
     failed = 0
     print(f"=== Full Gambit Oracle & Negative-Control Self-Check ({len(checks)} checks) ===")
     for sid, fn in sorted(checks.items()):
-        pos, neg = fn()
-        ok = bool(pos and neg)
-        status = "PASS" if ok else "FAIL"
-        print(f"  {sid:26s} | oracle={pos} | neg_ctrl={neg} | {status}")
+        try:
+            pos, neg = fn()
+            ok = bool(pos and neg)
+            status = "PASS" if ok else "FAIL"
+            print(f"  {sid:26s} | oracle={pos} | neg_ctrl={neg} | {status}")
+        except Exception as exc:
+            ok = False
+            print(f"  {sid:26s} | ERROR: {redact_secrets(str(exc))[:160]} | FAIL")
         if not ok:
             failed += 1
     return 0 if failed == 0 else 1
@@ -99,6 +103,12 @@ def main() -> int:
     if args.check:
         return run_self_checks()
 
+    args.provider = str(args.provider or "local").strip().lower()
+    args.model = str(args.model or "").strip()
+    args.judge_provider = str(args.judge_provider or "").strip().lower()
+    args.judge_model = str(args.judge_model or "").strip()
+    args.judge_url = str(args.judge_url or "").strip()
+    args.judge_api_key_env = str(args.judge_api_key_env or "").strip()
     if not args.suite or not args.model:
         ap.error("--suite and --model are required unless --list or --check is specified")
     raw_ids = [s.strip() for s in args.suite.split(",") if s.strip()]
@@ -129,10 +139,26 @@ def main() -> int:
         ap.error("--judge-model is required when --judge-url is provided")
     if args.judge_provider and not args.judge_model:
         ap.error("--judge-model is required when --judge-provider is provided")
+    if args.judge_api_key_env and not args.judge_model:
+        ap.error("--judge-model is required when --judge-api-key-env is provided")
     if args.judge_api_key_env and not os.environ.get(args.judge_api_key_env, "").strip():
         ap.error(f"--judge-api-key-env {args.judge_api_key_env!r} is not set in environment")
     if args.judge_model and args.judge_model.strip().lower() == args.model.strip().lower():
         ap.error("Judge model cannot match candidate model (self-judging is forbidden)")
+    if args.provider not in PROVIDERS:
+        ap.error(f"Unsupported --provider {args.provider!r}")
+    if is_cli_provider(args.provider):
+        from benchmarks.provider_router import find_cli_binary
+        _bin_name = {"cli-claude": "claude", "cli-gemini": "gemini", "cli-codex": "codex"}.get(args.provider, "")
+        if not find_cli_binary(_bin_name, override_path=args.cli_path):
+            ap.error(f"CLI binary not found for --provider {args.provider!r}")
+    else:
+        cand_auth = args.auth_mode or default_auth_mode_for(args.provider)
+        if args.provider not in ("local", "openai-compat") or args.api_key_env:
+            try:
+                resolve_api_key(args.provider, api_key_env=args.api_key_env, auth_mode=cand_auth)
+            except (ValueError, RuntimeError) as exc:
+                ap.error(f"Credentials preflight failed for --provider {args.provider!r}: {redact_secrets(str(exc))}")
     if args.judge_model:
         j_pref_prov = args.judge_provider.strip() or ("openai-compat" if args.judge_url.strip() else "local")
         if j_pref_prov not in PROVIDERS:
@@ -222,12 +248,13 @@ def main() -> int:
                 auth_mode="none" if (j_prov in ("local", "openai-compat") and not args.judge_api_key_env) else "",
                 api_key_env=args.judge_api_key_env,
             )
+            j_timeout = float(max(180, args.timeout))
             if j_tgt["needs_bridge"]:
                 j_bridge = BridgeHandle(
                     j_tgt["bridge_mode"],
                     default_model=args.judge_model,
-                    max_concurrency=2 if j_tgt["bridge_mode"].startswith("cli-") else 4,
-                    timeout_s=max(120, args.timeout),
+                    max_concurrency=2 if j_tgt["bridge_mode"].startswith("cli-") else max(4, eff_concurrency),
+                    timeout_s=int(j_timeout),
                     api_key_env=args.judge_api_key_env,
                     upstream_url=args.judge_url if j_tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.judge_url else "",
                 )
@@ -242,8 +269,9 @@ def main() -> int:
                     api_key=j_key,
                     provider=j_prov,
                     effort="default",
-                    timeout_s=120.0,
+                    timeout_s=j_timeout,
                     max_tokens=2048,
+                    max_connections=max(16, eff_concurrency),
                     no_template_kwargs=not j_tgt["send_template_kwargs"],
                 )
             )
@@ -264,19 +292,21 @@ def main() -> int:
             )
         )
         for sid in stage_ids:
-            runner = get_stage_runner(sid)
             meta = GAMBIT_CATALOG[sid]
             total_hint = meta["fast_n"] if args.fast else meta["default_n"]
             dest = Path(args.out) if (len(stage_ids) == 1 and args.out) else (Path(args.out_dir or ".") / f"{sid}.json")
             vis_dir = Path(args.visuals_dir) if args.visuals_dir else (dest.parent / "visuals" / dest.stem)
+            last_completed = 0
             emitter.emit(sid, status="running", pillar=sid, completed=0, total=total_hint, message=f"Starting {meta['name']}")
 
             def _cb(ev: dict[str, Any], _s=sid) -> None:
+                nonlocal last_completed
+                last_completed = int(ev.get("completed") or 0)
                 emitter.emit(
                     _s,
                     status=str(ev.get("status") or "running"),
                     pillar=str(ev.get("pillar") or _s),
-                    completed=int(ev.get("completed") or 0),
+                    completed=last_completed,
                     total=int(ev.get("total") or total_hint),
                     score_pct=ev.get("score_pct"),
                     tps=ev.get("tps"),
@@ -289,6 +319,7 @@ def main() -> int:
                 )
 
             try:
+                runner = get_stage_runner(sid)
                 result = runner(
                     client,
                     fast=args.fast,
@@ -315,13 +346,18 @@ def main() -> int:
                 }
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.stem}_", suffix=".tmp")
+                replaced = False
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as tf:
                         tf.write(json.dumps(result, indent=2, allow_nan=False) + "\n")
                     Path(tmp_name).replace(dest)
-                except Exception:
-                    Path(tmp_name).unlink(missing_ok=True)
-                    raise
+                    replaced = True
+                finally:
+                    if not replaced:
+                        try:
+                            Path(tmp_name).unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 s = result["summary"]
                 ok_suite = s["state"] == "scored"
                 if not ok_suite:
@@ -331,7 +367,7 @@ def main() -> int:
                     status="done" if ok_suite else "failed",
                     pillar=sid,
                     completed=s["n"],
-                    total=s["n"],
+                    total=max(total_hint, s["n"]),
                     score_pct=s["score_pct"],
                     tps=s["tps"],
                     wall_s=s.get("wall_s"),
@@ -346,7 +382,7 @@ def main() -> int:
             except Exception as exc:
                 any_failed = True
                 msg = redact_secrets(str(exc))
-                emitter.emit(sid, status="failed", pillar=sid, completed=0, total=total_hint, errors=1, message=msg[:240])
+                emitter.emit(sid, status="failed", pillar=sid, completed=last_completed, total=total_hint, errors=1, message=msg[:240])
                 print(f"[{sid}] FAILED: {msg}", file=sys.stderr, flush=True)
     return 1 if any_failed else 0
 

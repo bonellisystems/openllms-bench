@@ -1,16 +1,19 @@
 """Interactive 3D Voxel World Showcase with real Three.js import & Node JS syntax checks."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
 
 from . import GAMBIT_CATALOG
+from .open_re import _strip_js_comments_and_strings
 from .runtime import OpenAICompatClient, extract_html_document, redact_secrets, row_telemetry, run_parallel, summarize_rows
 
 _VOXEL_SUFFIX = (
@@ -33,17 +36,10 @@ VOXEL_WORLD_TASKS: list[dict[str, Any]] = [
     {"id": "vox_autumn_cabin", "title": "Autumn Forest Cabin", "theme": "autumn", "prompt": "Build an interactive 3D voxel Autumn Forest Cabin with a timber log cabin, smoking chimney, warm glowing windows, red/orange/gold voxel foliage trees, and a winding river bridge." + _VOXEL_SUFFIX},
 ]
 
-_STUB_COMMENT_RE = re.compile(
-    r"(?<!:)//[^\n]*\b(?:TODO|FIXME|PLACEHOLDER)\b|/\*[\s\S]*?\b(?:TODO|FIXME|PLACEHOLDER)\b[\s\S]*?\*/|<!--[^>]*\b(?:TODO|FIXME|PLACEHOLDER)\b",
-    re.IGNORECASE,
-)
-_THREE_IMPORT_RE = re.compile(
-    r"(?:three(?:\.min|\.module)?\.js|from\s+['\"](?:three|https?://esm\.sh/three[^'\"]*)['\"]|\"three\"\s*:)",
-    re.IGNORECASE,
-)
+_STUB_KW_RE = re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER)\b", re.IGNORECASE)
+_THREE_URL_RE = re.compile(r"(?:three(?:\.module)?(?:\.min)?\.js|https?://esm\.sh/three\b)", re.IGNORECASE)
 _LEGACY_THREE_R150_RE = re.compile(r"three@0\.1[5-9]\d(?:\.\d+)?/examples/js/", re.IGNORECASE)
-_INLINE_SCRIPT_RE = re.compile(r"<script(?P<attrs>[^>]*)>(?P<body>.*?)</script>", re.IGNORECASE | re.DOTALL)
-_JS_COMMENT_RE = re.compile(r"(?<!:)//[^\n]*|/\*[\s\S]*?\*/")
+_BARE_THREE_IMPORT_RE = re.compile(r"\bfrom\s+['\"]three(?:/[^'\"]*)?['\"]|\bimport\s+['\"]three(?:/[^'\"]*)?['\"]")
 _REQUIRED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Scene", re.compile(r"\bScene\b")),
     ("Camera", re.compile(r"\b(?:Perspective|Orthographic)Camera\b")),
@@ -54,19 +50,97 @@ _REQUIRED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("requestAnimationFrame", re.compile(r"\brequestAnimationFrame\b")),
     ("resize", re.compile(r"\bresize\b", re.IGNORECASE)),
 )
-
-
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _JS_MIME_TYPES = {
     "text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript", "module",
 }
 
 
-def _extract_script_type(attrs: str) -> str:
-    m = re.search(r"\btype\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))", attrs, re.I)
-    if not m:
-        return ""
-    return (m.group(1) or m.group(2) or m.group(3) or "").strip().lower().split(";", 1)[0].strip()
+class _VoxelHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.has_stub = False
+        self.has_three_src = False
+        self.has_legacy_three = False
+        self.importmap_has_three = False
+        self.scripts: list[tuple[str, str]] = []
+        self._tpl_depth = 0
+        self._in_script = False
+        self._script_type = ""
+        self._script_skip = False
+        self._is_importmap = False
+        self._script_buf: list[str] = []
+
+    def handle_comment(self, data: str) -> None:
+        if _STUB_KW_RE.search(data):
+            self.has_stub = True
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        ad = {k.lower(): (v or "") for k, v in attrs}
+        in_tpl = self._tpl_depth > 0
+        if t == "template":
+            self._tpl_depth += 1
+            return
+        if t == "script":
+            stype = ad.get("type", "").strip().lower().split(";", 1)[0].strip()
+            src = ad.get("src", "").strip()
+            if src:
+                if not in_tpl:
+                    if _LEGACY_THREE_R150_RE.search(src):
+                        self.has_legacy_three = True
+                    if _THREE_URL_RE.search(src):
+                        self.has_three_src = True
+                self._in_script = True
+                self._script_skip = True
+                self._is_importmap = False
+            elif stype == "importmap":
+                self._in_script = True
+                self._script_skip = in_tpl
+                self._is_importmap = not in_tpl
+                self._script_buf = []
+            elif stype and stype not in _JS_MIME_TYPES:
+                self._in_script = True
+                self._script_skip = True
+                self._is_importmap = False
+            elif "nomodule" in ad and stype != "module":
+                self._in_script = True
+                self._script_skip = True
+                self._is_importmap = False
+            else:
+                self._in_script = True
+                self._script_type = stype
+                self._script_skip = in_tpl
+                self._is_importmap = False
+                self._script_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "template" and self._tpl_depth > 0:
+            self._tpl_depth -= 1
+        elif t == "script" and self._in_script:
+            body = "".join(self._script_buf)
+            if self._is_importmap and body.strip():
+                try:
+                    im = json.loads(body)
+                    imports = im.get("imports") if isinstance(im, dict) else None
+                    if isinstance(imports, dict):
+                        three_val = str(imports.get("three") or "")
+                        if _LEGACY_THREE_R150_RE.search(three_val):
+                            self.has_legacy_three = True
+                        if three_val and _THREE_URL_RE.search(three_val):
+                            self.importmap_has_three = True
+                except ValueError:
+                    pass
+            elif not self._script_skip and body.strip():
+                self.scripts.append((self._script_type, body))
+            self._in_script = False
+            self._script_skip = False
+            self._is_importmap = False
+            self._script_buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and (not self._script_skip or self._is_importmap):
+            self._script_buf.append(data)
 
 
 _NODE_CLASSIC_SCRIPT_CHECK = (
@@ -76,17 +150,22 @@ _NODE_CLASSIC_SCRIPT_CHECK = (
 )
 
 
-def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str, bool]:
+def _check_js_syntax(scripts: list[tuple[str, str]], *, deadline: float | None = None) -> tuple[bool, str, bool]:
     """Return (ok, reason, is_infra_error)."""
     node_bin = shutil.which("node")
     if not node_bin:
         return False, "node_missing", True
+    if len(scripts) > 16:
+        return False, "too_many_scripts", False
+    end_at = (time.monotonic() + 10.0) if deadline is None else deadline
     checked = 0
-    for idx, (attrs, body) in enumerate(scripts):
+    for idx, (stype, body) in enumerate(scripts):
         if not body.strip():
             continue
+        rem = end_at - time.monotonic()
+        if rem <= 0.2:
+            return False, f"js_syntax_timeout script#{idx}", True
         checked += 1
-        stype = _extract_script_type(attrs)
         suffix = ".mjs" if stype == "module" else ".js"
         fd, tmp_name = tempfile.mkstemp(suffix=suffix)
         tmp_path = Path(tmp_name)
@@ -100,7 +179,7 @@ def _check_js_syntax(scripts: list[tuple[str, str]]) -> tuple[bool, str, bool]:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=5.0,
+                timeout=min(5.0, rem),
                 check=False,
             )
             if proc.returncode != 0:
@@ -130,39 +209,52 @@ def _check_voxel_world(text: str) -> tuple[bool, str]:
 
 
 def _check_voxel_world_detailed(text: str) -> tuple[bool, str, bool]:
-    """Deterministically verify single-file Three.js voxel HTML (comments stripped, executable JS checked)."""
+    """Deterministically verify single-file Three.js voxel HTML (HTMLParser + JS lexer + importmap check)."""
+    deadline = time.monotonic() + 10.0
     html_doc = extract_html_document(text)
     low = html_doc.casefold()
     if len(html_doc) < 500 or "<html" not in low or "</html>" not in low:
         return False, "incomplete_html", False
-    # Strip HTML comments so commented-out code cannot satisfy structural checks.
-    no_comments = _HTML_COMMENT_RE.sub("", html_doc)
-    if _STUB_COMMENT_RE.search(html_doc):
+    parser = _VoxelHTMLParser()
+    parser.feed(html_doc)
+    parser.close()
+    if parser.has_stub:
         return False, "stub_comment", False
-    if not _THREE_IMPORT_RE.search(no_comments):
-        return False, "missing_three_import", False
-    if _LEGACY_THREE_R150_RE.search(no_comments):
+    if parser.has_legacy_three:
         return False, "legacy_three_r150_path", False
-
-    inline_scripts: list[tuple[str, str]] = []
-    for m in _INLINE_SCRIPT_RE.finditer(no_comments):
-        attrs = m.group("attrs") or ""
-        if re.search(r"\bsrc\s*=", attrs, re.I):
-            continue
-        stype = _extract_script_type(attrs)
-        if stype and stype not in _JS_MIME_TYPES:
-            continue
-        body = m.group("body") or ""
-        if body.strip():
-            inline_scripts.append((attrs, body))
-    if not inline_scripts:
+    if not parser.scripts:
         return False, "missing_inline_script", False
-    # Strip JS comments before checking required Three.js patterns inside executable JS bodies.
-    exec_js = _JS_COMMENT_RE.sub("", "\n".join(body for _, body in inline_scripts))
+    code_parts: list[str] = []
+    has_direct_three_mod = False
+    uses_bare_three = False
+    has_resize_str = False
+    from .open_re import _JS_STR_TLS
+    for stype, body in parser.scripts:
+        if _LEGACY_THREE_R150_RE.search(body):
+            return False, "legacy_three_r150_path", False
+        if _BARE_THREE_IMPORT_RE.search(body):
+            uses_bare_three = True
+        if stype == "module" and _THREE_URL_RE.search(body):
+            has_direct_three_mod = True
+        code_only, comments = _strip_js_comments_and_strings(body)
+        if any(_STUB_KW_RE.search(cm) for cm in comments):
+            return False, "stub_comment", False
+        if any(s.strip().lower() == "resize" for s in getattr(_JS_STR_TLS, "lits", ())):
+            has_resize_str = True
+        code_parts.append(code_only)
+    if uses_bare_three and not parser.importmap_has_three:
+        return False, "missing_three_importmap", False
+    if not (parser.has_three_src or parser.importmap_has_three or has_direct_three_mod):
+        return False, "missing_three_import", False
+    exec_js = "\n".join(code_parts)
     for label, pat in _REQUIRED_PATTERNS:
+        if label == "resize":
+            if not (pat.search(exec_js) or (has_resize_str and re.search(r"\baddEventListener\s*\(", exec_js))):
+                return False, "missing_resize", False
+            continue
         if not pat.search(exec_js):
             return False, f"missing_{label.lower()}", False
-    return _check_js_syntax(inline_scripts)
+    return _check_js_syntax(parser.scripts, deadline=deadline)
 
 
 def _emit(
@@ -241,8 +333,9 @@ def run_voxel_worlds_re(
                 }
             html_doc = extract_html_document(rep["content"])
             ok, reason, is_infra = _check_voxel_world_detailed(html_doc)
-            if not ok and fin == "length" and reason == "incomplete_html":
+            if fin in ("length", "max_tokens"):
                 st = "cut"
+                ok = False
             else:
                 st = "pass" if ok else ("error" if is_infra else "wrong")
             row: dict[str, Any] = {
@@ -272,7 +365,7 @@ def run_voxel_worlds_re(
                     try:
                         out_html.unlink(missing_ok=True)
                     except OSError:
-                        pass
+                        row["artifact_cleanup_failed"] = True
             return row
         except Exception as exc:
             if out_html is not None:

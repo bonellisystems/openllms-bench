@@ -71,11 +71,13 @@ def _compare_runs(store: DashboardStore, ref: str, cand: str) -> tuple[int, dict
     all_pids = sorted(set(r_pillars.keys()) | set(c_pillars.keys()))
     pillar_deltas: dict[str, Any] = {}
     for pid in all_pids:
-        rv = (r_pillars.get(pid) or {}).get("score_pct")
-        cv = (c_pillars.get(pid) or {}).get("score_pct")
+        rp_d = r_pillars.get(pid) if isinstance(r_pillars.get(pid), dict) else {}
+        cp_d = c_pillars.get(pid) if isinstance(c_pillars.get(pid), dict) else {}
+        rv = None if rp_d.get("eligible") is False else rp_d.get("score_pct")
+        cv = None if cp_d.get("eligible") is False else cp_d.get("score_pct")
         delta = (
             round(float(cv) - float(rv), 2)
-            if isinstance(rv, (int, float)) and isinstance(cv, (int, float))
+            if isinstance(rv, (int, float)) and not isinstance(rv, bool) and isinstance(cv, (int, float)) and not isinstance(cv, bool)
             else None
         )
         pillar_deltas[pid] = {"reference": rv, "candidate": cv, "delta_pp": delta}

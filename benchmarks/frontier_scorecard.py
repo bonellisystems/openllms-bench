@@ -165,25 +165,55 @@ def _extract_holdout_area_breakdown(doc: dict[str, Any]) -> dict[str, dict[str, 
 def _extract_holdout_metrics(doc: dict[str, Any]) -> dict[str, Any]:
     """Normalize either mac_bench holdout.json (openllms-mac/5) or quant_compare holdout.json (openllms-paired/5)."""
     schema = str(doc.get("schema") or "")
-    rows = doc.get("rows") or []
+    rows = doc.get("rows")
+    if not isinstance(rows, list):
+        return {
+            "source_schema": schema,
+            "state": "invalid",
+            "n": 0,
+            "n_scored": 0,
+            "solved": None,
+            "score_pct": None,
+            "wall_clock_s": _finite_num(doc.get("wall_s")),
+            "areas": {},
+            "error_count": 0,
+        }
     total = len(rows)
     ids_ok = _has_unique_row_ids(rows)
+
+    def _nn_int(v: Any) -> int | None:
+        return v if (isinstance(v, int) and not isinstance(v, bool) and v >= 0) else None
+
     if schema.startswith("openllms-mac/"):
-        summ = doc.get("summary") or {}
-        counts = summ.get("outcomes") or {}
-        state = str(summ.get("state") or "unknown")
-        has_err = (
-            total == 0
-            or not ids_ok
-            or int(counts.get("error") or 0) > 0
-            or int(counts.get("pending") or 0) > 0
-            or int(counts.get("timeout") or 0) > 0
-        )
-        eff_state = "invalid" if has_err else state
-        solved = summ.get("solved")
-        pass_pct = _finite_num(summ.get("pass_pct"))
-        if pass_pct is None and isinstance(solved, int) and not isinstance(solved, bool) and total > 0:
+        raw_summ = doc.get("summary")
+        summ = raw_summ if isinstance(raw_summ, dict) else None
+        raw_counts = summ.get("outcomes") if summ is not None else None
+        counts = raw_counts if isinstance(raw_counts, dict) else None
+        state = str(summ.get("state") or "unknown") if summ is not None else "invalid"
+        bad_counts = summ is None or counts is None
+        if counts is not None:
+            for k in ("error", "pending", "timeout"):
+                v = counts.get(k)
+                if v is not None:
+                    iv = _nn_int(v)
+                    if iv is None or iv > 0:
+                        bad_counts = True
+        row_bad = any(not isinstance(r, dict) or r.get("status") in ("error", "pending", "timeout") for r in rows)
+        row_err_cnt = sum(1 for r in rows if isinstance(r, dict) and r.get("status") in ("error", "timeout"))
+        sum_err_cnt = sum((_nn_int(counts.get(k)) or 0) for k in ("error", "timeout")) if counts is not None else 0
+        err_count = max(sum_err_cnt, row_err_cnt)
+        has_err = total == 0 or not ids_ok or bad_counts or row_bad
+        solved = summ.get("solved") if summ is not None else None
+        pass_pct = _finite_num(summ.get("pass_pct")) if summ is not None else None
+        if total > 0 and not has_err and all(isinstance(r, dict) and isinstance(r.get("status"), str) for r in rows):
+            recomp_pct = round(100.0 * sum(1 for r in rows if r["status"] == "pass") / total, 2)
+            if pass_pct is not None and abs(pass_pct - recomp_pct) > 0.15:
+                has_err = True
+            elif pass_pct is None:
+                pass_pct = recomp_pct
+        elif pass_pct is None and isinstance(solved, int) and not isinstance(solved, bool) and total > 0:
             pass_pct = round(100.0 * solved / total, 2)
+        eff_state = "invalid" if has_err else state
         return {
             "source_schema": schema,
             "state": eff_state,
@@ -193,15 +223,28 @@ def _extract_holdout_metrics(doc: dict[str, Any]) -> dict[str, Any]:
             "score_pct": pass_pct if eff_state == "scored" else None,
             "wall_clock_s": _finite_num(doc.get("wall_s")),
             "areas": _extract_holdout_area_breakdown(doc),
+            "error_count": err_count,
         }
     if schema.startswith("openllms-paired/"):
-        summ = qc.summary(doc) if rows else {}
-        counts = summ.get("outcomes") or {}
-        has_err = (
-            total == 0
-            or not ids_ok
-            or any(int(counts.get(k) or 0) > 0 for k in ("error", "pending", "timeout"))
-        )
+        summ_err = False
+        try:
+            summ = qc.summary(doc) if rows else {}
+        except Exception:
+            summ = {}
+            summ_err = True
+        counts = summ.get("outcomes") if isinstance(summ.get("outcomes"), dict) else {}
+        row_bad = any(not isinstance(r, dict) or r.get("status") in ("error", "pending", "timeout") for r in rows)
+        row_err_cnt = sum(1 for r in rows if isinstance(r, dict) and r.get("status") in ("error", "timeout"))
+        sum_err_cnt = sum((_nn_int(counts.get(k)) or 0) for k in ("error", "timeout"))
+        err_count = max(sum_err_cnt, row_err_cnt)
+        bad_counts = False
+        for k in ("error", "pending", "timeout"):
+            v = counts.get(k)
+            if v is not None:
+                iv = _nn_int(v)
+                if iv is None or iv > 0:
+                    bad_counts = True
+        has_err = total == 0 or not ids_ok or summ_err or bad_counts or row_bad
         solved = summ.get("solved")
         pass_pct = round(100.0 * solved / total, 2) if (not has_err and isinstance(solved, int) and not isinstance(solved, bool) and total > 0) else None
         return {
@@ -213,14 +256,29 @@ def _extract_holdout_metrics(doc: dict[str, Any]) -> dict[str, Any]:
             "score_pct": pass_pct,
             "wall_clock_s": _finite_num(doc.get("wall_s")),
             "areas": _extract_holdout_area_breakdown(doc),
+            "error_count": err_count,
         }
     raise ValueError(f"Unrecognized holdout receipt schema: {schema!r}")
 
 
 def _paired_holdout_diff(ref_doc: dict[str, Any], cand_doc: dict[str, Any]) -> dict[str, Any]:
     """Compute exact paired McNemar + Bonett-Price 95% CI across two holdout receipts."""
-    ref_rows = ref_doc.get("rows") or []
-    cand_rows = cand_doc.get("rows") or []
+    if not isinstance(ref_doc, dict) or not isinstance(cand_doc, dict):
+        raise ValueError("Holdout receipts must be JSON objects")
+    for label, d in (("Reference", ref_doc), ("Candidate", cand_doc)):
+        cfg = d.get("config")
+        if isinstance(cfg, dict) and cfg.get("smoke") is True:
+            raise ValueError(f"{label} holdout receipt is a smoke run and cannot be compared")
+        summ = d.get("summary")
+        if isinstance(summ, dict) and str(summ.get("state") or "").lower() in ("invalid", "review", "failed"):
+            raise ValueError(f"{label} holdout receipt has non-scored state={summ.get('state')!r}")
+    ref_rows = ref_doc.get("rows")
+    cand_rows = cand_doc.get("rows")
+    if not isinstance(ref_rows, list) or not isinstance(cand_rows, list):
+        raise ValueError("Holdout receipts must contain list 'rows'")
+    for label, rlist in (("Reference", ref_rows), ("Candidate", cand_rows)):
+        if any(not isinstance(r, dict) or r.get("status") in ("error", "pending", "timeout") for r in rlist):
+            raise ValueError(f"{label} holdout receipt contains error, pending, or timeout rows")
     if not _has_unique_row_ids(ref_rows):
         raise ValueError("Reference holdout receipt contains missing, blank, or duplicate item IDs")
     if not _has_unique_row_ids(cand_rows):
@@ -755,6 +813,9 @@ def aggregate_artifacts(
         panel_name = str(holdout_doc.get("panel") or "")
         h_cfg = holdout_doc.get("config")
         is_smoke = bool(h_cfg.get("smoke")) if isinstance(h_cfg, dict) else False
+        if not is_smoke and hm.get("error_count", 0) > 0:
+            total_sample_errors += int(hm["error_count"])
+            saw_errors = True
         if hm["state"] == "scored" and hm["score_pct"] is not None and 0.0 <= hm["score_pct"] <= 100.0 and hm["n"] > 0:
             eligible_holdout = hm["n"] == 256 and panel_name == "holdout" and not is_smoke
             hs_raw = holdout_doc.get("summary")
@@ -782,7 +843,8 @@ def aggregate_artifacts(
                 incomplete_full.append(reason)
             if eligible_holdout and reference_holdout_doc is not None:
                 ref_hm = _extract_holdout_metrics(reference_holdout_doc)
-                ref_smoke = bool((reference_holdout_doc.get("config") or {}).get("smoke"))
+                ref_cfg = reference_holdout_doc.get("config")
+                ref_smoke = bool(ref_cfg.get("smoke")) if isinstance(ref_cfg, dict) else False
                 if ref_hm["state"] == "scored" and not ref_smoke:
                     paired_diff = _paired_holdout_diff(reference_holdout_doc, holdout_doc)
         else:
@@ -793,6 +855,11 @@ def aggregate_artifacts(
     # Optional additional Mac panels: screen (64), benchcad, svg_visual
     if screen_doc is not None:
         sm = _extract_holdout_metrics(screen_doc)
+        s_cfg = screen_doc.get("config")
+        s_smoke = bool(s_cfg.get("smoke")) if isinstance(s_cfg, dict) else False
+        if not s_smoke and sm.get("error_count", 0) > 0:
+            total_sample_errors += int(sm["error_count"])
+            saw_errors = True
         if sm["state"] == "scored" and sm["score_pct"] is not None and sm["n"] > 0:
             sc_raw = screen_doc.get("summary")
             if not isinstance(sc_raw, dict) and str(screen_doc.get("schema") or "").startswith("openllms-paired/"):
@@ -1076,14 +1143,26 @@ def aggregate_artifacts(
             raise ValueError(f"Gambit suite ID {sid!r} conflicts with canonical scorecard pillar")
         if sid in pillars:
             raise ValueError(f"Gambit suite ID {sid!r} duplicates existing pillar")
-        gs = gdoc.get("summary") or {}
-        g_errs = int(gs.get("errors") or 0) if isinstance(gs.get("errors"), int) and not isinstance(gs.get("errors"), bool) else 0
-        g_leaks = int(gs.get("leaks") or 0) if isinstance(gs.get("leaks"), int) and not isinstance(gs.get("leaks"), bool) else 0
-        g_n = int(gs.get("n") or 0) if isinstance(gs.get("n"), int) and not isinstance(gs.get("n"), bool) else 0
-        if isinstance(gs.get("leaks"), int) and not isinstance(gs.get("leaks"), bool):
+        if gdoc.get("schema") != "openllms-gambit/1.0":
+            continue
+        if gdoc.get("suite") not in (None, sid):
+            continue
+        gs = gdoc.get("summary")
+        if not isinstance(gs, dict):
+            continue
+        raw_ge = gs.get("errors")
+        raw_gl = gs.get("leaks")
+        if raw_ge is not None and _strict_nonneg_int(raw_ge) is None:
+            continue
+        if raw_gl is not None and _strict_nonneg_int(raw_gl) is None:
+            continue
+        g_errs = _strict_nonneg_int(raw_ge) or 0
+        g_leaks = _strict_nonneg_int(raw_gl) or 0
+        g_n = _strict_nonneg_int(gs.get("n")) or 0
+        if raw_gl is not None:
             total_dsml_leaks += g_leaks
             saw_leaks = True
-        if isinstance(gs.get("errors"), int) and not isinstance(gs.get("errors"), bool):
+        if raw_ge is not None:
             total_sample_errors += g_errs
             saw_errors = True
         sc_pct = _finite_num(gs.get("score_pct"))
@@ -1096,9 +1175,33 @@ def aggregate_artifacts(
         allowed_ns = {int(cat_meta["fast_n"]), int(cat_meta["default_n"])}
         if g_n not in allowed_ns:
             continue
-        g_rows = gdoc.get("rows")
-        if isinstance(g_rows, list) and (len(g_rows) != g_n or not _has_unique_row_ids(g_rows)):
+        g_cfg = gdoc.get("config") if isinstance(gdoc.get("config"), dict) else {}
+        g_jdict = gdoc.get("judge") if isinstance(gdoc.get("judge"), dict) else {}
+        raw_jm = gs.get("judge_model") or g_cfg.get("judge_model") or g_jdict.get("model") or ""
+        judge_mdl = str(raw_jm).strip() if isinstance(raw_jm, str) else ""
+        if model and judge_mdl and judge_mdl.casefold() == model.casefold():
             continue
+        g_rows = gdoc.get("rows")
+        if g_rows is not None:
+            if not isinstance(g_rows, list) or len(g_rows) != g_n or not _has_unique_row_ids(g_rows):
+                continue
+            if any(not isinstance(r, dict) or r.get("status") in ("error", "pending", "timeout") for r in g_rows):
+                continue
+            if cat_meta.get("requires_judge") and not judge_mdl:
+                continue
+            rub_scores = [
+                float(r["rubric_score"])
+                for r in g_rows
+                if isinstance(r.get("rubric_score"), (int, float))
+                and not isinstance(r.get("rubric_score"), bool)
+                and math.isfinite(r["rubric_score"])
+            ]
+            if len(rub_scores) == g_n:
+                recomp_pct = round(100.0 * sum(rub_scores) / g_n, 2)
+            else:
+                recomp_pct = round(100.0 * sum(1 for r in g_rows if r.get("status") == "pass") / g_n, 2)
+            if abs(sc_pct - recomp_pct) > 0.15:
+                continue
         # Always derive scoring classification from canonical GAMBIT_CATALOG, never receipt self-claims.
         prov = str(cat_meta["provenance"])
         fam = str(cat_meta["family"])
@@ -1364,13 +1467,19 @@ def main() -> int:
         if st in ("iq_v2", "iq_fast", "iq_headroom"):
             tier = "fast" if st == "iq_fast" else "2"
             iq_out = out_dir / f"{st}.json"
+            _eff_low = str(args.effort).lower()
+            _send_eff = _eff_low not in ("", "default") and (
+                args.provider == "local"
+                or (args.provider == "cli-claude" and _eff_low in ("minimal", "low", "medium", "high", "xhigh", "max"))
+                or (not str(args.provider).startswith("cli-") and _eff_low not in ("off", "none"))
+            )
             cmd = [
                 py, str(bench_dir / "iq_standard.py"),
                 "--model", args.model, "--machine", args.machine,
                 "--label", f"{args.wave or args.pack}-{st}",
                 "--pack", args.pack, "--engine", args.engine,
                 "--effort", args.effort,
-                *(["--send-effort"] if (str(args.effort).lower() != "off" and not str(args.provider).startswith("cli-")) else []),
+                *(["--send-effort"] if _send_eff else []),
                 "--concurrency", str(args.concurrency),
                 "--temperature", str(args.temperature),
                 "--tier", tier,

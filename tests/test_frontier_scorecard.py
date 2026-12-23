@@ -46,6 +46,9 @@ def _sample_holdout(pack: str, statuses: list[str], *, panel: str = "holdout") -
     areas = ["finqa" if i % 2 == 0 else "bbeh" for i in range(len(statuses))]
     rows = [{"id": ids[i], "status": statuses[i], "seconds": 1.0, "output": 20} for i in range(len(statuses))]
     solved = sum(1 for s in statuses if s == "pass")
+    outcomes: dict[str, int] = {}
+    for s in statuses:
+        outcomes[s] = outcomes.get(s, 0) + 1
     return {
         "schema": "openllms-mac/5",
         "panel": panel,
@@ -55,7 +58,7 @@ def _sample_holdout(pack: str, statuses: list[str], *, panel: str = "holdout") -
         "areas": areas,
         "rows": rows,
         "wall_s": 10.0,
-        "summary": {"state": "scored", "attempts": len(statuses), "solved": solved, "pass_pct": round(100.0 * solved / len(statuses), 2)},
+        "summary": {"state": "scored", "attempts": len(statuses), "solved": solved, "pass_pct": round(100.0 * solved / len(statuses), 2), "outcomes": outcomes},
     }
 
 

@@ -182,9 +182,12 @@ class TestWave3Graders(unittest.TestCase):
         self.assertFalse(up._strict_answer_match("Co", "CO"))
         self.assertTrue(up._strict_answer_match("hello", "HELLO"))
 
-        commented = vc._JS_COMMENT_RE.sub("", "const x = 1; // THREE.WebGLRenderer new THREE.Scene()")
-        self.assertNotIn("WebGLRenderer", commented)
-        self.assertIsNone(vc._STUB_COMMENT_RE.search("const u = 'https://cdn.example.com/lib.js';"))
+        code_only, comments = vc._strip_js_comments_and_strings("const x = 1; // THREE.WebGLRenderer new THREE.Scene()")
+        self.assertNotIn("WebGLRenderer", code_only)
+        self.assertTrue(any("WebGLRenderer" in cm for cm in comments))
+        code_url, url_comments = vc._strip_js_comments_and_strings("const u = 'https://cdn.example.com/lib.js';")
+        self.assertEqual(url_comments, [])
+        self.assertIn("const u", code_url)
 
         p_big = sb.sign_test_two_sided(300, 300)
         self.assertTrue(0.0 <= p_big <= 1.0)

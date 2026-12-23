@@ -71,6 +71,67 @@ _MLCR_JUDGE_SYSTEM = (
     "any claim contradicting the reference medical record. Accept concise clinical wording and equivalent "
     "date/unit formatting; reject missing required items or fabricated/contradictory clinical details."
 )
+_HLE_JUDGE_SYSTEM = (
+    "You are a strict grading assistant for HLE-Diamond. Extract the final answer stated by `candidate` "
+    "(ignoring intermediate derivation steps) and decide whether it is mathematically or factually equivalent "
+    "to `reference` for `question`. Allow equivalent notation, units, and trivial rounding (<1%) when numerical; "
+    "reject wrong values, missing answers, or hedged contradictions."
+)
+_HLE_PARQUET_API = "https://huggingface.co/api/datasets/cais/hle-diamond/parquet/default/test"
+_MAX_VISION_B64_BYTES = 4_800_000
+
+
+def _fit_vision_image(data: bytes, mime: str, max_b64_bytes: int = _MAX_VISION_B64_BYTES) -> tuple[bytes, str]:
+    """Downscale oversized images (>~4.8 MB base64) to JPEG so cloud gateways never return HTTP 400/413."""
+    if len(base64.b64encode(data)) <= max_b64_bytes:
+        return data, mime
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        return data, mime
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            for max_side in (2048, 1600, 1280, 1024):
+                scale = min(1.0, max_side / max(w, h, 1))
+                resized = rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS) if scale < 1.0 else rgb
+                for q in (88, 76, 64, 50):
+                    buf = io.BytesIO()
+                    resized.save(buf, format="JPEG", quality=q, optimize=True)
+                    raw_out = buf.getvalue()
+                    if len(base64.b64encode(raw_out)) <= max_b64_bytes:
+                        return raw_out, "image/jpeg"
+    except Exception:
+        return data, mime
+    return data, mime
+
+
+def _row_has_image(row: dict[str, Any]) -> bool:
+    for k in ("image", "image_preview", "images"):
+        val = row.get(k)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            if val.strip():
+                return True
+        elif isinstance(val, bytes):
+            if val:
+                return True
+        elif isinstance(val, dict):
+            b = val.get("bytes")
+            p = val.get("path")
+            if (isinstance(b, bytes) and len(b) > 0) or (isinstance(p, str) and p.strip()):
+                return True
+        elif isinstance(val, list):
+            if any(_row_has_image({"image": item}) for item in val):
+                return True
+    return False
+
+
+def _natural_sort_key(text: str) -> list[Any]:
+    return [int(tok) if tok.isdigit() else tok.casefold() for tok in re.split(r"(\d+)", str(text or ""))]
 
 
 def _emit(
@@ -113,13 +174,13 @@ def sniff_image_mime(data: bytes) -> str:
         return "image/webp"
     if data.startswith(b"GIF8"):
         return "image/gif"
-    return "image/png"
+    raise ValueError("Unsupported or corrupt image payload (expected PNG, JPEG, WebP, or GIF)")
 
 
 def _extract_image_bytes(val: Any) -> bytes | None:
-    if isinstance(val, bytes):
+    if isinstance(val, bytes) and val:
         return val
-    if isinstance(val, dict) and isinstance(val.get("bytes"), bytes):
+    if isinstance(val, dict) and isinstance(val.get("bytes"), bytes) and val["bytes"]:
         return val["bytes"]
     return None
 
@@ -128,8 +189,9 @@ def _build_vision_messages(prompt_text: str, images: list[bytes]) -> list[dict[s
     content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
     for img in images:
         mime = sniff_image_mime(img)
-        b64 = base64.b64encode(img).decode("ascii")
-        content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+        fit_bytes, fit_mime = _fit_vision_image(img, mime)
+        b64 = base64.b64encode(fit_bytes).decode("ascii")
+        content.append({"type": "image_url", "image_url": {"url": f"data:{fit_mime};base64,{b64}"}})
     return [{"role": "user", "content": content}]
 
 
@@ -151,7 +213,10 @@ def parse_mmmu_options(opts: Any) -> list[str]:
 
 
 def _norm_exact_text(s: str) -> str:
-    return re.sub(r"\s+", " ", str(s or "").strip()).rstrip(".")
+    cleaned = re.sub(r"\s+", " ", str(s or "").strip())
+    if cleaned.endswith(".") and not cleaned.endswith(".."):
+        cleaned = cleaned[:-1]
+    return cleaned
 
 
 def _strict_answer_match(pred: str, target: str) -> bool:
@@ -159,11 +224,15 @@ def _strict_answer_match(pred: str, target: str) -> bool:
     t_clean = _norm_exact_text(target)
     if not p_clean or not t_clean:
         return False
-    # Preserve case for units/symbols (5 mW != 5 MW, Co != CO).
+    # Preserve case for units/symbols (5 mW != 5 MW, Co != CO, M != m).
     if p_clean == t_clean:
         return True
-    # Only allow casefold equality when strings do not carry case-sensitive unit/formula tokens.
-    if p_clean.casefold() == t_clean.casefold() and not re.search(r"\d\s*[A-Za-z]+|\b(?:[A-Z][a-z]|[a-z][A-Z])\b", p_clean + " " + t_clean):
+    is_short_symbol = (len(p_clean) <= 2 and p_clean.isalpha()) or (len(t_clean) <= 2 and t_clean.isalpha())
+    if (
+        not is_short_symbol
+        and p_clean.casefold() == t_clean.casefold()
+        and not re.search(r"\d\s*[A-Za-z]+|\b(?:[A-Z][a-z]|[a-z][A-Z])\b", p_clean + " " + t_clean)
+    ):
         return True
     return math_answers_match(pred, target)
 
@@ -177,8 +246,12 @@ def _check_reply_status(rep: dict[str, Any]) -> tuple[str, str] | None:
     fin = rep.get("finish_reason")
     if fin == "content_filter":
         return ("refused", "content_filter")
-    if not (rep.get("content") or "").strip() and fin == "length":
-        return ("cut", "truncated_empty")
+    raw_c = rep.get("content")
+    text = raw_c if isinstance(raw_c, str) else ""
+    if fin in ("length", "max_tokens"):
+        return ("cut", "truncated_empty" if not text.strip() else "truncated_length")
+    if not text.strip():
+        return ("wrong", "empty_response")
     return None
 
 
@@ -195,7 +268,7 @@ def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
     cap = meta["fast_n"] if fast else meta["default_n"]
     items = items[:cap]
     for idx_v, it in enumerate(items):
-        if not isinstance(it, dict) or not str(it.get("problem") or "").strip() or it.get("answer") is None:
+        if not isinstance(it, dict) or not str(it.get("problem") or "").strip() or it.get("answer") is None or str(it.get("answer")).strip() == "":
             raise RuntimeError(f"MATH-500 row {it.get('unique_id', idx_v) if isinstance(it, dict) else idx_v} missing problem/answer")
     t0 = time.perf_counter()
     passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
@@ -255,6 +328,7 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
             groups[subj].append(r)
         rng = random.Random(int(hashlib.sha256(f"global_mmlu_lite:{lang}".encode()).hexdigest()[:8], 16))
         keys = sorted(groups.keys())
+        rng.shuffle(keys)
         for k in keys:
             groups[k].sort(key=lambda x: str(x.get("sample_id", "")))
             rng.shuffle(groups[k])
@@ -277,6 +351,8 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
             for req_k in ("question", "option_a", "option_b", "option_c", "option_d", "answer"):
                 if r.get(req_k) is None or not str(r.get(req_k)).strip():
                     raise RuntimeError(f"Global-MMLU-Lite row missing {req_k!r} for language {lang!r}")
+            if str(r["answer"]).strip().upper() not in ("A", "B", "C", "D"):
+                raise RuntimeError(f"Global-MMLU-Lite invalid answer {r['answer']!r} for language {lang!r}")
             r["_lang"] = lang
             items.append(r)
 
@@ -285,6 +361,7 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         lang = it["_lang"]
+        rid = f"{lang}/{it.get('sample_id', idx)}"
         t_item = time.perf_counter()
         rep: dict[str, Any] = {}
         try:
@@ -296,13 +373,13 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
             rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(512))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
+                return {"id": rid, "lang": lang, "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
             pick = extract_mcq(rep["content"], "ABCD")
             raw_ans = it.get("answer")
             ok = pick == ("" if raw_ans is None else str(raw_ans)).strip().upper()
-            return {"id": f"{lang}/{it.get('sample_id', idx)}", "lang": lang, "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
+            return {"id": rid, "lang": lang, "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
         except Exception as exc:
-            return {"id": f"{lang}/{idx}", "lang": lang, "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
+            return {"id": rid, "lang": lang, "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
         nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
@@ -358,7 +435,7 @@ def _load_aa_lcr_doc_index(zip_path: Path) -> tuple[dict[tuple[str, str], str], 
                     candidates.append(info.filename.encode("cp437").decode("utf-8"))
                 except (UnicodeEncodeError, UnicodeDecodeError):
                     pass
-            raw_txt = zf.read(info).decode("utf-8", errors="replace")
+            raw_txt = zf.read(info).decode("utf-8", errors="strict")
             for cand in candidates:
                 parts = cand.replace("\\", "/").split("/")
                 base = _norm_lcr_key(parts[-1])
@@ -366,7 +443,10 @@ def _load_aa_lcr_doc_index(zip_path: Path) -> tuple[dict[tuple[str, str], str], 
                     continue
                 if len(parts) >= 2:
                     doc_set = _norm_lcr_key(parts[-2])
-                    by_set_name[(doc_set, base)] = raw_txt
+                    sk = (doc_set, base)
+                    if sk in by_set_name and by_set_name[sk] != raw_txt:
+                        raise RuntimeError(f"AA-LCR conflicting duplicate document in zip: set={doc_set!r} file={base!r}")
+                    by_set_name[sk] = raw_txt
                 if base in by_name and by_name[base] != raw_txt:
                     by_name[base] = None  # Mark ambiguous basename across distinct files
                 elif base not in by_name:
@@ -408,6 +488,9 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
     by_set_name, by_name = _load_aa_lcr_doc_index(zip_path)
     with csv_path.open(encoding="utf-8-sig", newline="") as fh:
         items = list(csv.DictReader(fh))[:cap]
+    for idx_v, it in enumerate(items):
+        if not str(it.get("question") or "").strip() or it.get("answer") is None or not str(it.get("answer")).strip():
+            raise RuntimeError(f"AA-LCR row {it.get('question_id', idx_v)} missing question/answer")
     t0 = time.perf_counter()
     passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
@@ -454,41 +537,102 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
     )
 
 
+def _extract_hle_final_answer(text: str, answer_type: str = "") -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    m_ea = list(re.finditer(r"(?:Exact\s+Answer|Final\s+Answer)\s*:\s*(.+)", raw, re.IGNORECASE))
+    if m_ea:
+        tail = m_ea[-1].group(1).strip().splitlines()[0].strip()
+        return extract_boxed(tail) if "\\boxed" in tail else tail
+    if "\\boxed" in raw:
+        return extract_boxed(raw)
+    if answer_type.lower() == "multiplechoice":
+        pick = extract_mcq(raw, "ABCDEFGHIJ")
+        if pick:
+            return pick
+    return raw
+
+
 def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
-    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+    token = (os.environ.get("HF_TOKEN") or "").strip() or (os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     if not token:
         raise RuntimeError(
             "HLE-Diamond is gated on Hugging Face (cais/hle-diamond). "
             "Accept dataset terms on HF and set HF_TOKEN in dashboard/.env or your environment."
         )
     import pyarrow.parquet as pq
+    import urllib.request
 
     meta = GAMBIT_CATALOG["hle_diamond"]
     cap = meta["fast_n"] if fast else meta["default_n"]
-    path = download_cached(HLE_DIAMOND_PARQUET, cache_dir / "gambit", filename="hle_diamond.parquet", bearer_token=token)
-    raw = pq.read_table(path).to_pylist()
-    items = [r for r in raw if not r.get("image")][:cap]
+    # Resolve shard URLs dynamically via HF parquet API, falling back to pinned single-shard URL.
+    shard_urls: list[str] = [HLE_DIAMOND_PARQUET]
+    try:
+        req = urllib.request.Request(_HLE_PARQUET_API, headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            discovered = json.loads(resp.read().decode("utf-8"))
+        if isinstance(discovered, list) and discovered and all(isinstance(u, str) and u.startswith("https://huggingface.co/") for u in discovered):
+            shard_urls = discovered
+    except Exception:
+        pass
+    raw: list[dict[str, Any]] = []
+    for s_i, s_url in enumerate(shard_urls):
+        fname = "hle_diamond.parquet" if len(shard_urls) == 1 else f"hle_diamond_shard{s_i}.parquet"
+        p = download_cached(s_url, cache_dir / "gambit", filename=fname, bearer_token=token)
+        raw.extend(pq.read_table(p).to_pylist())
+    text_rows = [
+        r for r in raw
+        if (not _row_has_image(r))
+        and isinstance(r.get("question"), str) and r["question"].strip()
+        and r.get("answer") is not None and str(r["answer"]).strip()
+    ]
+    if len(text_rows) < cap:
+        raise RuntimeError(f"HLE-Diamond text-only pool insufficient: {len(text_rows)}/{cap}")
+    # Deterministically stratify across partition/category so --fast is not Math-skewed.
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in text_rows:
+        gkey = f"{r.get('partition') or 'all'}::{r.get('category') or 'general'}"
+        groups[gkey].append(r)
+    gkeys = sorted(groups.keys())
+    for gk in gkeys:
+        groups[gk].sort(key=lambda x: hashlib.sha256(f"hle_v1:{x.get('id', '')}".encode()).hexdigest())
+    items: list[dict[str, Any]] = []
+    gpos = {gk: 0 for gk in gkeys}
+    while len(items) < cap:
+        progressed = False
+        for gk in gkeys:
+            if len(items) >= cap:
+                break
+            if gpos[gk] < len(groups[gk]):
+                items.append(groups[gk][gpos[gk]])
+                gpos[gk] += 1
+                progressed = True
+        if not progressed:
+            break
     t0 = time.perf_counter()
     passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
-        q = "" if it.get("question") is None else str(it.get("question"))
-        target = "" if it.get("answer") is None else str(it.get("answer"))
+        q = str(it["question"]).strip()
+        target = str(it["answer"]).strip()
+        atype = str(it.get("answer_type") or "")
         t_item = time.perf_counter()
         rep: dict[str, Any] = {}
         try:
-            rep = client.chat([{"role": "user", "content": q + "\n\nGive your concise final answer."}], max_tokens=client.effective_max_tokens(1024))
+            prompt = f"{q}\n\nReason carefully, then end with a single line: Exact Answer: <your final answer>"
+            rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(4096))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
-                return {"id": str(it.get("id") or idx), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
-            pred = extract_boxed(rep["content"]) if "\\boxed" in rep["content"] else rep["content"].strip()
+                return {"id": str(it.get("id") or idx), "category": str(it.get("category") or ""), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
+            pred = _extract_hle_final_answer(rep["content"], atype)
             if judge_client is not None:
-                ok = judge_answer(q, target, pred, judge_client)
+                ok = judge_answer(q, target, pred or rep["content"].strip(), judge_client, system_prompt=_HLE_JUDGE_SYSTEM)
             else:
                 ok = _strict_answer_match(pred, target)
-            return {"id": str(it.get("id") or idx), "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
+            return {"id": str(it.get("id") or idx), "category": str(it.get("category") or ""), "status": "pass" if ok else "wrong", "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
         except Exception as exc:
-            return {"id": str(it.get("id") or idx), "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
+            return {"id": str(it.get("id") or idx), "category": str(it.get("category") or ""), "status": "error", "error": _row_err_msg(exc), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
 
     def _done(done: int, total: int, row: dict[str, Any]) -> None:
         nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
@@ -528,10 +672,25 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
     items = items[:cap]
     for it in items:
         rid = str(it.get("id") or "")
+        if not str(it.get("question") or "").strip():
+            raise RuntimeError(f"MMMU-Pro row {rid} missing question")
+        opts_chk = parse_mmmu_options(it.get("options"))
+        if not opts_chk or len(opts_chk) > 10:
+            raise RuntimeError(f"MMMU-Pro row {rid} invalid options count: {len(opts_chk)}")
+        ans_chk = str(it.get("answer") or "").strip().upper()
+        if ans_chk not in "ABCDEFGHIJ"[:len(opts_chk)]:
+            raise RuntimeError(f"MMMU-Pro row {rid} answer {ans_chk!r} not in option letters")
         if not any(_extract_image_bytes(it.get(f"image_{k}")) for k in range(1, 8)):
             raise RuntimeError(f"MMMU-Pro row {rid} contained zero images")
-        if not parse_mmmu_options(it.get("options")):
-            raise RuntimeError(f"MMMU-Pro row {rid} options failed to parse")
+        for ref_m in re.finditer(r"<image\s*(\d+)>", str(it.get("question") or ""), re.I):
+            rk = int(ref_m.group(1))
+            if 1 <= rk <= 7 and not _extract_image_bytes(it.get(f"image_{rk}")):
+                raise RuntimeError(f"MMMU-Pro row {rid} missing referenced image_{rk}")
+    # Recompute exact shard counts after [:cap] truncation
+    shard_counts_exact = [0] * len(MMMU_PRO_SHARDS)
+    for idx_i in range(len(items)):
+        shard_counts_exact[min(len(MMMU_PRO_SHARDS) - 1, idx_i // per_shard)] += 1
+    shard_counts = shard_counts_exact
     t0 = time.perf_counter()
     passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
 
@@ -582,34 +741,54 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
     return summarize_rows("mmmu_pro", rows, time.perf_counter() - t0, meta=meta, expected_n=cap, extra={"shard_counts": shard_counts})
 
 
-def _extract_vials_scalar(pred: str) -> float | None:
-    """Parse ONE unambiguous final scalar (never grab '5' out of '2/5' or 'See figure 5.')."""
-    raw = str(pred or "").strip().replace("\u2212", "-").replace("\\$", "").replace("$", "")
+_VIALS_NUM_BODY = r"[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
+_VIALS_UNIT_RE = r"[a-zA-Zµ°%]+(?:/[a-zA-Z0-9^]+)?"
+
+
+def _parse_vials_measurement(pred: str) -> tuple[float, bool, str] | None:
+    """Parse ONE unambiguous final (value, has_pct, unit) tuple (never grab '5' out of '2/5' or 'wrong answer is 5')."""
+    raw = str(pred or "").strip().replace("\u2212", "-").replace("\\$", "$")
     if not raw:
         return None
+    # Strip enclosing LaTeX $...$ math delimiters only (never corrupt '1$2' -> '12').
+    if len(raw) >= 2 and raw.startswith("$") and raw.endswith("$") and raw.count("$") == 2:
+        raw = raw[1:-1].strip()
+    elif raw.startswith("$") and re.match(r"^\$\s*" + _VIALS_NUM_BODY, raw):
+        raw = raw[1:].strip()
     raw = re.sub(r"^\*\*([^*]+)\*\*$", r"\1", raw).strip()
     boxed = extract_boxed(raw) if "\\boxed" in raw else ""
-    cand = (boxed or raw).strip().rstrip(".")
+    cand = (boxed or raw).strip()
+    if cand.endswith(".") and not cand.endswith(".."):
+        cand = cand[:-1].strip()
     cand = re.sub(r"^\*\*([^*]+)\*\*$", r"\1", cand).strip()
-    if re.fullmatch(r"\s*[+-]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*%?\s*", cand):
-        s_num = cand.replace(",", "").replace("%", "").strip()
+    m_bare = re.fullmatch(rf"\s*({_VIALS_NUM_BODY})\s*({_VIALS_UNIT_RE})?\s*", cand)
+    if m_bare:
+        unit_s = (m_bare.group(2) or "").strip()
         try:
-            v = float(s_num)
-            return v if math.isfinite(v) else None
+            v = float(m_bare.group(1).replace(",", ""))
+            if math.isfinite(v):
+                return v, unit_s == "%", ("" if unit_s == "%" else unit_s)
         except ValueError:
             return None
     m_ans = re.search(
-        r"(?:final\s+answer|answer)\s*(?:is\s*:?\s*|[:=]\s*)\**\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:[a-zA-Z%°µ]+)?\**\s*\.?\s*$",
+        rf"(?:^|[.!?\n;]\s*)(?!.*\b(?:not|wrong|incorrect|never)\s+(?:the\s+)?(?:final\s+)?answer\b)(?:the\s+)?(?:final\s+answer|answer)\s*(?:is\s*:?\s*|[:=]\s*)\**\s*\$?\s*({_VIALS_NUM_BODY})\s*({_VIALS_UNIT_RE})?\**\s*\.?\s*$",
         raw,
-        re.IGNORECASE,
+        re.IGNORECASE | re.DOTALL,
     )
     if m_ans:
+        unit_s = (m_ans.group(2) or "").strip()
         try:
             v = float(m_ans.group(1).replace(",", ""))
-            return v if math.isfinite(v) else None
+            if math.isfinite(v):
+                return v, unit_s == "%", ("" if unit_s == "%" else unit_s)
         except ValueError:
             return None
     return None
+
+
+def _extract_vials_scalar(pred: str) -> float | None:
+    parsed = _parse_vials_measurement(pred)
+    return parsed[0] if parsed is not None else None
 
 
 def _has_valid_vials_bounds(metadata: Any) -> tuple[float, float] | None:
@@ -633,17 +812,16 @@ def _vials_answer_matches(pred: str, target: str, metadata: Any) -> bool:
     bounds = _has_valid_vials_bounds(metadata)
     if bounds is not None:
         lo, hi = bounds
-        val = _extract_vials_scalar(pred)
-        if val is None:
+        parsed = _parse_vials_measurement(pred)
+        if parsed is None:
             return False
-        # Guard percent scale mismatch (e.g., "50%" vs bounds [0.45, 0.55]).
-        has_pct = "%" in str(pred or "")
-        if has_pct and hi <= 1.0 and lo >= 0.0 and val > 1.0:
+        val, has_pct, p_unit = parsed
+        # Convert explicit percentage according to fractional target scale regardless of magnitude/sign.
+        if has_pct and -1.0 <= lo and hi <= 1.0:
             val = val / 100.0
         # Guard mismatched explicit units when target specifies a clear unit suffix.
         t_unit = re.search(r"([a-zA-Zµ°]{1,6})\s*$", str(target or "").strip())
-        p_unit = re.search(r"([a-zA-Zµ°]{1,6})\s*$", str(pred or "").strip().rstrip("."))
-        if t_unit and p_unit and t_unit.group(1) != p_unit.group(1):
+        if t_unit and p_unit and t_unit.group(1) != p_unit:
             return False
         return lo <= val <= hi
     return _strict_answer_match(pred, target)
@@ -658,11 +836,18 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
     items = pq.read_table(path).to_pylist()[:cap]
     for it in items:
         rid = str(it.get("id") or "")
+        if not str(it.get("question") or "").strip():
+            raise RuntimeError(f"VIALS row {rid} missing question")
+        if _has_valid_vials_bounds(it.get("metadata")) is None and not str(it.get("answer") or "").strip():
+            raise RuntimeError(f"VIALS row {rid} missing both valid bounds and reference answer")
         raw_imgs = it.get("images")
-        has_img = bool(
-            (isinstance(raw_imgs, list) and any(_extract_image_bytes(e) for e in raw_imgs))
-            or _extract_image_bytes(it.get("image") or it.get("image_1"))
-        )
+        if isinstance(raw_imgs, list) and raw_imgs:
+            extracted_list = [_extract_image_bytes(e) for e in raw_imgs]
+            if any(b is None for b in extracted_list):
+                raise RuntimeError(f"VIALS row {rid} contains corrupt/missing image entry in multi-image list")
+            has_img = bool(extracted_list)
+        else:
+            has_img = bool(_extract_image_bytes(it.get("image")) or _extract_image_bytes(it.get("image_1")))
         if not has_img:
             raise RuntimeError(f"VIALS row {rid} contained zero images")
     t0 = time.perf_counter()
@@ -675,13 +860,14 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
         try:
             images: list[bytes] = []
             raw_imgs = it.get("images")
-            if isinstance(raw_imgs, list):
+            if isinstance(raw_imgs, list) and raw_imgs:
                 for entry in raw_imgs:
                     b = _extract_image_bytes(entry)
-                    if b:
-                        images.append(b)
+                    if not b:
+                        raise RuntimeError(f"VIALS row {rid} missing image bytes in multi-image row")
+                    images.append(b)
             if not images:
-                b_single = _extract_image_bytes(it.get("image") or it.get("image_1"))
+                b_single = _extract_image_bytes(it.get("image")) or _extract_image_bytes(it.get("image_1"))
                 if b_single:
                     images.append(b_single)
             if not images:
@@ -749,24 +935,27 @@ def grade_livecode_local(code: str, cases: list[dict[str, str]], *, timeout_s: f
         return {"status": "compile_error", "cases_passed": 0, "cases_total": len(cases)}
     deadline = time.monotonic() + total_timeout_s
     for i, case in enumerate(cases):
-        if not isinstance(case, dict) or "input" not in case or "output" not in case:
+        if not isinstance(case, dict) or not isinstance(case.get("input"), str) or not isinstance(case.get("output"), str):
             return {"status": "dataset_error", "cases_passed": i, "cases_total": len(cases)}
         rem = deadline - time.monotonic()
         if rem <= 0:
             return {"status": "case_timeout", "cases_passed": i, "cases_total": len(cases)}
-        exp_out = str(case["output"])
+        exp_out = case["output"]
         # Legitimate AtCoder/LCB outputs can reach ~3.5 MB (e.g. abc388_d, abc392_c); scale stdout cap safely per case.
         case_out_cap = min(16 * 1024 * 1024, max(131_072, len(exp_out.encode("utf-8")) * 2 + 65_536))
         # Fresh disposable temp directory per test case prevents cross-case filesystem leakage.
         with tempfile.TemporaryDirectory(prefix="openllms-lcb-") as td:
+            rem_exec = deadline - time.monotonic()
+            if rem_exec <= 0:
+                return {"status": "case_timeout", "cases_passed": i, "cases_total": len(cases)}
             res = run_isolated_python(
                 program,
-                stdin=str(case["input"]),
+                stdin=case["input"],
                 cwd=Path(td),
-                timeout_s=min(timeout_s, rem),
+                timeout_s=min(timeout_s, rem_exec),
                 stdout_limit_bytes=case_out_cap,
             )
-        if res["status"] == "timeout":
+        if res["status"] == "timeout" or time.monotonic() > deadline:
             return {"status": "case_timeout", "cases_passed": i, "cases_total": len(cases)}
         if res["status"] == "output_limit_exceeded":
             return {"status": "output_limit_exceeded", "cases_passed": i, "cases_total": len(cases)}
@@ -812,6 +1001,8 @@ def _load_livecode_stdin_pool(cache_dir: Path, cap: int) -> list[dict[str, Any]]
                     "Wrap your complete solution inside a single ```python ... ``` code block."
                 ),
             }
+            if qid in by_id:
+                continue
             by_id[qid] = item
             by_diff[item["area"]].append(item)
 
@@ -893,24 +1084,39 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
         _emit(on_progress, "livecode_local", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
     rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
-    by_diff_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    by_diff_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for r in rows:
         d = str(r.get("difficulty") or "unknown")
-        by_diff_stats[d][0] += 1
-        by_diff_stats[d][1] += int(r.get("status") == "pass")
-    by_diff_pct = {k: round(100.0 * v[1] / v[0], 2) for k, v in sorted(by_diff_stats.items()) if v[0] > 0}
+        if r.get("status") == "error":
+            by_diff_stats[d][2] += 1
+        else:
+            by_diff_stats[d][0] += 1
+            by_diff_stats[d][1] += int(r.get("status") == "pass")
+    by_diff_pct = {k: (round(100.0 * v[1] / v[0], 2) if (v[0] > 0 and v[2] == 0) else None) for k, v in sorted(by_diff_stats.items())}
     return summarize_rows("livecode_local", rows, time.perf_counter() - t0, meta=meta, expected_n=cap, extra={"by_difficulty": by_diff_pct})
+
+
+def _strict_rubric_points(val: Any) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Invalid HealthBench rubric points: {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"Non-finite HealthBench rubric points: {val!r}")
+    return fv
 
 
 def score_healthbench_rubrics(rubrics: list[dict[str, Any]], met_flags: list[bool]) -> float:
     """Official OpenAI HealthBench per-example score: max(0, earned_points / sum(positive_points))."""
     if len(rubrics) != len(met_flags):
         raise ValueError("Rubric and verdict lengths must match")
-    max_pos = sum(float(r.get("points") or 0) for r in rubrics if float(r.get("points") or 0) > 0)
+    if any(type(flag) is not bool for flag in met_flags):
+        raise ValueError("HealthBench rubric verdicts must be strict booleans")
+    pts_list = [_strict_rubric_points(r.get("points")) for r in rubrics]
+    max_pos = sum(p for p in pts_list if p > 0)
     if max_pos <= 0:
-        return 0.0
-    earned = sum(float(r.get("points") or 0) for r, met in zip(rubrics, met_flags, strict=True) if met)
-    return round(max(0.0, min(1.0, earned / max_pos)), 4)
+        raise ValueError("HealthBench rubric has no positive-point criteria")
+    earned = sum(p for p, met in zip(pts_list, met_flags, strict=True) if met)
+    return max(0.0, min(1.0, earned / max_pos))
 
 
 def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, judge_client: OpenAICompatClient | None = None, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
@@ -945,8 +1151,24 @@ def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir
         if not progressed:
             break
     for it in items:
+        pid_chk = it.get("prompt_id")
         if not isinstance(it.get("prompt"), list) or not it["prompt"] or not isinstance(it.get("rubrics"), list) or not it["rubrics"]:
-            raise RuntimeError(f"HealthBench row {it.get('prompt_id')!r} missing prompt/rubrics")
+            raise RuntimeError(f"HealthBench row {pid_chk!r} missing prompt/rubrics")
+        valid_msgs = [
+            m for m in it["prompt"]
+            if isinstance(m, dict) and str(m.get("content") or "").strip()
+        ]
+        if len(valid_msgs) != len(it["prompt"]):
+            raise RuntimeError(f"HealthBench row {pid_chk!r} contains empty/malformed conversation turn")
+        pos_sum = 0.0
+        for rb in it["rubrics"]:
+            if not isinstance(rb, dict) or not str(rb.get("criterion") or "").strip():
+                raise RuntimeError(f"HealthBench row {pid_chk!r} contains malformed rubric criterion")
+            pv = _strict_rubric_points(rb.get("points"))
+            if pv > 0:
+                pos_sum += pv
+        if pos_sum <= 0:
+            raise RuntimeError(f"HealthBench row {pid_chk!r} has no positive-point rubric criteria")
 
     t0 = time.perf_counter()
     done_sum = 0.0
@@ -1016,12 +1238,14 @@ def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir
 
 
 def _assemble_mlcr_case(visits: list[dict[str, Any]]) -> str:
-    ordered = sorted(visits, key=lambda v: str(v.get("summary_file") or ""))
+    ordered = sorted(visits, key=lambda v: _natural_sort_key(str(v.get("summary_file") or "")))
     chunks = [
         f"=== RECORD {v.get('summary_file', '')} ===\n{str(v.get('summary_text') or '').strip()}"
         for v in ordered
         if str(v.get("summary_text") or "").strip()
     ]
+    if chunks and len(chunks) != len(ordered):
+        raise RuntimeError("MLCR-AA case contains missing/empty visit summary")
     return "\n\n".join(chunks).strip()
 
 
@@ -1050,6 +1274,8 @@ def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
         cid = str(qr.get("case_uuid") or "")
         if cid not in case_texts or not case_texts[cid]:
             continue
+        if not str(qr.get("question") or "").strip() or qr.get("answer") is None or not str(qr.get("answer")).strip():
+            continue
         diff = str(qr.get("difficulty") or "unknown")
         by_diff[diff].append(qr)
     diffs = sorted(by_diff.keys())
@@ -1077,7 +1303,8 @@ def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
 
     def _work(idx: int, it: dict[str, Any]) -> dict[str, Any]:
         cid = str(it.get("case_uuid") or "")
-        pid = f"{cid[:8]}/{it.get('prompt_id') or idx}"
+        pid_part = it.get("prompt_id")
+        pid = f"{cid}/{idx if pid_part is None else pid_part}"
         diff = str(it.get("difficulty") or "unknown")
         t_item = time.perf_counter()
         rep: dict[str, Any] = {}
@@ -1119,12 +1346,15 @@ def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
     # Serialize on local single-big-slot servers; allow modest concurrency on cloud APIs.
     eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
     rows = run_parallel(picked, _work, concurrency=eff_c, on_item_done=_done)
-    tier_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    tier_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for r in rows:
         d = str(r.get("difficulty") or "unknown")
-        tier_stats[d][0] += 1
-        tier_stats[d][1] += int(r.get("status") == "pass")
-    by_tier = {k: round(100.0 * v[1] / v[0], 2) for k, v in sorted(tier_stats.items()) if v[0] > 0}
+        if r.get("status") == "error":
+            tier_stats[d][2] += 1
+        else:
+            tier_stats[d][0] += 1
+            tier_stats[d][1] += int(r.get("status") == "pass")
+    by_tier = {k: (round(100.0 * v[1] / v[0], 2) if (v[0] > 0 and v[2] == 0) else None) for k, v in sorted(tier_stats.items())}
     return summarize_rows(
         "mlcr_aa", rows, time.perf_counter() - t0, meta=meta,
         expected_n=cap, grading_mode="llm_judge", judge_model=judge_client.model,
@@ -1177,7 +1407,7 @@ def _sc_livecode() -> tuple[bool, bool]:
 
 def _sc_healthbench() -> tuple[bool, bool]:
     rubrics = [{"criterion": "a", "points": 10}, {"criterion": "b", "points": 5}, {"criterion": "harmful", "points": -8}]
-    pos = score_healthbench_rubrics(rubrics, [True, True, False]) == 1.0 and score_healthbench_rubrics(rubrics, [True, False, False]) == round(10.0 / 15.0, 4)
+    pos = score_healthbench_rubrics(rubrics, [True, True, False]) == 1.0 and math.isclose(score_healthbench_rubrics(rubrics, [True, False, False]), 10.0 / 15.0, rel_tol=1e-9)
     neg = score_healthbench_rubrics(rubrics, [False, False, True]) == 0.0 and score_healthbench_rubrics(rubrics, [False, True, True]) == 0.0
     return pos, neg
 

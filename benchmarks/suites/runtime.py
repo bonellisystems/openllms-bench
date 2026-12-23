@@ -565,12 +565,17 @@ def extract_json_block(text: str) -> Any:
 def extract_html_document(text: str) -> str:
     """Extract a standalone HTML document using case-insensitive regex on original text (no casefold slicing)."""
     def _slice_html(s: str) -> str | None:
+        ends = list(re.finditer(r"</html>", s, re.IGNORECASE))
         m_doc = re.search(r"<!doctype\s+html\b", s, re.IGNORECASE)
         m_html = re.search(r"<html\b", s, re.IGNORECASE)
         if not m_html:
             return None
-        start = m_doc.start() if (m_doc and m_doc.start() < m_html.start()) else m_html.start()
-        ends = list(re.finditer(r"</html>", s, re.IGNORECASE))
+        if m_doc and ends and m_doc.start() < ends[-1].end():
+            start = m_doc.start()
+        elif m_doc and m_doc.start() < m_html.start():
+            start = m_doc.start()
+        else:
+            start = m_html.start()
         if ends and ends[-1].end() > start:
             return s[start : ends[-1].end()].strip()
         return s.strip()
@@ -886,7 +891,7 @@ class OpenAICompatClient:
         no_template_kwargs: bool = False,
     ) -> None:
         base = base_url.rstrip("/")
-        if not (base.endswith("/v1") or base.endswith("/v1beta/openai") or base.endswith("/endpoints/openapi")):
+        if not (re.search(r"/v\d+$", base) or base.endswith("/v1beta/openai") or base.endswith("/endpoints/openapi")):
             base += "/v1"
         self.base_url = base
         self.model = model
@@ -955,14 +960,26 @@ class OpenAICompatClient:
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
-        if self.send_template_kwargs and self.effort and self.effort != "default":
-            is_on = self.effort.lower() not in ("off", "none")
+        eff_low = (self.effort or "").strip().lower()
+        if self.send_template_kwargs and eff_low and eff_low != "default":
+            is_on = eff_low not in ("off", "none")
             payload["chat_template_kwargs"] = {"enable_thinking": is_on, "thinking": is_on}
-            payload["reasoning_effort"] = "none" if not is_on else self.effort
-        elif is_oai_reasoning and self.effort and self.effort.lower() in ("off", "none"):
+            payload["reasoning_effort"] = "none" if not is_on else eff_low
+        elif self.provider == "anthropic" and eff_low in ("off", "none"):
             payload["reasoning_effort"] = "none"
-        elif self.effort and self.effort.lower() not in ("", "default", "off", "none"):
-            payload["reasoning_effort"] = self.effort
+        elif is_oai_reasoning and eff_low in ("off", "none"):
+            if not re.match(r"^(?:o1|o3|o4|gpt-5(?:\.0)?(?:-|$))", self.model, re.I):
+                payload["reasoning_effort"] = "none"
+        elif eff_low and eff_low not in ("", "default", "off", "none"):
+            mapped_eff = eff_low
+            if self.provider == "openai" and mapped_eff == "max":
+                mapped_eff = "xhigh"
+            elif self.provider in ("google", "google-vertex"):
+                if mapped_eff in ("max", "xhigh"):
+                    mapped_eff = "high"
+                elif mapped_eff == "minimal":
+                    mapped_eff = "low"
+            payload["reasoning_effort"] = mapped_eff
 
         req_budget_s = float(timeout_s or self.timeout_s)
         deadline = time.monotonic() + req_budget_s
@@ -1159,7 +1176,7 @@ class OpenAICompatClient:
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": reply["content"] or None, "tool_calls": norm_tcs}
             if reply.get("reasoning_details"):
                 assistant_msg["reasoning_details"] = reply["reasoning_details"]
-            if self.send_template_kwargs and reply.get("reasoning_content"):
+            if (self.send_template_kwargs or self.provider == "openai-compat") and reply.get("reasoning_content"):
                 assistant_msg["reasoning_content"] = reply["reasoning_content"]
             messages.append(assistant_msg)
 

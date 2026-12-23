@@ -316,6 +316,8 @@ class DashboardStore:
     ) -> dict[str, Any]:
         now = utc_now()
         score_clause = "excluded.score_pct" if clear_score else "COALESCE(excluded.score_pct, stage_runs.score_pct)"
+        leaks_clause = "excluded.leaks" if clear_score else "MAX(stage_runs.leaks, excluded.leaks)"
+        errors_clause = "excluded.errors" if clear_score else "MAX(stage_runs.errors, excluded.errors)"
         with self._lock, self._conn:
             self._conn.execute(
                 f"""
@@ -335,8 +337,8 @@ class DashboardStore:
                     prompt_tokens=MAX(stage_runs.prompt_tokens, excluded.prompt_tokens),
                     completion_tokens=MAX(stage_runs.completion_tokens, excluded.completion_tokens),
                     reasoning_tokens=MAX(stage_runs.reasoning_tokens, excluded.reasoning_tokens),
-                    leaks=MAX(stage_runs.leaks, excluded.leaks),
-                    errors=MAX(stage_runs.errors, excluded.errors),
+                    leaks={leaks_clause},
+                    errors={errors_clause},
                     message=CASE WHEN excluded.message != '' THEN excluded.message ELSE stage_runs.message END,
                     artifact_path=CASE WHEN excluded.artifact_path != '' THEN excluded.artifact_path ELSE stage_runs.artifact_path END,
                     updated_at=excluded.updated_at

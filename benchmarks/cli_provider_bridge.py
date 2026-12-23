@@ -911,6 +911,8 @@ class _BridgeState:
                 reserve = 1024 if max_tok > 2048 else 512
                 eff_budget = min(req_budget, max(1024, max_tok - reserve))
                 payload["thinking"] = {"type": "enabled", "budget_tokens": eff_budget}
+        elif effort == "none" and is_adaptive_claude:
+            payload["thinking"] = {"type": "disabled"}
         elif body.get("temperature") is not None:
             raw_temp = body["temperature"]
             if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)) or not math.isfinite(float(raw_temp)):
@@ -945,10 +947,15 @@ class _BridgeState:
                 headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01", **auth_headers},
                 method="POST",
             )
-            remaining = max(1.0, deadline - time.monotonic())
+            if deadline - time.monotonic() <= 0.5:
+                return 504, {"error": {"message": "Anthropic request timed out waiting for concurrency slot", "type": "timeout_error"}}
             try:
-                with self.sem, urllib.request.urlopen(req, timeout=remaining) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                with self.sem:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.5:
+                        return 504, {"error": {"message": "Anthropic request timed out waiting for concurrency slot", "type": "timeout_error"}}
+                    with urllib.request.urlopen(req, timeout=max(1.0, remaining)) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
                 break
             except urllib.error.HTTPError as exc:
                 err_body = redact_secrets(exc.read().decode("utf-8", errors="replace")[:400])
@@ -1060,6 +1067,7 @@ class _BridgeState:
             return 400, {"error": {"message": "model is required", "type": "invalid_request_error"}}
         fwd["model"] = mdl if "/" in mdl else f"google/{mdl}"
         encoded = json.dumps(fwd).encode("utf-8")
+        deadline = time.monotonic() + float(self.timeout_s)
         for attempt in range(2):
             tok = self._get_cached_adc_token()
             req = urllib.request.Request(
@@ -1069,8 +1077,12 @@ class _BridgeState:
                 method="POST",
             )
             try:
-                with self.sem, urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                with self.sem:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.5:
+                        return 504, {"error": {"message": "Vertex request timed out waiting for concurrency slot", "type": "timeout_error"}}
+                    with urllib.request.urlopen(req, timeout=max(1.0, remaining)) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
                 if not isinstance(data, dict):
                     return 502, {"error": {"message": "Vertex upstream returned non-object JSON", "type": "upstream_error"}}
                 return 200, data

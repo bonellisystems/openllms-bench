@@ -351,6 +351,8 @@ def stream_chat(
     }
     if use_tkw:
         body["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
+    else:
+        body["reasoning_effort"] = "high" if thinking else "none"
     if sampling:
         for k, v in sampling.items():
             if v is not None:
@@ -617,7 +619,7 @@ def stream_chat(
             itls.append(dt / toks_per_interval if itl_batched else dt)
 
     decode_tps = (max(completion_tokens - 1, 1) / decode_s) if (decode_s > 1e-6 and completion_tokens > 1) else (
-        completion_tokens / wall_s if wall_s > 0 else 0.0
+        completion_tokens / wall_s if (wall_s > 0 and completion_tokens <= 1) else None
     )
     prefill_tps = (prompt_tokens / ttft_s) if (ttft_s and ttft_s > 0 and prompt_tokens > 0) else None
     if not saw_sse and non_sse_lines:
@@ -842,7 +844,7 @@ def run_concurrency_sweep(args, thinking, sampling):
             if r.get("_req_end", 0.0) > r.get("_req_start", 0.0)
         ]
         per_stream_wall = sum(wall_rates) / n if (n > 0 and wall_rates) else 0.0
-        per_stream = [r["decode_tps"] for r in ok]
+        per_stream = [r["decode_tps"] for r in ok if r.get("decode_tps") is not None]
         ttfts = [r["ttft_s"] for r in ok if r["ttft_s"] is not None]
         ttfats = [r["ttfat_s"] for r in ok if r["ttfat_s"] is not None]
         all_itls = [x for r in ok for x in r["itls_s"]]
@@ -992,7 +994,7 @@ def run_depth_sweep(args, thinking, sampling):
                 "ttft_s": round(r_cold["ttft_s"], 4) if r_cold["ttft_s"] is not None else None,
                 "ttfat_s": round(r_cold["ttfat_s"], 4) if r_cold["ttfat_s"] is not None else None,
                 "prefill_tps": round(r_cold["prefill_tps"], 1) if r_cold["prefill_tps"] else None,
-                "decode_tps": round(r_cold["decode_tps"], 2),
+                "decode_tps": round(r_cold["decode_tps"], 2) if r_cold.get("decode_tps") is not None else None,
                 "completion_tokens": r_cold["completion_tokens"],
                 "itl": stats_ms(r_cold["itls_s"]),
                 "memory": mem_cold,
@@ -1007,7 +1009,7 @@ def run_depth_sweep(args, thinking, sampling):
                 "cache_hit_rate": r_cached["cache_hit_rate"],
                 "ttft_s": round(r_cached["ttft_s"], 4) if r_cached["ttft_s"] is not None else None,
                 "effective_prefill_tps": round(r_cached["prefill_tps"], 1) if r_cached["prefill_tps"] else None,
-                "decode_tps": round(r_cached["decode_tps"], 2),
+                "decode_tps": round(r_cached["decode_tps"], 2) if r_cached.get("decode_tps") is not None else None,
                 "speedup_vs_cold": round(r_cold["ttft_s"] / r_cached["ttft_s"], 2) if (r_cold["ttft_s"] and r_cached["ttft_s"]) else None,
                 "memory": mem_cached,
             }
@@ -1071,7 +1073,7 @@ def mmlu_grade(r, text):
 def run_thinking_overhead(args, modes, sampling):
     if not _SEND_TEMPLATE_KWARGS and (True in modes and False in modes):
         print(
-            "[think-overhead] WARNING: --no-template-kwargs is set; Thinking ON vs OFF cannot toggle chat_template_kwargs.",
+            "[think-overhead] INFO: --no-template-kwargs is set; toggling reasoning_effort=('high' vs 'none') instead.",
             file=sys.stderr,
         )
     solo_prompts = [
@@ -1107,9 +1109,9 @@ def run_thinking_overhead(args, modes, sampling):
             "error_count": len(rows) - len(ok),
             "mean_ttft_s": round(sum(ttft_ok) / len(ttft_ok), 4) if ttft_ok else None,
             "mean_ttfat_s": round(sum(ttfat_ok) / len(ttfat_ok), 4) if ttfat_ok else None,
-            "mean_thinking_tokens": round(sum(x["reasoning_tokens"] for x in ok) / max(len(ok), 1), 1),
-            "mean_answer_tokens": round(sum(x["answer_tokens"] for x in ok) / max(len(ok), 1), 1),
-            "mean_wall_s": round(sum(x["wall_s"] for x in ok) / max(len(ok), 1), 3),
+            "mean_thinking_tokens": round(sum(x["reasoning_tokens"] for x in ok) / len(ok), 1) if ok else None,
+            "mean_answer_tokens": round(sum(x["answer_tokens"] for x in ok) / len(ok), 1) if ok else None,
+            "mean_wall_s": round(sum(x["wall_s"] for x in ok) / len(ok), 3) if ok else None,
             "items": rows,
         }
         print(
@@ -2153,7 +2155,8 @@ def render_markdown(report):
             for k in ("off", "on"):
                 if k in mq:
                     v = mq[k]
-                    lines.append(f"- **Thinking {k.upper()}** (n={v['n']}): **{v['accuracy_pct']:.2f}%** ({v['correct']}/{v['n']}, cut={v['cut_at_cap']}), avg think={v['mean_thinking_tokens']} tok, avg answer={v['mean_answer_tokens']} tok, avg wall={v['mean_wall_per_q_s']}s")
+                    acc_txt = f"**{v['accuracy_pct']:.2f}%**" if isinstance(v.get("accuracy_pct"), (int, float)) else "**n/a**"
+                    lines.append(f"- **Thinking {k.upper()}** (n={v['n']}): {acc_txt} ({v['correct']}/{v['n']}, cut={v['cut_at_cap']}), avg think={v['mean_thinking_tokens']} tok, avg answer={v['mean_answer_tokens']} tok, avg wall={v['mean_wall_per_q_s']}s")
             if "paired_on_minus_off" in mq:
                 p = mq["paired_on_minus_off"]
                 lines.append(f"- **Paired delta (ON − OFF)**: **{p['delta_pct']:+.2f}% ± {p['se_pct']:.2f}%** (ON-only={p['on_only']}, OFF-only={p['off_only']}, two-sided sign test p={p['sign_test_p']})")
@@ -2357,6 +2360,53 @@ def main():
             subprocess.run([sys.executable, str(ROOT / "build_dashboard.py")], cwd=str(ROOT), check=True, timeout=30)
         except Exception as e:
             print(f"Warning: dashboard refresh failed: {e}", flush=True)
+
+    # Fail loudly when zero requests succeeded across executed benchmark sections.
+    ran_any_probe = False
+    ok_total = 0
+    s2r = report.get("section2_speed") or {}
+    for sec_k, list_k in (("concurrency", "levels"), ("depths", "depths")):
+        sec_d = s2r.get(sec_k) or {}
+        if isinstance(sec_d, dict):
+            for mv in sec_d.values():
+                items = mv.get(list_k) if isinstance(mv, dict) else (mv if isinstance(mv, list) else None)
+                if isinstance(items, list) and items:
+                    ran_any_probe = True
+                    ok_total += sum(1 for it in items if isinstance(it, dict) and (it.get("ok") is True or (isinstance(it.get("ok"), int) and not isinstance(it.get("ok"), bool) and it.get("ok") > 0)))
+    s3r = report.get("section3_thinking") or {}
+    for mv in (s3r.get("solo_prompts") or {}).values():
+        if isinstance(mv, dict) and isinstance(mv.get("items"), list) and mv["items"]:
+            ran_any_probe = True
+            ok_total += sum(1 for it in mv["items"] if isinstance(it, dict) and it.get("ok"))
+    for mv in (s3r.get("mmlu_pro_subset") or {}).values():
+        if isinstance(mv, dict) and isinstance(mv.get("attempted"), int) and mv["attempted"] > 0:
+            ran_any_probe = True
+            ok_total += int(mv.get("n") or 0)
+    s5r = report.get("section5_quality") or {}
+    if isinstance(s5r.get("ruler"), list) and s5r["ruler"]:
+        ran_any_probe = True
+        for rr in s5r["ruler"]:
+            if isinstance(rr, dict) and any(isinstance(rr.get(k), dict) and rr[k].get("ok") for k in ("multi_needle", "aggregation", "multihop_qa")):
+                ok_total += 1
+    st_mat = (s5r.get("structured_and_tools") or {}).get("matrix") or {}
+    if isinstance(st_mat, dict) and st_mat:
+        for mv in st_mat.values():
+            if isinstance(mv, dict) and ((mv.get("json_schema_total") or 0) > 0 or (mv.get("tool_call_total") or 0) > 0):
+                ran_any_probe = True
+                ok_total += int(mv.get("json_schema_pass") or 0) + int(mv.get("tool_call_pass") or 0)
+    sp_r = s5r.get("spot_and_long") or {}
+    for mv in (sp_r.get("spot_checks") or {}).values():
+        if isinstance(mv, dict) and (mv.get("total") or 0) > 0:
+            ran_any_probe = True
+            ok_total += int(mv.get("passed") or 0)
+    for mv in (sp_r.get("long_output_degeneration") or {}).values():
+        if isinstance(mv, dict):
+            ran_any_probe = True
+            if mv.get("ok"):
+                ok_total += 1
+    if ran_any_probe and ok_total == 0:
+        print("ERROR: Zero requests succeeded across all executed benchmark sections.", file=sys.stderr, flush=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

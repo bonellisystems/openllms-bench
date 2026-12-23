@@ -485,9 +485,11 @@ def _judge_env_keys_and_ready(opts: dict[str, Any]) -> tuple[tuple[str, ...], bo
     return (), True
 
 
-def _should_attach_gambit_judge(stage: str, opts: dict[str, Any]) -> bool:
+def _should_attach_gambit_judge(stage: str, opts: dict[str, Any], candidate_model: str = "") -> bool:
     meta = STAGES.get(stage) or GAMBIT_CATALOG.get(stage) or {}
     if not _judge_configured(opts):
+        return False
+    if candidate_model and str(opts.get("judge_model") or "").strip().lower() == candidate_model.strip().lower():
         return False
     _keys, ready = _judge_env_keys_and_ready(opts)
     if meta.get("requires_judge"):
@@ -557,7 +559,7 @@ def build_stage_command(
             "--effort", effort,
             "--concurrency", str(concurrency),
             "--provider", provider,
-            "--auth-mode", auth_mode,
+            "--auth-mode", ("api_key" if (auth_mode == "none" and api_key_env) else auth_mode),
             "--progress-file", str(progress_file),
             "--out", str(out_dir),
         ]
@@ -612,10 +614,10 @@ def build_stage_command(
             cmd.extend(["--cli-path", cli_path])
         if opts.get("fast_mode"):
             cmd.append("--fast")
-        if _should_attach_gambit_judge(stage, opts):
+        if _should_attach_gambit_judge(stage, opts, candidate_model=model):
             j_url = str(opts.get("judge_url") or "").strip()
             j_model = str(opts.get("judge_model") or "").strip()
-            j_prov = str(opts.get("judge_provider") or "").strip()
+            j_prov = str(opts.get("judge_provider") or "").strip().lower()
             cmd.extend(["--judge-model", j_model])
             if j_url:
                 cmd.extend(["--judge-url", j_url])
@@ -1117,10 +1119,12 @@ class Orchestrator:
         # Prevent accidental self-judging across all providers (auto-swap default Anthropic Haiku judge only).
         j_mdl = str(opts.get("judge_model") or "").strip()
         j_prov_low = str(opts.get("judge_provider") or "").strip().lower()
+        if j_prov_low:
+            opts["judge_provider"] = j_prov_low
         j_url_str = str(opts.get("judge_url") or "").strip()
         any_judged = (
             bool(judge_req_stages)
-            or any(_should_attach_gambit_judge(s, opts) for s in stages)
+            or (_judge_configured(opts) and any(STAGES[s].get("optional_judge") for s in stages))
         )
         if j_mdl and any_judged and j_mdl.lower() == model.lower():
             if j_prov_low == "anthropic" and not j_url_str and j_mdl.lower() == "claude-haiku-5-5":
@@ -1284,7 +1288,7 @@ class Orchestrator:
         else:
             env_name = str((rec.get("options") or {}).get("api_key_env") or rig.get("api_key_env") or "").strip()
         keep_set = {str(x).strip() for x in keep_env_names if str(x or "").strip()}
-        if env_name and auth_mode != "none":
+        if env_name:
             keep_set.add(env_name)
         elif auth_mode == "api_key" and provider in _CLOUD_JUDGE_API_PROVIDERS:
             keep_set.update(DEFAULT_API_KEY_ENVS.get(provider, ()))
@@ -1294,9 +1298,11 @@ class Orchestrator:
             # Judge override explicitly requested OPENLLMS_API_KEY: preserve it intact.
             child_env["OPENLLMS_API_KEY"] = os.environ["OPENLLMS_API_KEY"]
         elif provider in ("local", "openai-compat"):
-            if env_name and auth_mode != "none":
+            if env_name:
                 tok = os.environ.get(env_name, "")
-            elif not is_override and auth_mode != "none":
+            elif auth_mode == "none":
+                tok = ""
+            elif not is_override:
                 tok = os.environ.get("OPENLLMS_API_KEY", "")
             else:
                 tok = ""
@@ -1416,7 +1422,8 @@ class Orchestrator:
         opts = rec.get("options") or {}
         cmd, artifact_path = build_stage_command(stage, rec, rig, run_dir, stage_pf)
         keep_list: list[str] = []
-        if stage in GAMBIT_CATALOG and _should_attach_gambit_judge(stage, opts):
+        cand_model = str(rec.get("model") or "")
+        if stage in GAMBIT_CATALOG and _should_attach_gambit_judge(stage, opts, candidate_model=cand_model):
             j_keys, _ = _judge_env_keys_and_ready(opts)
             keep_list.extend(j_keys)
         if STAGES.get(stage, {}).get("requires_hf_token"):
@@ -1434,10 +1441,10 @@ class Orchestrator:
             stage_label=stage,
             keep_env_names=keep_vars,
         )
-        if rc == 0 and stage == "omniscience_all" and _should_attach_gambit_judge("omniscience_all", opts):
+        if rc == 0 and stage == "omniscience_all" and _should_attach_gambit_judge("omniscience_all", opts, candidate_model=cand_model):
             j_model = str(opts.get("judge_model") or "").strip()
             j_url = str(opts.get("judge_url") or "").strip()
-            j_prov = str(opts.get("judge_provider") or "").strip() or ("openai-compat" if j_url else "local")
+            j_prov = str(opts.get("judge_provider") or "").strip().lower() or ("openai-compat" if j_url else "local")
             if j_model and (j_url or j_prov != "local"):
                 judged_dir = run_dir / "mac_omniscience_judged"
                 j_env = str(opts.get("judge_api_key_env") or "").strip()
@@ -1531,18 +1538,59 @@ class Orchestrator:
     def _extract_stage_artifact_metrics(stage: str, art_doc: dict[str, Any] | None) -> dict[str, Any]:
         if not isinstance(art_doc, dict):
             return {}
-        summ = art_doc.get("summary")
-        if not isinstance(summ, dict):
-            return {}
         _MAX_INT = (1 << 63) - 1
         def _fin(v: Any) -> float | None:
             return float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0) else None
         def _nint(v: Any) -> int:
             return min(_MAX_INT, int(v)) if (isinstance(v, int) and not isinstance(v, bool) and v >= 0) else 0
+        if stage == "c1_5w" and isinstance(art_doc.get("workloads"), dict):
+            wl = art_doc["workloads"]
+            off_vals: list[float] = []
+            wall_sum = 0.0
+            in_sum = 0
+            out_sum = 0
+            leaks_sum = 0
+            for wv in wl.values():
+                if not isinstance(wv, dict):
+                    continue
+                leaks_sum += _nint(wv.get("leaks"))
+                modes = wv.get("modes")
+                if not isinstance(modes, dict):
+                    continue
+                off_m = modes.get("off")
+                if isinstance(off_m, dict):
+                    mt = _fin(off_m.get("median_tps"))
+                    if mt is not None:
+                        off_vals.append(mt)
+                for mv in modes.values():
+                    if not isinstance(mv, dict):
+                        continue
+                    for r in mv.get("runs") or []:
+                        if isinstance(r, dict):
+                            rw = _fin(r.get("wall_s"))
+                            if rw is not None:
+                                wall_sum += rw
+                            in_sum += _nint(r.get("prompt_tokens"))
+                            out_sum += _nint(r.get("completion_tokens"))
+            import statistics as _stats
+            med_tps = round(float(_stats.median(off_vals)), 2) if off_vals else None
+            return {
+                "wall_s": round(wall_sum, 2) if wall_sum > 0 else None,
+                "prompt_tokens": in_sum,
+                "completion_tokens": out_sum,
+                "reasoning_tokens": 0,
+                "tps": med_tps,
+                "score_pct": None,
+                "leaks": leaks_sum,
+            }
+        summ = art_doc.get("summary")
+        if not isinstance(summ, dict):
+            return {}
         wall = _fin(summ.get("wall_s") if summ.get("wall_s") is not None else summ.get("wall_clock_s"))
         in_t = _nint(summ.get("prompt_tokens") if summ.get("prompt_tokens") is not None else summ.get("input_tokens"))
         out_t = _nint(summ.get("completion_tokens") if summ.get("completion_tokens") is not None else summ.get("output_tokens"))
         reas_t = _nint(summ.get("reasoning_tokens"))
+        leaks_v = _nint(summ.get("leaks"))
         tps_raw = summ.get("tps")
         if tps_raw is None:
             tps_raw = summ.get("wall_output_tps")
@@ -1550,6 +1598,17 @@ class Orchestrator:
             tps_raw = summ.get("overall_comp_tps")
         if tps_raw is None:
             tps_raw = summ.get("agg_completion_tps")
+        if stage == "concurrency_slo":
+            if tps_raw is None:
+                tps_raw = summ.get("max_slo_agg_tok_s") or summ.get("peak_agg_tok_s")
+            c_rows = art_doc.get("rows")
+            if isinstance(c_rows, list) and c_rows:
+                if wall is None:
+                    rw_vals = [_fin(r.get("wall_s")) for r in c_rows if isinstance(r, dict)]
+                    rw_sum = sum(v for v in rw_vals if v is not None)
+                    wall = rw_sum if rw_sum > 0 else None
+                if out_t == 0:
+                    out_t = sum(_nint(r.get("total_tokens")) for r in c_rows if isinstance(r, dict))
         tps = _fin(tps_raw)
         sp_raw = summ.get("score_pct")
         if sp_raw is None:
@@ -1560,6 +1619,11 @@ class Orchestrator:
             sole_p = next(iter(art_doc["pillars"].values()))
             if isinstance(sole_p, dict):
                 sp_raw = sole_p.get("score_pct")
+        if sp_raw is None and stage == "svg_visual":
+            srows = art_doc.get("rows")
+            if isinstance(srows, list) and srows:
+                valid_svg = sum(1 for r in srows if isinstance(r, dict) and r.get("status") == "review")
+                sp_raw = 100.0 * valid_svg / len(srows)
         if sp_raw is None and stage == "tool_audit":
             p_cnt = summ.get("passed")
             t_cnt = summ.get("total")
@@ -1573,6 +1637,7 @@ class Orchestrator:
             "reasoning_tokens": reas_t,
             "tps": round(tps, 2) if tps is not None else None,
             "score_pct": round(sp, 2) if sp is not None else None,
+            "leaks": leaks_v,
         }
 
     def _run_worker(self, run_id: str, rig: dict[str, Any], cancel_ev: threading.Event) -> None:
@@ -1646,7 +1711,7 @@ class Orchestrator:
                                 prompt_tokens=in_t_v,
                                 completion_tokens=out_t_v,
                                 reasoning_tokens=reas_t_v,
-                                leaks=leaks_v, errors=errs_v, message=str(clean_ev.get("message") or ""),
+                                leaks=0, errors=0, message=str(clean_ev.get("message") or ""),
                             )
                             self._broadcast("stage_progress", {**clean_ev, "stage": target_st, "total": eff_tot}, run_id=run_id, stage=target_st)
 
@@ -1850,7 +1915,38 @@ class Orchestrator:
                     if stage == "c1_5w":
                         receipt_invalid = not (isinstance(done_doc.get("workloads"), dict) and bool(done_doc["workloads"]))
                     elif stage == "standard_prefill":
-                        receipt_invalid = not isinstance(done_doc.get("section2_speed"), dict)
+                        s2 = done_doc.get("section2_speed")
+                        if not isinstance(s2, dict):
+                            receipt_invalid = True
+                        else:
+                            receipt_invalid = False
+                            for sec_key, sub_key in (("depths", "depths"), ("concurrency", "levels")):
+                                sec_val = s2.get(sec_key)
+                                if isinstance(sec_val, dict) and sec_val:
+                                    items_ok = 0
+                                    items_seen = 0
+                                    for mv in sec_val.values():
+                                        sub_list = mv.get(sub_key) if isinstance(mv, dict) else (mv if isinstance(mv, list) else None)
+                                        if isinstance(sub_list, list):
+                                            items_seen += len(sub_list)
+                                            items_ok += sum(
+                                                1 for it in sub_list
+                                                if isinstance(it, dict) and (
+                                                    it.get("ok") is True
+                                                    or (isinstance(it.get("ok"), int) and not isinstance(it.get("ok"), bool) and it.get("ok") > 0)
+                                                )
+                                            )
+                                    if items_seen > 0 and items_ok == 0:
+                                        receipt_invalid = True
+                                elif isinstance(sec_val, list) and sec_val:
+                                    if sum(
+                                        1 for it in sec_val
+                                        if isinstance(it, dict) and (
+                                            it.get("ok") is True
+                                            or (isinstance(it.get("ok"), int) and not isinstance(it.get("ok"), bool) and it.get("ok") > 0)
+                                        )
+                                    ) == 0:
+                                        receipt_invalid = True
                     else:
                         receipt_invalid = (
                             d_summ is None
@@ -1889,6 +1985,8 @@ class Orchestrator:
                     prompt_tokens=int(done_metrics.get("prompt_tokens") or 0),
                     completion_tokens=int(done_metrics.get("completion_tokens") or 0),
                     reasoning_tokens=int(done_metrics.get("reasoning_tokens") or 0),
+                    leaks=int(done_metrics.get("leaks") or 0),
+                    errors=0,
                     artifact_path=art_path, message="Completed",
                 )
                 self._broadcast(
@@ -2086,7 +2184,10 @@ class Orchestrator:
                 raise ValueError(f"Log path outside run directory: {stage!r}")
             files = [log_file] if log_file.is_file() else []
         else:
-            files = sorted(run_dir.glob("*.log"))
+            files = [
+                f for f in sorted(run_dir.glob("*.log"))
+                if not f.is_symlink() and f.resolve().is_relative_to(run_dir)
+            ]
         out: dict[str, str] = {}
         for f in files:
             lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -2132,7 +2233,7 @@ def build_leaderboard(store: DashboardStore) -> list[dict[str, Any]]:
                 "full_pillars_total": len(FULL_HEADROOM_PILLARS),
                 "pillars": {
                     pid: {
-                        "score_pct": p.get("score_pct"),
+                        "score_pct": None if p.get("eligible") is False else p.get("score_pct"),
                         "strict_pct": p.get("strict_pct"),
                         "hallucination_pct": p.get("hallucination_pct"),
                         "accuracy_pct": p.get("accuracy_pct"),

@@ -415,10 +415,10 @@ async def probe_single_rig(
     is_placeholder = base_url in _PLACEHOLDER_URLS
     headers: dict[str, str] = {}
     env_name = str(rig.get("api_key_env") or "")
-    if auth_mode == "none":
-        tok = ""
-    elif env_name:
+    if env_name:
         tok = os.environ.get(env_name, "")
+    elif auth_mode == "none":
+        tok = ""
     else:
         tok = os.environ.get("OPENLLMS_API_KEY", "")
     if tok:

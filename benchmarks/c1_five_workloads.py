@@ -461,6 +461,7 @@ def main() -> int:
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--thinking-max-tokens", type=int, default=4096, help="Minimum max_tokens for thinking low/max modes on standard servers")
     ap.add_argument("--no-template-kwargs", action="store_true", help="Omit chat_template_kwargs for strict OpenAI-compatible servers")
+    ap.add_argument("--no-reasoning-effort", action="store_true", help="Omit reasoning_effort='none' in off mode for servers that reject it")
     ap.add_argument("--max-effort", default="max", help="reasoning_effort value for the max thinking mode (default: max; e.g. high on strict servers)")
     ap.add_argument("--api-key", default=os.environ.get("OPENLLMS_API_KEY", ""))
     ap.add_argument("--progress-file", default="", help="Optional JSONL progress event path")
@@ -572,15 +573,19 @@ def main() -> int:
         ),
     ]
 
+    off_extra: dict[str, Any] = {"temperature": 0.0}
+    if not args.no_reasoning_effort:
+        off_extra["reasoning_effort"] = "none"
     if args.no_template_kwargs:
         modes: list[tuple[str, dict[str, Any]]] = [
-            ("off", {"temperature": 0.0}),
+            ("off", off_extra),
             ("low", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "low"}),
             ("max", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": args.max_effort}),
         ]
     else:
+        off_extra["chat_template_kwargs"] = {"enable_thinking": False}
         modes = [
-            ("off", {"temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False}}),
+            ("off", off_extra),
             ("low", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True}}),
             ("max", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": args.max_effort, "chat_template_kwargs": {"enable_thinking": True}}),
         ]

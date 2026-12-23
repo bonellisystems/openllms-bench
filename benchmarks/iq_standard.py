@@ -295,7 +295,11 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
     has_model_usage = bool(log.stats and getattr(log.stats, "model_usage", None))
     if has_model_usage:
         for usage in log.stats.model_usage.values():
-            u_in = int(getattr(usage, "input_tokens", 0) or 0)
+            u_in = (
+                int(getattr(usage, "input_tokens", 0) or 0)
+                + int(getattr(usage, "input_tokens_cache_read", 0) or 0)
+                + int(getattr(usage, "input_tokens_cache_write", 0) or 0)
+            )
             u_out = int(getattr(usage, "output_tokens", 0) or 0)
             u_reas = int(getattr(usage, "reasoning_tokens", 0) or 0)
             u_tot = int(getattr(usage, "total_tokens", 0) or 0)
@@ -601,6 +605,20 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
         try:
             from inspect_evals.livebench import livebench
             _patch_windows_livebench_amps()
+            try:
+                import livebench.process_results.math.AMPS_Hard.utils as _amps_u
+                if not getattr(_amps_u.amps_hard_process_results, "_openllms_empty_guarded", False):
+                    _orig_amps_pr = _amps_u.amps_hard_process_results
+
+                    def _safe_amps_pr(ground_truth: str, llm_answer: str, debug: bool = False) -> int:
+                        if not (llm_answer or "").strip():
+                            return 0
+                        return _orig_amps_pr(ground_truth, llm_answer, debug=debug)
+
+                    _safe_amps_pr._openllms_empty_guarded = True  # type: ignore[attr-defined]
+                    _amps_u.amps_hard_process_results = _safe_amps_pr
+            except ImportError:
+                pass
             lb_full = livebench()
         except (AssertionError, ImportError, ModuleNotFoundError) as exc:
             raise RuntimeError(
@@ -730,6 +748,40 @@ def _build_tasks(tier: str, args: argparse.Namespace) -> list[dict[str, Any]]:
         apps_sliced.sandbox = apps_full.sandbox
     else:
         apps_sliced.sandbox = SandboxEnvironmentSpec(code_sandbox)
+    # File-backed APPS scorer avoids Windows WinError 206 (>32,767-char `python -c` command line) on sample 3698.
+    try:
+        from inspect_ai.scorer import CORRECT as _APPS_OK, INCORRECT as _APPS_BAD, Score as _AppsScore, accuracy as _apps_acc, scorer as _apps_scorer_dec, stderr as _apps_stderr
+        from inspect_ai.util import ExecResult as _AppsExecResult, sandbox as _apps_sandbox
+        from inspect_evals.apps import apps as _apps_mod
+        _verify_to = getattr(_apps_mod, "VERIFY_TIMEOUT", 120)
+        _find_code = _apps_mod.find_code
+
+        @_apps_scorer_dec(metrics=[_apps_acc(), _apps_stderr()])
+        def _apps_file_verify():  # type: ignore[no-untyped-def]
+            async def _score(state, target):  # type: ignore[no-untyped-def]
+                raw_generated_code = state.output.completion
+                generated_code = _find_code(raw_generated_code)
+                code = generated_code + "\n\n# Test cases\n"
+                cur_len = len(code)
+                for tc in target.target:
+                    tl = f"{tc}, {repr(tc[len('assert ') :])}\n"
+                    if cur_len + len(tl) > 100_000:
+                        break
+                    code += tl
+                    cur_len += len(tl)
+                sb = _apps_sandbox()
+                try:
+                    await sb.write_file("_verify_apps.py", code)
+                    result = await sb.exec(cmd=["python", "_verify_apps.py"], timeout=_verify_to)
+                except TimeoutError:
+                    result = _AppsExecResult(False, 1, "", "Verification timed out.")
+                expl = f"Executed via _verify_apps.py\n{'All test cases passed.' if result.success else (result.stderr or 'Failed')}"
+                return _AppsScore(value=_APPS_OK if result.success else _APPS_BAD, answer=raw_generated_code, explanation=expl)
+            return _score
+
+        apps_sliced.scorer = _apps_file_verify()
+    except (ImportError, AttributeError):
+        pass
     specs.append({
         "id": "apps_competition",
         "pillar": "Hard Coding",
@@ -919,7 +971,7 @@ def main() -> int:
     )
     ap.add_argument("--api-key", default="", help="API key (empty = resolve via api_key_env / provider default)")
     ap.add_argument("--provider", default="local", help="Provider: local, openai, anthropic, google, xai, openrouter, openai-compat, cli-claude, cli-gemini, cli-codex, cli-custom")
-    ap.add_argument("--auth-mode", default="api_key", help="Auth mode: api_key, oauth_adc, bearer_oauth, cli_headless, none")
+    ap.add_argument("--auth-mode", default="", help="Auth mode: api_key, oauth_adc, bearer_oauth, cli_headless, none (empty = provider default)")
     ap.add_argument("--api-key-env", default="", help="Optional env var name containing API key or OAuth bearer token")
     ap.add_argument("--token-cmd", default="", help="Optional official CLI token helper command for OAuth bearer tokens")
     ap.add_argument("--cli-path", default="", help="Optional CLI executable override for cli-* providers")
@@ -953,6 +1005,11 @@ def main() -> int:
         ap.error("--top-p must be finite and in (0.0, 1.0]")
     if not args.dry_run and not args.from_eval_dir and args.provider in ("local", "openai-compat") and not args.url:
         ap.error("--url is required for provider=%r unless --from-eval-dir or --dry-run is provided" % args.provider)
+    try:
+        from provider_router import default_auth_mode_for
+    except ImportError:
+        from benchmarks.provider_router import default_auth_mode_for
+    args.auth_mode = args.auth_mode or default_auth_mode_for(args.provider)
     effort_sent = bool(args.send_effort and args.effort not in ("", "default"))
     if not args.dry_run and not args.from_eval_dir and args.effort not in ("", "default") and not effort_sent:
         print(
@@ -981,6 +1038,10 @@ def main() -> int:
         if not specs:
             print(f"ERROR: --only matched no tasks from {[s['id'] for s in full_tier_specs]}", file=sys.stderr)
             return 2
+    if not args.dry_run and not args.from_eval_dir and is_cli_provider(args.provider):
+        cli_bad_bfcl = [s["id"] for s in specs if s["id"] in ("bfcl_smoke", "bfcl_v3")]
+        if cli_bad_bfcl:
+            ap.error(f"Tool-calling task(s) {cli_bad_bfcl} are not supported on CLI provider {args.provider!r}")
 
     if args.dry_run:
         tot_n = sum(s["n_target"] for s in specs)

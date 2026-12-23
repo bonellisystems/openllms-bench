@@ -757,7 +757,13 @@ def _normalize_harbor_result(path: Path) -> dict[str, Any]:
 def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8"))
     panel = data.get("panel") or path.stem
-    rows = data.get("rows") or []
+    raw_rows = data.get("rows")
+    rows = raw_rows if isinstance(raw_rows, list) else []
+    bad_meta = (
+        (isinstance(data.get("config"), dict) and data["config"].get("smoke") is True)
+        or (isinstance(data.get("summary"), dict) and data["summary"].get("state") == "invalid")
+        or (raw_rows is not None and not isinstance(raw_rows, list))
+    )
     n = len(rows)
     errors = sum(1 for r in rows if r.get("status") == "error")
     invalid = sum(1 for r in rows if r.get("status") == "invalid")
@@ -772,7 +778,8 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
         budget_misses = sum(1 for r in rows if r.get("status") in ("cut", "timeout", "turn_limit", "case_timeout"))
         empty = sum(1 for r in rows if r.get("status") == "empty")
         can_score_acc = (
-            has_judge
+            (not bad_meta)
+            and has_judge
             and unjudged == 0
             and errors == 0
             and invalid == 0
@@ -813,7 +820,8 @@ def _normalize_mac_bench_result(path: Path) -> dict[str, Any]:
         }
     passed = sum(1 for r in rows if r.get("status") == "pass")
     scorable = (
-        panel not in ("svg", "svg-load")
+        (not bad_meta)
+        and panel not in ("svg", "svg-load")
         and n > 0
         and errors == 0
         and invalid == 0

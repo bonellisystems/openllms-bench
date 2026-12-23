@@ -1250,7 +1250,7 @@ def _assert_distinct_judge(client: OpenAICompatClient, judge_client: OpenAICompa
         raise ValueError(f"{suite_name} forbids self-judging (judge model cannot match candidate model).")
 
 
-def _format_candidate_bundle(out_names: list[str], bundle: str, final_text: str, *, header_note: str = "", max_total: int = _MAX_BUNDLE_CHARS + 6000) -> str:
+def _format_candidate_bundle(out_names: list[str], bundle: str, final_text: str, *, header_note: str = "", max_total: int = _MAX_BUNDLE_CHARS + 10_000) -> str:
     preview = out_names[:40]
     head = json.dumps({
         "host_header_note": header_note,
@@ -1260,9 +1260,46 @@ def _format_candidate_bundle(out_names: list[str], bundle: str, final_text: str,
     }, ensure_ascii=False)
     tail = json.dumps({"unverified_assistant_final_message": str(final_text or "")[:4000]}, ensure_ascii=False)
     mid_cap = max(512, max_total - len(head) - len(tail) - 48)
-    trimmed_bundle = bundle if len(bundle) <= mid_cap else "\n".join(
-        ln for ln in bundle[:mid_cap].splitlines() if ln.strip().startswith("{") and ln.strip().endswith("}")
-    )
+    if len(bundle) <= mid_cap:
+        trimmed_bundle = bundle
+    else:
+        kept: list[str] = []
+        used = 0
+        marker = "\n[...truncated...]"
+        for ln in bundle.splitlines():
+            if not ln.strip():
+                continue
+            sep = 1 if kept else 0
+            if used + sep + len(ln) <= mid_cap:
+                kept.append(ln)
+                used += sep + len(ln)
+                continue
+            rem = mid_cap - used - sep
+            if rem <= 64:
+                break
+            try:
+                obj = json.loads(ln)
+                if isinstance(obj, dict) and isinstance(obj.get("content"), str):
+                    shell = json.dumps({**obj, "content": marker}, ensure_ascii=False)
+                    budget = rem - len(shell)
+                    if budget > 0:
+                        # Shrink content iteratively until JSON-escaped serialization fits rem.
+                        raw_c = obj["content"][:budget]
+                        while raw_c:
+                            cand = json.dumps({**obj, "content": raw_c + marker}, ensure_ascii=False)
+                            if len(cand) <= rem:
+                                kept.append(cand)
+                                used += sep + len(cand)
+                                break
+                            raw_c = raw_c[: max(0, len(raw_c) - max(16, len(cand) - rem))]
+                        else:
+                            if len(shell) <= rem:
+                                kept.append(shell)
+                                used += sep + len(shell)
+            except ValueError:
+                pass
+            break
+        trimmed_bundle = "\n".join(kept)
     return f"HOST_METADATA={head}\nEXTRACTED_FILES_JSONL:\n{trimmed_bundle}\nASSISTANT_CLAIM={tail}"
 
 
