@@ -5,4 +5,5 @@ emoji==2.16.0
 syllapy==0.8.0
 langdetect==1.0.9
 Pillow>=11.3.0
+playwright>=1.50.0
 ifbench @ git+https://github.com/allenai/IFBench.git@36e538d6c7fd293a810c662db36f2e359f87855d

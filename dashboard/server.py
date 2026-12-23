@@ -159,7 +159,7 @@ def _collect_run_visuals(run_dir: Path, run_id: str) -> list[dict[str, Any]]:
             for html_file in sorted(stage_dir.glob("*.html")):
                 vid = html_file.stem
                 meta = meta_by_id.get(vid) or {}
-                items.append({
+                item: dict[str, Any] = {
                     "kind": "html_3d",
                     "stage": stage,
                     "id": vid,
@@ -167,7 +167,28 @@ def _collect_run_visuals(run_dir: Path, run_id: str) -> list[dict[str, Any]]:
                     "theme": str(meta.get("theme") or ""),
                     "status": str(meta.get("status") or "saved"),
                     "completion_tokens": meta.get("completion_tokens"),
+                    "render_fps": meta.get("render_fps"),
+                    "orbit_diff": meta.get("orbit_diff"),
+                    "visual_quality_pct": meta.get("visual_quality_pct"),
                     "url": f"/api/runs/{run_id}/visuals/{stage}/{html_file.name}",
+                }
+                for key, suffix in (("preview_url", "_hero.png"), ("orbit_url", "_orbit.png"), ("zoom_url", "_zoom.png")):
+                    cand_png = stage_dir / f"{vid}{suffix}"
+                    if cand_png.is_file():
+                        item[key] = f"/api/runs/{run_id}/visuals/{stage}/{cand_png.name}"
+                items.append(item)
+            for png_file in sorted(stage_dir.glob("*_final.png")):
+                vid = png_file.stem[:-6] if png_file.stem.endswith("_final") else png_file.stem
+                meta = meta_by_id.get(vid) or {}
+                items.append({
+                    "kind": "screenshot",
+                    "stage": stage,
+                    "id": vid,
+                    "title": str(meta.get("family") or vid),
+                    "status": str(meta.get("status") or "saved"),
+                    "completion_tokens": meta.get("completion_tokens"),
+                    "preview_url": f"/api/runs/{run_id}/visuals/{stage}/{png_file.name}",
+                    "url": f"/api/runs/{run_id}/visuals/{stage}/{png_file.name}",
                 })
 
     for svg_json in (run_dir / "mac_svg_visual" / "svg.json", run_dir / "svg.json"):
@@ -449,11 +470,22 @@ def _make_handler(state: _DashboardState) -> type[BaseHTTPRequestHandler]:
                 if not target.is_relative_to(vis_root):
                     self._send_json(400, {"detail": "Visual path outside run directory"})
                     return
-                if target.suffix.lower() not in (".html", ".svg"):
+                if target.suffix.lower() not in (".html", ".svg", ".png"):
                     self._send_json(400, {"detail": "Unsupported visual file type"})
                     return
                 if not target.is_file():
                     self._send_json(404, {"detail": "Visual artifact not found"})
+                    return
+                if target.suffix.lower() == ".png":
+                    self._send_bytes(
+                        200,
+                        "image/png",
+                        target.read_bytes(),
+                        extra_headers={
+                            "Cache-Control": "no-store",
+                            "X-Content-Type-Options": "nosniff",
+                        },
+                    )
                     return
                 if target.suffix.lower() == ".html":
                     self._send_bytes(

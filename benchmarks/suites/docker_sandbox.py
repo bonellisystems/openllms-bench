@@ -2182,12 +2182,438 @@ def self_check_docker_extractors() -> tuple[bool, bool]:
     return (pos_tar and pos_g and pos_a), (neg_paths and neg_g and neg_a and zip_blocked and sym_blocked and nan_blocked)
 
 
+SWEBENCH_VERIFIED_PARQUET_URL = "https://huggingface.co/api/datasets/princeton-nlp/SWE-bench_Verified/parquet/default/test/0.parquet"
+_SWEBENCH_MAX_TURNS = 24
+_SWEBENCH_CMD_TIMEOUT_S = 60
+_SWEBENCH_TEST_TIMEOUT_S = 300
+_SWEBENCH_SHELL_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_shell",
+            "description": "Execute a bash command inside /testbed with the repository conda environment active.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string", "description": "Shell command to run in /testbed"}},
+                "required": ["command"],
+            },
+        },
+    }
+]
+
+
+def _swebench_image_for(instance_id: str) -> str:
+    slug = instance_id.replace("__", "_1776_").lower()
+    if not re.fullmatch(r"[a-z0-9._-]+", slug):
+        raise ValueError(f"Unsafe SWE-bench instance_id: {instance_id!r}")
+    return f"swebench/sweb.eval.x86_64.{slug}:latest"
+
+
+def _extract_patch_paths(patch_text: str) -> tuple[list[str], list[str]]:
+    """Return (existing_paths_to_checkout, newly_added_paths_to_remove) from unified git diff."""
+    existing: list[str] = []
+    added: list[str] = []
+    seen_ex: set[str] = set()
+    seen_ad: set[str] = set()
+    cur_old = ""
+    cur_new_mode = False
+    for raw_ln in (patch_text or "").splitlines():
+        if raw_ln.startswith("diff --git "):
+            cur_old = ""
+            cur_new_mode = False
+        elif raw_ln.startswith("new file mode "):
+            cur_new_mode = True
+        elif raw_ln.startswith("--- "):
+            p = raw_ln[4:].strip().split("\t", 1)[0]
+            if p.startswith("a/"):
+                cur_old = p[2:]
+            elif p == "/dev/null":
+                cur_old = "/dev/null"
+        elif raw_ln.startswith("+++ "):
+            p = raw_ln[4:].strip().split("\t", 1)[0]
+            if p.startswith("b/"):
+                safe = _safe_rel_posix(p[2:])
+                if safe:
+                    if cur_new_mode or cur_old == "/dev/null":
+                        if safe not in seen_ad:
+                            seen_ad.add(safe)
+                            added.append(safe)
+                    else:
+                        if safe not in seen_ex:
+                            seen_ex.add(safe)
+                            existing.append(safe)
+            if cur_old and cur_old != "/dev/null":
+                safe_old = _safe_rel_posix(cur_old)
+                if safe_old and safe_old not in seen_ex and safe_old not in seen_ad:
+                    seen_ex.add(safe_old)
+                    existing.append(safe_old)
+    return existing, added
+
+
+def _build_swebench_test_cmd(
+    repo: str,
+    fail_to_pass: list[str],
+    pass_to_pass: list[str],
+    test_patch: str,
+) -> str:
+    ex_paths, ad_paths = _extract_patch_paths(test_patch)
+    patch_files = [p for p in (*ex_paths, *ad_paths) if p.endswith(".py")]
+    if repo == "django/django":
+        labels: list[str] = []
+        seen_lbl: set[str] = set()
+        for tid in (*fail_to_pass, *pass_to_pass):
+            m = re.search(r"\(([^)]+)\)", tid)
+            if m:
+                parts = m.group(1).strip().split(".")
+                if len(parts) >= 2:
+                    lbl = ".".join(parts[:-1])
+                    if lbl not in seen_lbl:
+                        seen_lbl.add(lbl)
+                        labels.append(lbl)
+        if not labels:
+            for pf in patch_files:
+                rel = pf[len("tests/"):] if pf.startswith("tests/") else pf
+                lbl = rel[:-3].replace("/", ".")
+                if lbl and lbl not in seen_lbl:
+                    seen_lbl.add(lbl)
+                    labels.append(lbl)
+        return "./tests/runtests.py --verbosity 2 --parallel 1 " + " ".join(shlex.quote(x) for x in labels)
+    if repo == "sympy/sympy":
+        tfiles = patch_files or sorted({t.split("::", 1)[0] for t in (*fail_to_pass, *pass_to_pass) if ".py" in t})
+        return "PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning' bin/test -C --verbose " + " ".join(shlex.quote(x) for x in tfiles)
+    tfiles = sorted({t.split("::", 1)[0] for t in (*fail_to_pass, *pass_to_pass) if "::" in t}) or patch_files
+    return "pytest -rA --tb=short " + " ".join(shlex.quote(x) for x in tfiles)
+
+
+def _parse_swebench_test_output(repo: str, output: str) -> dict[str, str]:
+    status_map: dict[str, str] = {}
+    lines = (output or "").splitlines()
+    if repo == "django/django":
+        pat_dj = re.compile(r"^(test_\S+\s+\([^)]+\))\s+\.\.\.\s+(ok|FAIL|ERROR|skipped.*|expected failure|unexpected success)\s*$")
+        for ln in lines:
+            m = pat_dj.match(ln.strip())
+            if m:
+                tid, st_raw = m.group(1), m.group(2)
+                if st_raw == "ok":
+                    status_map[tid] = "PASSED"
+                elif st_raw == "expected failure":
+                    status_map[tid] = "XFAIL"
+                elif st_raw.startswith("skipped"):
+                    status_map[tid] = "SKIPPED"
+                else:
+                    status_map[tid] = "FAILED"
+        return status_map
+    if repo == "sympy/sympy":
+        pat_sy = re.compile(r"^(test_\S+)\s+(ok|F|E|s|f|X)\s*$")
+        for ln in lines:
+            m = pat_sy.match(ln.strip())
+            if m:
+                tid, code = m.group(1), m.group(2)
+                status_map[tid] = {"ok": "PASSED", "f": "XFAIL", "s": "SKIPPED", "F": "FAILED", "E": "ERROR", "X": "FAILED"}[code]
+        return status_map
+    pat_pt = re.compile(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS|SKIPPED)\s+(\S+)")
+    for ln in lines:
+        m = pat_pt.match(ln.strip())
+        if m:
+            st, tid = m.group(1), m.group(2)
+            status_map[tid] = "PASSED" if st == "PASSED" else st
+    return status_map
+
+
+def _evaluate_swebench_verdict(
+    fail_to_pass: list[str],
+    pass_to_pass: list[str],
+    status_map: dict[str, str],
+) -> tuple[bool, str, dict[str, int]]:
+    f2p_pass = sum(1 for t in fail_to_pass if status_map.get(t) == "PASSED")
+    f2p_miss = sum(1 for t in fail_to_pass if t not in status_map)
+    p2p_ok = sum(1 for t in pass_to_pass if status_map.get(t) in ("PASSED", "XFAIL"))
+    p2p_bad = len(pass_to_pass) - p2p_ok
+    counts = {
+        "f2p_passed": f2p_pass,
+        "f2p_total": len(fail_to_pass),
+        "f2p_missing": f2p_miss,
+        "p2p_passed": p2p_ok,
+        "p2p_total": len(pass_to_pass),
+        "p2p_regressed": p2p_bad,
+    }
+    if not fail_to_pass:
+        return False, "empty_fail_to_pass", counts
+    if f2p_pass != len(fail_to_pass):
+        return False, f"f2p_failed:{f2p_pass}/{len(fail_to_pass)}", counts
+    if p2p_bad > 0:
+        return False, f"p2p_regressed:{p2p_bad}/{len(pass_to_pass)}", counts
+    return True, "", counts
+
+
+def _ensure_swebench_image(image_tag: str) -> None:
+    chk = subprocess.run(["docker", "image", "inspect", image_tag], capture_output=True, text=True, timeout=20, check=False)
+    if chk.returncode == 0:
+        return
+    pull = subprocess.run(["docker", "pull", image_tag], capture_output=True, text=True, timeout=600, check=False)
+    if pull.returncode != 0:
+        err = redact_secrets((pull.stderr or pull.stdout or "").strip())[:240]
+        raise RuntimeError(f"Failed to pull Docker image {image_tag}: {err}")
+
+
+def _stratify_swebench(rows: list[dict[str, Any]], cap: int, seed: int = 20261223) -> list[dict[str, Any]]:
+    import random as _rnd
+
+    rng = _rnd.Random(seed)
+    by_repo_diff: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        by_repo_diff[str(r["repo"])][str(r.get("difficulty") or "unknown")].append(r)
+    repos = sorted(by_repo_diff.keys())
+    repo_q: dict[str, list[dict[str, Any]]] = {}
+    for repo in repos:
+        dmap = by_repo_diff[repo]
+        diffs = sorted(dmap.keys())
+        for d in diffs:
+            rng.shuffle(dmap[d])
+        q: list[dict[str, Any]] = []
+        idx = 0
+        while any(dmap[d] for d in diffs):
+            d = diffs[idx % len(diffs)]
+            if dmap[d]:
+                q.append(dmap[d].pop())
+            idx += 1
+        repo_q[repo] = q
+    picked: list[dict[str, Any]] = []
+    idx = 0
+    while len(picked) < cap and any(repo_q[r] for r in repos):
+        r = repos[idx % len(repos)]
+        if repo_q[r]:
+            picked.append(repo_q[r].pop(0))
+        idx += 1
+    return picked[:cap]
+
+
+def _docker_exec_swebench(cid: str, cmd: str, *, timeout_s: int = _SWEBENCH_CMD_TIMEOUT_S, stdin_text: str | None = None) -> dict[str, Any]:
+    full_cmd = f"export PATH=/opt/miniconda3/envs/testbed/bin:$PATH; cd /testbed && {cmd}"
+    argv = ["docker", "exec"]
+    if stdin_text is not None:
+        argv.append("-i")
+    argv.extend([cid, "bash", "-lc", full_cmd])
+    try:
+        proc = subprocess.run(
+            argv,
+            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        out = (proc.stdout or b"").decode("utf-8", errors="replace")
+        err = (proc.stderr or b"").decode("utf-8", errors="replace")
+        comb = (out + ("\n" + err if err else "")).strip()
+        if len(comb) > _MAX_SHELL_STDOUT_BYTES:
+            comb = comb[:_MAX_SHELL_STDOUT_BYTES // 2] + "\n[...truncated...]\n" + comb[-(_MAX_SHELL_STDOUT_BYTES // 2):]
+        return {"exit": proc.returncode, "output": comb}
+    except subprocess.TimeoutExpired:
+        return {"exit": 124, "output": f"[command timed out after {timeout_s}s]"}
+
+
+def run_swebench_verified_docker(
+    client: OpenAICompatClient,
+    *,
+    fast: bool = False,
+    cache_dir: Path,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    import pyarrow.parquet as pq
+
+    meta = GAMBIT_CATALOG["swebench_verified_docker"]
+    ok_dk, dk_info = check_docker_daemon()
+    if not ok_dk:
+        raise RuntimeError(f"Docker daemon unavailable for swebench_verified_docker: {dk_info}")
+    cap = meta["fast_n"] if fast else meta["default_n"]
+    pq_path = download_cached(
+        SWEBENCH_VERIFIED_PARQUET_URL,
+        cache_dir / "swebench_verified",
+        filename="test.parquet",
+        timeout_s=120,
+    )
+    raw_rows = pq.read_table(pq_path).to_pylist()
+    valid_pool: list[dict[str, Any]] = []
+    for r in raw_rows:
+        try:
+            f2p = json.loads(r["FAIL_TO_PASS"]) if isinstance(r.get("FAIL_TO_PASS"), str) else list(r.get("FAIL_TO_PASS") or [])
+            p2p = json.loads(r["PASS_TO_PASS"]) if isinstance(r.get("PASS_TO_PASS"), str) else list(r.get("PASS_TO_PASS") or [])
+        except ValueError:
+            continue
+        if (
+            isinstance(r.get("instance_id"), str) and r["instance_id"].strip()
+            and isinstance(r.get("repo"), str) and r["repo"].strip()
+            and isinstance(r.get("base_commit"), str) and r["base_commit"].strip()
+            and isinstance(r.get("problem_statement"), str) and r["problem_statement"].strip()
+            and isinstance(r.get("test_patch"), str) and r["test_patch"].strip()
+            and isinstance(f2p, list) and len(f2p) > 0 and all(isinstance(x, str) for x in f2p)
+            and isinstance(p2p, list) and all(isinstance(x, str) for x in p2p)
+        ):
+            clean = dict(r)
+            clean["_f2p"] = f2p
+            clean["_p2p"] = p2p
+            valid_pool.append(clean)
+    if len(valid_pool) < cap:
+        raise RuntimeError(f"SWE-bench Verified pool too small ({len(valid_pool)} < {cap})")
+    items = _stratify_swebench(valid_pool, cap)
+    run_id_lbl = os.environ.get("OPENLLMS_RUN_ID", "").strip()
+    t0 = time.perf_counter()
+    passed = errors = leaks = in_tok_sum = out_tok_sum = reas_tok_sum = 0
+
+    def _work(_idx: int, item: dict[str, Any]) -> dict[str, Any]:
+        t_item = time.perf_counter()
+        iid = item["instance_id"]
+        repo = item["repo"]
+        lr: dict[str, Any] = {}
+        cid = ""
+        try:
+            image_tag = _swebench_image_for(iid)
+            _ensure_swebench_image(image_tag)
+            run_argv = [
+                "docker", "run", "-d", "--rm",
+                "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                "--pids-limit=256", "--memory=8g", "--cpus=2",
+                "--entrypoint", "sleep",
+            ]
+            if run_id_lbl and re.fullmatch(r"[A-Za-z0-9._-]+", run_id_lbl):
+                run_argv.extend(["--label", f"openllms.run_id={run_id_lbl}"])
+            run_argv.extend([image_tag, "3600"])
+            sp = subprocess.run(run_argv, capture_output=True, text=True, timeout=60, check=False)
+            if sp.returncode != 0 or not sp.stdout.strip():
+                raise RuntimeError(f"docker run failed for {iid}: {redact_secrets(sp.stderr)[:200]}")
+            cid = sp.stdout.strip().splitlines()[-1].strip()
+
+            sys_prompt = (
+                f"You are an expert software engineer solving a real issue in `{repo}` inside `/testbed`. "
+                "Use `run_shell` to inspect the repository, edit the source files to fix the root cause cleanly, "
+                "and run relevant tests before replying with a concise final summary. Do NOT modify test files."
+            )
+            user_prompt = (
+                f"Repository: {repo}\nInstance: {iid}\n\n"
+                f"Problem Statement:\n{item['problem_statement'].strip()}"
+            )
+
+            def _disp(name: str, args: dict[str, Any]) -> str:
+                if name != "run_shell":
+                    return json.dumps({"error": f"Unknown tool {name!r}"})
+                cmd_s = args.get("command")
+                if not isinstance(cmd_s, str) or not cmd_s.strip():
+                    return json.dumps({"error": "command must be a non-empty string"})
+                if len(cmd_s.encode("utf-8")) > _MAX_SHELL_CMD_BYTES:
+                    return json.dumps({"error": "command too large"})
+                return json.dumps(_docker_exec_swebench(cid, cmd_s))
+
+            lr = client.run_tool_loop(
+                sys_prompt, user_prompt, _SWEBENCH_SHELL_TOOLS, _disp,
+                max_turns=_SWEBENCH_MAX_TURNS,
+                max_tokens=client.effective_max_tokens(4096),
+                deadline_s=900.0,
+            )
+            diff_res = _docker_exec_swebench(cid, "git diff")
+            cand_patch = diff_res.get("output") or ""
+            if not cand_patch.strip():
+                return {
+                    "id": iid, "repo": repo, "difficulty": item.get("difficulty"),
+                    "status": "wrong", "reason": "empty_patch",
+                    **row_telemetry(lr, elapsed_s=time.perf_counter() - t_item),
+                }
+            # Restore test_patch target paths to HEAD so candidate cannot tamper with evaluation tests
+            ex_paths, ad_paths = _extract_patch_paths(item["test_patch"])
+            if ex_paths:
+                _docker_exec_swebench(cid, "git checkout HEAD -- " + " ".join(shlex.quote(p) for p in ex_paths))
+            if ad_paths:
+                _docker_exec_swebench(cid, "rm -f " + " ".join(shlex.quote(p) for p in ad_paths))
+            ap_res = _docker_exec_swebench(cid, "git apply -v -", stdin_text=item["test_patch"])
+            if ap_res["exit"] != 0:
+                return {
+                    "id": iid, "repo": repo, "difficulty": item.get("difficulty"),
+                    "status": "error", "error": f"test_patch_apply_failed: {ap_res['output'][:160]}",
+                    **row_telemetry(lr, elapsed_s=time.perf_counter() - t_item),
+                }
+            test_cmd = _build_swebench_test_cmd(repo, item["_f2p"], item["_p2p"], item["test_patch"])
+            test_res = _docker_exec_swebench(cid, test_cmd, timeout_s=_SWEBENCH_TEST_TIMEOUT_S)
+            status_map = _parse_swebench_test_output(repo, test_res.get("output") or "")
+            ok, reason, counts = _evaluate_swebench_verdict(item["_f2p"], item["_p2p"], status_map)
+            row: dict[str, Any] = {
+                "id": iid, "repo": repo, "difficulty": item.get("difficulty"),
+                "status": "pass" if ok else "wrong",
+                **counts,
+                **row_telemetry(lr, elapsed_s=time.perf_counter() - t_item),
+            }
+            if reason:
+                row["reason"] = reason
+            return row
+        except Exception as exc:
+            return {
+                "id": iid, "repo": repo, "difficulty": item.get("difficulty"),
+                "status": "error", "error": redact_secrets(str(exc))[:200],
+                **row_telemetry(lr, elapsed_s=time.perf_counter() - t_item),
+            }
+        finally:
+            if cid:
+                subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=20, check=False)
+
+    def _done(done: int, total: int, row: dict[str, Any]) -> None:
+        nonlocal passed, errors, leaks, in_tok_sum, out_tok_sum, reas_tok_sum
+        passed += int(row.get("status") == "pass")
+        errors += int(row.get("status") == "error")
+        leaks += int(row.get("leaks") or 0)
+        in_tok_sum += int(row.get("prompt_tokens") or 0)
+        out_tok_sum += int(row.get("completion_tokens") or 0)
+        reas_tok_sum += int(row.get("reasoning_tokens") or 0)
+        _emit(
+            on_progress, "swebench_verified_docker", done, total, passed, errors, leaks,
+            wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum,
+        )
+
+    rows = run_parallel(items, _work, concurrency=1, on_item_done=_done)
+    return summarize_rows("swebench_verified_docker", rows, time.perf_counter() - t0, meta=meta, expected_n=cap)
+
+
+def self_check_swebench_verified_docker() -> tuple[bool, bool]:
+    img = _swebench_image_for("astropy__astropy-12907")
+    patch = (
+        "diff --git a/tests/test_a.py b/tests/test_a.py\n"
+        "--- a/tests/test_a.py\n+++ b/tests/test_a.py\n"
+        "diff --git a/tests/test_new.py b/tests/test_new.py\n"
+        "new file mode 100644\n--- /dev/null\n+++ b/tests/test_new.py\n"
+    )
+    ex, ad = _extract_patch_paths(patch)
+    cmd_pt = _build_swebench_test_cmd("pytest-dev/pytest", ["testing/t.py::test_fix"], ["testing/t.py::test_keep"], patch)
+    cmd_dj = _build_swebench_test_cmd("django/django", ["test_a (auth_tests.test_v.MyTests)"], [], patch)
+    cmd_sy = _build_swebench_test_cmd("sympy/sympy", ["test_issue_1"], [], patch)
+
+    smap_pt = _parse_swebench_test_output("pytest-dev/pytest", "PASSED testing/t.py::test_fix\nPASSED testing/t.py::test_keep\n")
+    ok_pos, r_pos, _ = _evaluate_swebench_verdict(["testing/t.py::test_fix"], ["testing/t.py::test_keep"], smap_pt)
+    smap_dj = _parse_swebench_test_output("django/django", "test_a (auth_tests.test_v.MyTests) ... ok\n")
+    ok_dj, _, _ = _evaluate_swebench_verdict(["test_a (auth_tests.test_v.MyTests)"], [], smap_dj)
+    smap_sy = _parse_swebench_test_output("sympy/sympy", "test_issue_1 ok\n")
+    ok_sy, _, _ = _evaluate_swebench_verdict(["test_issue_1"], [], smap_sy)
+
+    pos = (
+        img == "swebench/sweb.eval.x86_64.astropy_1776_astropy-12907:latest"
+        and ex == ["tests/test_a.py"] and ad == ["tests/test_new.py"]
+        and cmd_pt.startswith("pytest -rA ") and "testing/t.py" in cmd_pt
+        and cmd_dj.startswith("./tests/runtests.py ") and "auth_tests.test_v" in cmd_dj
+        and "bin/test -C --verbose" in cmd_sy
+        and ok_pos and not r_pos and ok_dj and ok_sy
+    )
+    ok_f2p_fail, _, _ = _evaluate_swebench_verdict(["t1"], ["t2"], {"t1": "FAILED", "t2": "PASSED"})
+    ok_p2p_reg, _, _ = _evaluate_swebench_verdict(["t1"], ["t2"], {"t1": "PASSED", "t2": "FAILED"})
+    ok_missing, _, _ = _evaluate_swebench_verdict(["t1"], [], {})
+    neg = (not ok_f2p_fail) and (not ok_p2p_reg) and (not ok_missing)
+    return pos, neg
+
+
 RUNNERS: dict[str, Callable[..., dict[str, Any]]] = {
     "gdpval_docker": run_gdpval_docker,
     "aa_briefcase_lite": run_aa_briefcase_lite,
     "atlas_finance_docker": run_atlas_finance_docker,
+    "swebench_verified_docker": run_swebench_verified_docker,
 }
 
 SELF_CHECKS: dict[str, Callable[[], tuple[bool, bool]]] = {
     "docker_workspace_extractors": self_check_docker_extractors,
+    "swebench_verified_docker": self_check_swebench_verified_docker,
 }

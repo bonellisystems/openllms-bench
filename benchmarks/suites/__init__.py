@@ -62,7 +62,33 @@ GAMBIT_CATALOG: dict[str, dict[str, Any]] = {
         "id": "voxel_worlds_re", "name": "Voxel Worlds 3D Showcase (8)", "family": "Visual Coding & 3D",
         "provenance": "open_reconstructed", "modality": "text", "requires_judge": False, "requires_hf_token": False,
         "default_n": 8, "fast_n": 8, "aa_counterpart": "AA-3D v2 / Voxel Race 8W",
-        "description": "8 standalone Three.js WebGL voxel worlds with Node JS syntax check & click-to-load gallery.",
+        "description": "8 standalone Three.js WebGL voxel worlds verified in headless Chromium (zero errors, entropy, FPS, orbit/zoom) with hero/orbit/zoom gallery.",
+    },
+    "aa_3d_re": {
+        "id": "aa_3d_re", "name": "AA-3D Interactive Scenes RE (12)", "family": "Visual Coding & 3D",
+        "provenance": "open_reconstructed", "modality": "text", "requires_judge": False, "optional_judge": True, "requires_hf_token": False,
+        "default_n": 12, "fast_n": 8, "aa_counterpart": "AA-3D v2",
+        "description": "12 interactive Three.js 3D experiences (7-line AA-3D v2 brief format) verified in headless Chromium WebGL with optional VLM screenshot rubric judge.",
+    },
+    "screenspot_pro": {
+        "id": "screenspot_pro", "name": "ScreenSpot-Pro GUI Grounding (180)", "family": "Computer Use & GUI",
+        "provenance": "upstream_public", "modality": "vision", "requires_judge": False, "requires_hf_token": False,
+        "default_n": 180, "fast_n": 60, "aa_counterpart": "GUI Grounding / Computer Use",
+        "description": "Stratified likaixin/ScreenSpot-Pro professional desktop/CAD/IDE/Office screenshots with exact normalized [0..1000] bbox click grading.",
+    },
+    "browser_cua_re": {
+        "id": "browser_cua_re", "name": "Browser CUA Gym RE (60)", "family": "Computer Use & GUI",
+        "provenance": "open_reconstructed", "modality": "vision", "requires_judge": False, "requires_hf_token": False,
+        "requires_tools": True,
+        "default_n": 60, "fast_n": 24, "aa_counterpart": "Computer Use / OSWorld-style GUI",
+        "description": "60 screenshot-driven Playwright Chromium tasks across 6 GUI app families (tabs, scrollable table, Kanban drag-and-drop, calendar, invoice grid, occluded file manager).",
+    },
+    "swebench_verified_docker": {
+        "id": "swebench_verified_docker", "name": "SWE-bench Verified (Docker · 50)", "family": "Coding & Terminal",
+        "provenance": "docker_sandbox_public", "modality": "text", "requires_judge": False, "requires_hf_token": False,
+        "requires_docker": True, "requires_tools": True,
+        "default_n": 50, "fast_n": 10, "aa_counterpart": "FrontierCode-AA 2.0 / SWE-bench Verified",
+        "description": "Stratified princeton-nlp/SWE-bench_Verified real GitHub repo issues graded in offline official swebench Docker containers (FAIL_TO_PASS & PASS_TO_PASS).",
     },
     # --- Upstream Public AA Docker Workspace Suites ---
     "gdpval_docker": {
@@ -131,9 +157,9 @@ def list_stages() -> list[dict[str, Any]]:
 def get_stage_runner(stage_id: str):
     if stage_id not in GAMBIT_CATALOG:
         raise KeyError(f"Unknown Full Gambit stage: {stage_id!r}")
-    from . import docker_sandbox, open_re, upstream_public, visual_coding
+    from . import computer_use, docker_sandbox, open_re, upstream_public, visual_coding
 
-    for mod in (upstream_public, visual_coding, docker_sandbox, open_re):
+    for mod in (upstream_public, visual_coding, computer_use, docker_sandbox, open_re):
         runners = getattr(mod, "RUNNERS", {})
         if stage_id in runners:
             return runners[stage_id]
@@ -141,9 +167,9 @@ def get_stage_runner(stage_id: str):
 
 
 def get_self_checks() -> dict[str, Any]:
-    from . import docker_sandbox, open_re, upstream_public, visual_coding
+    from . import computer_use, docker_sandbox, open_re, upstream_public, visual_coding
 
     checks: dict[str, Any] = {}
-    for mod in (upstream_public, visual_coding, docker_sandbox, open_re):
+    for mod in (upstream_public, visual_coding, computer_use, docker_sandbox, open_re):
         checks.update(getattr(mod, "SELF_CHECKS", {}))
     return checks

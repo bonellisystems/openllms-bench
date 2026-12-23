@@ -989,17 +989,43 @@ function renderVisualGallery() {
         <div class="rig-meta" style="margin-top:6px;">${esc(it.title)} · ${esc(tokStr)}</div>
       </div>`;
     }
+    if (it.kind === 'screenshot') {
+      return `<div class="panel" style="margin-top:0;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
+          <b style="font-size:12px;">${esc(it.title)}</b>
+          <span style="display:flex; gap:4px;"><span class="pill cyan">${esc(it.stage)}</span><span class="pill ${stCls}">${esc(it.status)}</span></span>
+        </div>
+        <img src="${esc(it.preview_url || it.url)}" alt="${esc(it.title)}" style="width:100%; height:240px; object-fit:contain; background:#050810; border-radius:8px; border:1px solid var(--border);">
+        <div class="rig-meta" style="margin-top:6px;">${esc(it.id)} · ${esc(tokStr)}</div>
+      </div>`;
+    }
+    const fpsStr = (typeof it.render_fps === 'number') ? `${it.render_fps.toFixed(0)} FPS` : '';
+    const orbStr = (typeof it.orbit_diff === 'number') ? `orbit Δ${it.orbit_diff.toFixed(1)}` : '';
+    const qStr = (typeof it.visual_quality_pct === 'number') ? `judge ${it.visual_quality_pct.toFixed(0)}%` : '';
+    const metricsLine = [it.id, tokStr, fpsStr, orbStr, qStr].filter(Boolean).join(' · ');
+    const angleBtns = [
+      it.preview_url ? `<button type="button" class="btn-xs primary" data-action="switch-angle" data-src="${esc(it.preview_url)}">Hero</button>` : '',
+      it.orbit_url ? `<button type="button" class="btn-xs" data-action="switch-angle" data-src="${esc(it.orbit_url)}">Orbit</button>` : '',
+      it.zoom_url ? `<button type="button" class="btn-xs" data-action="switch-angle" data-src="${esc(it.zoom_url)}">Zoom</button>` : '',
+    ].filter(Boolean).join(' ');
+    const slotInner = it.preview_url
+      ? `<div class="vis-3d-slot" style="position:relative; width:100%; height:260px; border:1px solid var(--border); border-radius:8px; background:#050810; overflow:hidden;">
+          <img class="vis-3d-preview" src="${esc(it.preview_url)}" alt="${esc(it.title)}" style="width:100%; height:100%; object-fit:cover;">
+          <div style="position:absolute; left:8px; bottom:8px; display:flex; gap:4px;">${angleBtns}</div>
+          <button type="button" class="primary btn-xs" style="position:absolute; right:8px; bottom:8px;" data-action="load-3d" data-url="${esc(it.url)}" data-title="${esc(it.title)}">Load 3D</button>
+        </div>`
+      : `<div class="vis-3d-slot" style="width:100%; height:260px; border:1px solid var(--border); border-radius:8px; background:#050810; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:12px; text-align:center;">
+          <div class="muted" style="font-size:11px;">Interactive WebGL scene paused to save GPU/WebGL contexts.</div>
+          <button type="button" class="primary btn-xs" data-action="load-3d" data-url="${esc(it.url)}" data-title="${esc(it.title)}">Load Interactive 3D</button>
+        </div>`;
     return `<div class="panel" style="margin-top:0;">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
         <b style="font-size:12px;">${esc(it.title)}</b>
         <span style="display:flex; gap:4px;"><span class="pill cyan">${esc(it.stage)}</span><span class="pill ${stCls}">${esc(it.status)}</span></span>
       </div>
-      <div class="vis-3d-slot" style="width:100%; height:260px; border:1px solid var(--border); border-radius:8px; background:#050810; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:12px; text-align:center;">
-        <div class="muted" style="font-size:11px;">Interactive WebGL scene paused to save GPU/WebGL contexts.</div>
-        <button type="button" class="primary btn-xs" data-action="load-3d" data-url="${esc(it.url)}" data-title="${esc(it.title)}">Load Interactive 3D</button>
-      </div>
+      ${slotInner}
       <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
-        <span class="rig-meta">${esc(it.id)} · ${esc(tokStr)}</span>
+        <span class="rig-meta">${esc(metricsLine)}</span>
         <button type="button" class="btn-xs primary" data-action="open-visual" data-url="${esc(it.url)}" data-title="${esc(it.title)}">Open Full-Screen</button>
       </div>
     </div>`;
@@ -1594,6 +1620,14 @@ document.addEventListener('click', ev => {
   else if (act === 'clear-env') clearEnvVar(el.dataset.envName);
   else if (act === 'open-visual') openVisualModal(el.dataset.url, el.dataset.title);
   else if (act === 'load-3d') loadVisual3D(el.closest('.vis-3d-slot'), el.dataset.url, el.dataset.title);
+  else if (act === 'switch-angle') {
+    const slot = el.closest('.vis-3d-slot');
+    const img = slot ? slot.querySelector('.vis-3d-preview') : null;
+    if (img && el.dataset.src) {
+      img.src = el.dataset.src;
+      slot.querySelectorAll('[data-action="switch-angle"]').forEach(b => b.classList.toggle('primary', b === el));
+    }
+  }
 });
 
 function scheduleRunsReload() {

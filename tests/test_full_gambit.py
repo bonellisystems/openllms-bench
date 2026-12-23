@@ -46,8 +46,10 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         self.assertEqual(
             sorted(checks.keys()),
             [
+                "aa_3d_re",
                 "analyst_agent_re",
                 "automation_bench_re",
+                "browser_cua_re",
                 "calendar_bench_re",
                 "code2video_re",
                 "docker_workspace_extractors",
@@ -56,6 +58,8 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 "math_grader",
                 "mcq_json_vision_parsers",
                 "mlcr_aa_assembly",
+                "screenspot_pro",
+                "swebench_verified_docker",
                 "voxel_worlds_re",
             ],
         )
@@ -127,9 +131,9 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         self.assertNotIn("Visual Coding & 3D", sc["summary"]["family_scores"])
         self.assertEqual(sc["summary"]["family_scores_reconstructed"]["Visual Coding & 3D"], 75.0)
 
-    def test_dashboard_exposes_42_atomic_zero_overlap_stages_with_docker_and_open_re(self) -> None:
-        self.assertEqual(len(GAMBIT_CATALOG), 18)
-        self.assertEqual(len(STAGES), 42)
+    def test_dashboard_exposes_46_atomic_zero_overlap_stages_with_docker_and_open_re(self) -> None:
+        self.assertEqual(len(GAMBIT_CATALOG), 22)
+        self.assertEqual(len(STAGES), 46)
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             with DashboardServerHandle(
@@ -141,20 +145,20 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 data = client.get("/api/presets").json()
                 stages = data["stages"]
                 presets = data["presets"]
-                self.assertEqual(len(stages), 42)
+                self.assertEqual(len(stages), 46)
                 for sid in GAMBIT_CATALOG:
                     self.assertIn(sid, stages)
                 for removed in ("iq_v2", "iq_fast", "iq_headroom", "benchcad_all", "scicode", "enterprise_ops_local"):
                     self.assertNotIn(removed, stages)
-                for pkey in ("full_gambit_all", "full_gambit_with_docker", "docker_agentic_aa", "full_gambit_text", "visual_coding"):
+                for pkey in ("full_gambit_all", "full_gambit_with_docker", "docker_agentic_aa", "full_gambit_text", "visual_coding", "computer_use_and_3d"):
                     self.assertIn(pkey, presets)
-                # Zero-Docker preset must stay strictly free of Docker stages; docker_agentic_aa holds all 7.
+                # Zero-Docker preset must stay strictly free of Docker stages; docker_agentic_aa holds all 8.
                 for sid in presets["full_gambit_all"]["stages"]:
                     self.assertFalse(stages[sid].get("requires_docker"), f"Unexpected Docker stage {sid} in full_gambit_all")
                 docker_ids = {sid for sid, st in stages.items() if st.get("requires_docker")}
                 self.assertEqual(
                     docker_ids,
-                    {"mac_terminal", "mac_science", "mac_enterprise", "mac_codeedit", "gdpval_docker", "aa_briefcase_lite", "atlas_finance_docker"},
+                    {"mac_terminal", "mac_science", "mac_enterprise", "mac_codeedit", "gdpval_docker", "aa_briefcase_lite", "atlas_finance_docker", "swebench_verified_docker"},
                 )
                 self.assertEqual(set(presets["docker_agentic_aa"]["stages"]), docker_ids)
                 # /api/env must expose HF_TOKEN, and /api/docker/status must return a boolean.
@@ -207,7 +211,7 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         fake_client.chat.return_value = {"content": fenced_voxel, "completion_tokens": 500, "leaks": 0}
         with tempfile.TemporaryDirectory() as td:
             vis = Path(td) / "visuals"
-            res = run_voxel_worlds_re(fake_client, fast=True, concurrency=4, visuals_dir=vis)
+            res = run_voxel_worlds_re(fake_client, fast=True, concurrency=4, visuals_dir=vis, render_verify=False)
             self.assertEqual(res["summary"]["passed"], 8)
             self.assertEqual([r["id"] for r in res["rows"]], [t["id"] for t in VOXEL_WORLD_TASKS[:8]])
             for r in res["rows"]:

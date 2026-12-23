@@ -117,7 +117,7 @@ _LEGACY_STAGE_EXPANSION: dict[str, list[str]] = {
     "benchcad_all": ["benchcad"],
 }
 
-# Strictly 42 atomic, zero-overlap stages (30 zero-Docker + 4 mac_bench Docker + 3 AA Docker + 5 Open-RE).
+# Strictly 46 atomic, zero-overlap stages (32 zero-Docker + 4 mac_bench Docker + 4 AA/SWE Docker + 6 Open-RE).
 _DOCKER_MAC_STAGES: dict[str, dict[str, Any]] = {
     "mac_terminal": {
         "label": "Terminal-Bench (Docker · 3)", "script": "mac_bench.py", "category": "intel",
@@ -208,14 +208,19 @@ PRESETS: dict[str, dict[str, Any]] = {
         "stages": [*_ALL_IQ_KEYS, "quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_ZERO_DOCKER_ALL, "c1_5w", "concurrency_slo", "tool_audit"],
     },
     "full_gambit_with_docker": {
-        "label": "Full Gambit · WITH Docker Containers (40 ungated)",
-        "description": "Everything in Zero-Docker plus all 7 isolated Docker container benchmarks (Terminal-Bench, Science, EnterpriseOps-Gym, CodeEdit, GDPval, AA-Briefcase-Lite, ATLAS-Finance)",
+        "label": "Full Gambit · WITH Docker Containers (44 ungated)",
+        "description": "Everything in Zero-Docker plus all 8 isolated Docker container benchmarks (Terminal-Bench, Science, EnterpriseOps-Gym, CodeEdit, GDPval, AA-Briefcase-Lite, ATLAS-Finance, SWE-bench Verified)",
         "stages": [*_ALL_IQ_KEYS, "quant_screen", "quant_holdout", "ifbench_all", "omniscience_all", "benchcad", "svg_visual", *_ALL_GAMBIT_ZERO_DOCKER_ALL, *_ALL_DOCKER_STAGES, "c1_5w", "concurrency_slo", "tool_audit"],
     },
     "docker_agentic_aa": {
-        "label": "Docker · Agentic & Sandbox AA Suite (7)",
-        "description": "All 7 Docker container suites: Terminal-Bench, Terminal-Bench-Science, EnterpriseOps-Gym, CodeEdit, GDPval, AA-Briefcase-Lite, ATLAS-Finance",
+        "label": "Docker · Agentic, Coding & Sandbox Suite (8)",
+        "description": "All 8 Docker container suites: Terminal-Bench, Terminal-Bench-Science, EnterpriseOps-Gym, CodeEdit, GDPval, AA-Briefcase-Lite, ATLAS-Finance, SWE-bench Verified",
         "stages": list(_ALL_DOCKER_STAGES),
+    },
+    "computer_use_and_3d": {
+        "label": "Computer Use & 3D Showcase (7)",
+        "description": "ScreenSpot-Pro (180) + Browser CUA Gym (60) + Voxel Worlds 3D (8) + AA-3D Interactive Scenes (12) + BenchCAD QA (24) + Pelican SVG (8) + Code2Video (12)",
+        "stages": ["screenspot_pro", "browser_cua_re", "voxel_worlds_re", "aa_3d_re", "benchcad", "svg_visual", "code2video_re"],
     },
     "full_gambit_text": {
         "label": "Full Gambit · Text Only (Cloud & Local, Zero-Docker)",
@@ -249,9 +254,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "stages": ["quant_screen", "quant_holdout", "ifbench_all"],
     },
     "visual_coding": {
-        "label": "Visual Coding Showcase (Pelican + Voxel + Code2Video)",
-        "description": "Pelican & SVG Visual Coding (8) + Voxel Worlds 3D Showcase (8) + Code2Video RE (12)",
-        "stages": ["svg_visual", "voxel_worlds_re", "code2video_re"],
+        "label": "Visual Coding Showcase (Pelican + Voxel + AA-3D + Code2Video)",
+        "description": "Pelican & SVG Visual Coding (8) + Voxel Worlds 3D Showcase (8) + AA-3D Interactive Scenes RE (12) + Code2Video RE (12)",
+        "stages": ["svg_visual", "voxel_worlds_re", "aa_3d_re", "code2video_re"],
     },
     "speed_wave": {
         "label": "Speed, SLO & Tool Audit (Local Only)",
@@ -587,6 +592,8 @@ def build_stage_command(
             gambit_c = 1
         elif GAMBIT_CATALOG[stage]["modality"] == "vision" and provider in ("local", "openai-compat"):
             gambit_c = 1
+        elif stage == "browser_cua_re":
+            gambit_c = min(max(1, concurrency), 2)
         else:
             gambit_c = min(max(1, concurrency), 16)
         has_temp = temperature is not None and temperature != ""
