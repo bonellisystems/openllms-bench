@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" width="1280" height="560" role="img" aria-label="openllms-bench architecture and provenance firewall">
+  <defs>
+    <linearGradient id="abg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070d1a"/>
+      <stop offset="100%" stop-color="#0c172a"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrA" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+
+  <rect x="4" y="4" width="1272" height="552" rx="18" fill="url(#abg)" stroke="#1e293b" stroke-width="2"/>
+
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+    <!-- Header -->
+    <text x="36" y="40" font-size="22" font-weight="800" fill="#f8fafc">Architecture &amp; Strict Provenance Firewall</text>
+    <text x="36" y="62" font-size="13" fill="#94a3b8">Every model, quant, cloud API, or headless CLI flows through one uniform orchestrator — and clean-room suites never pollute upstream composites.</text>
+
+    <!-- Column headers -->
+    <text x="36" y="96" font-size="11" font-weight="700" fill="#7dd3fc" letter-spacing="1">1. MODEL TARGETS</text>
+    <text x="306" y="96" font-size="11" font-weight="700" fill="#7dd3fc" letter-spacing="1">2. ORCHESTRATOR &amp; ROUTER</text>
+    <text x="582" y="96" font-size="11" font-weight="700" fill="#7dd3fc" letter-spacing="1">3. 46 ATOMIC STAGES (4 LANES)</text>
+    <text x="942" y="96" font-size="11" font-weight="700" fill="#7dd3fc" letter-spacing="1">4. FIREWALL &amp; ARTIFACTS</text>
+
+    <!-- Column 1: Targets -->
+    <g transform="translate(36, 114)">
+      <rect x="0" y="0" width="224" height="84" rx="10" fill="#0f1f36" stroke="#334155" stroke-width="1.3"/>
+      <text x="14" y="26" font-size="13.5" font-weight="700" fill="#f8fafc">Local HTTP /v1 &amp; Clusters</text>
+      <text x="14" y="47" font-size="11.5" fill="#94a3b8">MLX · vLLM · SGLang · llama.cpp</text>
+      <text x="14" y="65" font-size="11.5" fill="#38bdf8">Single nodes or multi-node TP rings</text>
+
+      <rect x="0" y="102" width="224" height="84" rx="10" fill="#0f1f36" stroke="#334155" stroke-width="1.3"/>
+      <text x="14" y="128" font-size="13.5" font-weight="700" fill="#f8fafc">Cloud Native APIs</text>
+      <text x="14" y="149" font-size="11.5" fill="#94a3b8">Anthropic · OpenAI · Gemini</text>
+      <text x="14" y="167" font-size="11.5" fill="#94a3b8">xAI · OpenRouter · Custom /v1</text>
+
+      <rect x="0" y="204" width="224" height="78" rx="10" fill="#0f1f36" stroke="#334155" stroke-width="1.3"/>
+      <text x="14" y="230" font-size="13.5" font-weight="700" fill="#f8fafc">OAuth &amp; ADC Targets</text>
+      <text x="14" y="251" font-size="11.5" fill="#94a3b8">Google Vertex AI (oauth_adc)</text>
+      <text x="14" y="268" font-size="11.5" fill="#94a3b8">Bearer token helpers (no key logs)</text>
+
+      <rect x="0" y="300" width="224" height="90" rx="10" fill="#0f1f36" stroke="#334155" stroke-width="1.3"/>
+      <text x="14" y="326" font-size="13.5" font-weight="700" fill="#f8fafc">Official Headless CLIs</text>
+      <text x="14" y="347" font-size="11.5" fill="#94a3b8">claude · gemini · codex · custom</text>
+      <text x="14" y="366" font-size="11.5" fill="#fbbf24">Stdin-only · loopback bridge</text>
+      <text x="14" y="381" font-size="10.5" fill="#64748b">(text/no-tool stages enforced)</text>
+    </g>
+
+    <!-- Arrows Col1 -> Col2 -->
+    <line x1="260" y1="156" x2="302" y2="220" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+    <line x1="260" y1="258" x2="302" y2="268" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+    <line x1="260" y1="357" x2="302" y2="335" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+    <line x1="260" y1="459" x2="302" y2="395" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+
+    <!-- Column 2: Orchestrator -->
+    <g transform="translate(306, 134)">
+      <rect x="0" y="0" width="230" height="340" rx="12" fill="#0f233b" stroke="#38bdf8" stroke-opacity="0.7" stroke-width="1.6"/>
+      <text x="16" y="30" font-size="14.5" font-weight="800" fill="#f8fafc">Multi-Rig Dashboard</text>
+      <text x="16" y="48" font-size="11.5" fill="#7dd3fc">dashboard/server.py + orchestrator.py</text>
+      <line x1="16" y1="62" x2="214" y2="62" stroke="#1e3a5f" stroke-width="1"/>
+
+      <text x="16" y="88" font-size="12" font-weight="700" fill="#e2e8f0">• SQLite WAL + SSE Live UI</text>
+      <text x="26" y="106" font-size="11" fill="#94a3b8">Progress, tokens, wall s, logs</text>
+
+      <text x="16" y="136" font-size="12" font-weight="700" fill="#e2e8f0">• Recursive Cluster Locks</text>
+      <text x="26" y="154" font-size="11" fill="#94a3b8">No double-booking member nodes</text>
+
+      <text x="16" y="184" font-size="12" font-weight="700" fill="#e2e8f0">• Loopback CLI/API Bridge</text>
+      <text x="26" y="202" font-size="11" fill="#94a3b8">127.0.0.1 bearer-auth + scrubbing</text>
+
+      <text x="16" y="232" font-size="12" font-weight="700" fill="#e2e8f0">• Self-Judge Guard</text>
+      <text x="26" y="250" font-size="11" fill="#94a3b8">Blocks model == judge_model</text>
+
+      <text x="16" y="280" font-size="12" font-weight="700" fill="#e2e8f0">• Secret Redaction</text>
+      <text x="26" y="298" font-size="11" fill="#94a3b8">Scrubs env vars &amp; URL userinfo</text>
+      <text x="16" y="324" font-size="10.5" font-weight="600" fill="#34d399">100% Zero-SSH · 12 Launch Presets</text>
+    </g>
+
+    <!-- Arrows Col2 -> Col3 -->
+    <line x1="536" y1="215" x2="578" y2="165" stroke="#34d399" stroke-width="1.8" marker-end="url(#arrG)"/>
+    <line x1="536" y1="275" x2="578" y2="262" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+    <line x1="536" y1="335" x2="578" y2="362" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arrA)"/>
+    <line x1="536" y1="395" x2="578" y2="458" stroke="#64748b" stroke-width="1.6" marker-end="url(#arr)"/>
+
+    <!-- Column 3: 4 Provenance Lanes -->
+    <g transform="translate(582, 114)">
+      <!-- Lane A -->
+      <rect x="0" y="0" width="310" height="88" rx="10" fill="#0b2421" stroke="#34d399" stroke-opacity="0.75" stroke-width="1.4"/>
+      <text x="14" y="23" font-size="13" font-weight="800" fill="#6ee7b7">UPSTREAM PUBLIC · ZERO-DOCKER (24 + 1)</text>
+      <text x="14" y="42" font-size="11" fill="#e2e8f0">IQ v2 (10 pillars · 1,638) · IFBench · Omniscience</text>
+      <text x="14" y="58" font-size="11" fill="#cbd5e1">Holdout/Screen · MATH-500 · HLE-D · AA-LCR</text>
+      <text x="14" y="74" font-size="11" fill="#cbd5e1">MMMU-Pro · VIALS · ScreenSpot-Pro · LiveCode</text>
+
+      <!-- Lane B -->
+      <rect x="0" y="102" width="310" height="88" rx="10" fill="#0f203d" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="1.4"/>
+      <text x="14" y="125" font-size="13" font-weight="800" fill="#7dd3fc">DOCKER SANDBOXES · OFFLINE (8)</text>
+      <text x="14" y="144" font-size="11" fill="#e2e8f0">SWE-bench Verified (50) · Terminal-Bench (3+5)</text>
+      <text x="14" y="160" font-size="11" fill="#cbd5e1">EnterpriseOps-Gym (12) · BenchCAD Edit IoU (10)</text>
+      <text x="14" y="176" font-size="11" fill="#cbd5e1">GDPval (60) · Briefcase-Lite (4) · ATLAS (25)</text>
+
+      <!-- Lane C -->
+      <rect x="0" y="204" width="310" height="88" rx="10" fill="#271e0c" stroke="#fbbf24" stroke-opacity="0.75" stroke-width="1.4"/>
+      <text x="14" y="227" font-size="13" font-weight="800" fill="#fcd34d">OPEN-RE &amp; CHROMIUM GYMS (9)</text>
+      <text x="14" y="246" font-size="11" fill="#e2e8f0">Browser CUA Gym (60) · AA-3D (12) · Voxel (8)</text>
+      <text x="14" y="262" font-size="11" fill="#cbd5e1">AnalystAgent (60) · AutomationBench (60)</text>
+      <text x="14" y="278" font-size="11" fill="#cbd5e1">Calendar (60) · Code2Video (12) · SVG · Trait (60)</text>
+
+      <!-- Lane D -->
+      <rect x="0" y="306" width="310" height="84" rx="10" fill="#0d2230" stroke="#22d3ee" stroke-opacity="0.75" stroke-width="1.4"/>
+      <text x="14" y="329" font-size="13" font-weight="800" fill="#67e8f9">SERVING, SLO &amp; CONFORMANCE (4)</text>
+      <text x="14" y="348" font-size="11" fill="#e2e8f0">Solo c=1 5-Workloads · Goodput SLO Ladder</text>
+      <text x="14" y="364" font-size="11" fill="#cbd5e1">4K→1M Prefill + RULER · Tool Audit (OFF/ON)</text>
+      <text x="14" y="380" font-size="10.5" fill="#94a3b8">+ Apple Silicon Thermal Telemetry (optional)</text>
+    </g>
+
+    <!-- Arrows Col3 -> Col4 -->
+    <line x1="892" y1="158" x2="938" y2="165" stroke="#34d399" stroke-width="1.8" marker-end="url(#arrG)"/>
+    <line x1="892" y1="258" x2="938" y2="195" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr)"/>
+    <line x1="892" y1="362" x2="938" y2="335" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arrA)"/>
+    <line x1="892" y1="462" x2="938" y2="445" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#arr)"/>
+
+    <!-- Column 4: Firewall & Outputs -->
+    <g transform="translate(942, 114)">
+      <!-- Upstream composite box -->
+      <rect x="0" y="0" width="302" height="148" rx="10" fill="#0b2421" stroke="#34d399" stroke-width="1.5"/>
+      <text x="14" y="24" font-size="12.5" font-weight="800" fill="#6ee7b7">UPSTREAM COMPOSITES</text>
+      <text x="14" y="47" font-size="11.5" fill="#f8fafc">• Continuity IQ v2 (10P · 1,638 items)</text>
+      <text x="14" y="67" font-size="11.5" fill="#f8fafc">• Headroom v3 Det. (5P · 0 judge)</text>
+      <text x="14" y="87" font-size="11.5" fill="#f8fafc">• Headroom v3 Full (6P + Omniscience)</text>
+      <text x="14" y="107" font-size="11.5" fill="#f8fafc">• Gambit Upstream Avg (25 + 8)</text>
+      <text x="14" y="131" font-size="10.5" fill="#6ee7b7">Exact McNemar p &amp; Bonett-Price 95% CI</text>
+
+      <!-- Firewall dashed separator -->
+      <line x1="0" y1="168" x2="302" y2="168" stroke="#f87171" stroke-width="2" stroke-dasharray="6,5"/>
+      <rect x="78" y="157" width="146" height="22" rx="11" fill="#450a0a" stroke="#f87171" stroke-width="1"/>
+      <text x="151" y="172" text-anchor="middle" font-size="10" font-weight="800" fill="#fecaca" letter-spacing="0.6">PROVENANCE FIREWALL</text>
+
+      <!-- Open-RE box -->
+      <rect x="0" y="190" width="302" height="90" rx="10" fill="#271e0c" stroke="#fbbf24" stroke-width="1.4"/>
+      <text x="14" y="213" font-size="12.5" font-weight="800" fill="#fcd34d">SEPARATE OPEN-RE &amp; TRAITS</text>
+      <text x="14" y="235" font-size="11.5" fill="#f8fafc">• Open-RE Avg (CUA, 3D, Voxel, SaaS…)</text>
+      <text x="14" y="255" font-size="11.5" fill="#94a3b8">• PersonalityBench = Diagnostic Trait</text>
+      <text x="14" y="271" font-size="10.5" fill="#fcd34d">Never blended into IQ v2 / Headroom v3</text>
+
+      <!-- Outputs box -->
+      <rect x="0" y="298" width="302" height="92" rx="10" fill="#0f1f36" stroke="#a78bfa" stroke-width="1.4"/>
+      <text x="14" y="321" font-size="12.5" font-weight="800" fill="#c4b5fd">VERIFIED RECEIPTS &amp; CARDS</text>
+      <text x="14" y="343" font-size="11.5" fill="#e2e8f0">• openllms-frontier-scorecard/3.1</text>
+      <text x="14" y="362" font-size="11.5" fill="#e2e8f0">• Retina Card v3.1 (2400×1200 PNG)</text>
+      <text x="14" y="380" font-size="11.5" fill="#e2e8f0">• Visual 3D/CUA Gallery + OpSec MD</text>
+    </g>
+
+    <!-- Bottom footer -->
+    <text x="36" y="528" font-size="11.5" fill="#64748b">Verification:  15/15 Oracle + Negative-Control Self-Checks (full_gambit.py --check)  ·  282 Automated Unit Tests  ·  Strict 0-Hit OpSec Pre-Publish Policy</text>
+    <text x="1244" y="528" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">openllms-bench</text>
+  </g>
+</svg>
