@@ -308,6 +308,73 @@
   }
   .mx-col-title { display: block; line-height: 1.25; }
   .mx-col-meta { display: block; font-size: 10px; font-weight: 400; color: var(--muted); font-family: var(--mono); margin-top: 3px; }
+  .mx-picker-bar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    background: #090f1e; border: 1px solid var(--border); border-radius: 9px;
+    padding: 8px 10px;
+  }
+  .mx-picker-bar select {
+    width: auto; min-width: 112px; max-width: 245px; padding: 5px 8px;
+    font-size: 12px; font-weight: 600; background: #0c1428;
+  }
+  .mx-picker-bar #mxPickFamily { min-width: 142px; color: #e0f2fe; }
+  .mx-picker-bar #mxPickVersion { min-width: 104px; }
+  .mx-picker-bar #mxPickEffort { min-width: 156px; }
+  .mx-slash {
+    color: #51648a; font-family: var(--mono); font-weight: 700; font-size: 14px;
+    padding: 0 2px; user-select: none;
+  }
+  .mx-pick-hint { font-size: 11px; color: var(--muted); margin-left: auto; }
+  .mx-active-strip { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 28px; }
+  .mx-active-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 4px 3px 10px; border-radius: 999px;
+    border: 1px solid rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.12);
+    color: #e0f2fe; font-size: 11px; font-weight: 600;
+  }
+  .mx-active-pill.is-focus {
+    padding-right: 10px; background: rgba(16, 185, 129, 0.18);
+    border-color: #10b981; color: #a7f3d0; box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.3);
+  }
+  .mx-active-pill.is-aa {
+    background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); color: #fde68a;
+  }
+  .mx-pill-lbl {
+    background: none; border: none; color: inherit; font: inherit; padding: 0;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .mx-pill-lbl:hover { text-decoration: underline; }
+  .mx-active-pill.is-aa .mx-pill-lbl { cursor: default; text-decoration: none; }
+  .mx-pill-x {
+    width: 18px; height: 18px; padding: 0; border-radius: 999px;
+    border: none; background: transparent; color: var(--muted);
+    font-size: 13px; line-height: 1; display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer;
+  }
+  .mx-pill-x:hover { background: rgba(244, 63, 94, 0.25); color: #fecdd3; }
+  .mx-popover {
+    background: #090f1e; border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+    max-height: 360px; overflow: auto;
+  }
+  .mx-browse-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .mx-browse-head input { flex: 1 1 240px; max-width: 420px; padding: 6px 10px; background: #0c1428; }
+  .mx-browse-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px; }
+  .mx-browse-fam { background: #0d1528; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+  .mx-browse-fam-title {
+    font-size: 10px; font-weight: 700; color: #7dd3fc; text-transform: uppercase;
+    letter-spacing: 0.7px; margin-bottom: 6px; border-bottom: 1px solid rgba(32,45,77,0.7); padding-bottom: 4px;
+  }
+  .mx-browse-ver { margin-bottom: 5px; }
+  .mx-browse-ver:last-child { margin-bottom: 0; }
+  .mx-browse-ver-title { font-size: 11px; font-weight: 700; color: #cbd5e1; font-family: var(--mono); margin-bottom: 2px; }
+  .mx-browse-item {
+    display: flex; align-items: center; gap: 6px; padding: 3px 5px; border-radius: 5px;
+    font-size: 11px; color: var(--text); cursor: pointer; text-transform: none; letter-spacing: 0; margin: 0;
+  }
+  .mx-browse-item:hover { background: rgba(56, 189, 248, 0.08); }
+  .mx-browse-item input { width: auto; margin: 0; }
+  .mx-browse-meta { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--muted); white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -401,8 +468,8 @@
           <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
             <button type="button" class="btn-xs primary" data-action="mx-preset" data-preset="latest">Latest per Model</button>
             <button type="button" class="btn-xs" data-action="mx-preset" data-preset="1v1">1v1 vs Top Rival</button>
-            <button type="button" class="btn-xs" data-action="mx-preset" data-preset="all">Select All</button>
             <button type="button" class="btn-xs" data-action="mx-preset" data-preset="clear">Clear Opponents</button>
+            <button type="button" id="mxBrowseBtn" class="btn-xs" data-action="mx-toggle-browse">Browse All</button>
           </div>
         </div>
         <div class="mx-toggles">
@@ -410,10 +477,32 @@
           <label class="check-item"><input type="checkbox" id="mxShowDelta" onchange="onMxToggleOpt('mxShowDelta', this.checked)"> Show Δ vs Focus</label>
           <label class="check-item"><input type="checkbox" id="mxHideEmpty" checked onchange="onMxToggleOpt('mxHideEmpty', this.checked)"> Hide empty rows</label>
           <label class="check-item"><input type="checkbox" id="mxIncludePartial" checked onchange="onMxToggleOpt('mxIncludePartial', this.checked)"> Include live / partial runs</label>
+          <label class="check-item"><input type="checkbox" id="mxHideMicro" checked onchange="onMxToggleOpt('mxHideMicro', this.checked)"> Hide micro runs (&lt;5p)</label>
         </div>
         <div>
-          <label style="margin-bottom:5px;">Compare Against <span class="muted" style="text-transform:none; letter-spacing:0;">(click chips to toggle columns · click any column header to make it Focus)</span></label>
-          <div id="mxChipsBar" class="mx-chips"></div>
+          <label style="margin-bottom:5px;">Compare Against <span class="muted" style="text-transform:none; letter-spacing:0;">(Model / Version / Effort picker · click active pill or column header to set Focus)</span></label>
+          <div class="mx-picker-bar">
+            <select id="mxPickFamily" aria-label="Model Family" onchange="onMxPickFamily(this.value)"></select>
+            <span class="mx-slash">/</span>
+            <select id="mxPickVersion" aria-label="Model Version" onchange="onMxPickVersion(this.value)"></select>
+            <span class="mx-slash">/</span>
+            <select id="mxPickEffort" aria-label="Effort or Run" onchange="onMxPickEffort(this.value)"></select>
+            <button type="button" id="mxAddPickedBtn" class="btn-xs primary" data-action="mx-add-picked">+ Compare</button>
+            <button type="button" id="mxTargetPickedBtn" class="btn-xs" data-action="mx-target-picked">Set Target</button>
+            <span id="mxPickHint" class="mx-pick-hint"></span>
+          </div>
+        </div>
+        <div>
+          <label style="margin-bottom:5px;">Active Columns <span id="mxActiveCount" class="muted" style="text-transform:none; letter-spacing:0;"></span></label>
+          <div id="mxActiveStrip" class="mx-active-strip"></div>
+        </div>
+        <div id="mxBrowseDrawer" class="mx-popover hidden">
+          <div class="mx-browse-head">
+            <input type="text" id="mxBrowseSearch" placeholder="Search model, version, effort..." oninput="onMxBrowseSearch(this.value)">
+            <span id="mxBrowseCount" class="pill cyan">0 shown</span>
+            <button type="button" class="btn-xs" data-action="mx-toggle-browse" style="margin-left:auto;">Close</button>
+          </div>
+          <div id="mxBrowseBody" class="mx-browse-groups"></div>
         </div>
       </div>
 
@@ -678,7 +767,7 @@
 </div>
 
 <script>
-let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, docker: { available: false, detail: '' }, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', leaderView: 'matrix', mxFocusId: '', mxSelectedIds: [], mxInitialized: false, mxIncludePartial: true, mxHighlightWins: true, mxShowDelta: false, mxHideEmpty: true, mxSort: 'focus_first', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all', sseReloadTimer: null, reqSeq: { export: 0, leaderboard: 0, compare: 0, testRig: 0, docker: 0, env: 0 } };
+let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, docker: { available: false, detail: '' }, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', leaderView: 'matrix', mxFocusId: '', mxSelectedIds: [], mxInitialized: false, mxIncludePartial: true, mxHighlightWins: true, mxShowDelta: false, mxHideEmpty: true, mxHideMicro: true, mxSort: 'focus_first', mxPickFamily: '', mxPickVersion: '', mxPickRunId: '', mxBrowseOpen: false, mxBrowseQuery: '', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all', sseReloadTimer: null, reqSeq: { export: 0, leaderboard: 0, compare: 0, testRig: 0, docker: 0, env: 0 } };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1075,6 +1164,64 @@ function _mxDisplayEffort(eff) {
   if (!s || s === 'default') return '';
   return s === 'medium' ? 'med' : s;
 }
+function _mxCapWord(w) {
+  const s = String(w || '');
+  return s ? s.charAt(0).toUpperCase() + s.slice(1).toLowerCase() : '';
+}
+function parseModelTaxonomy(entry) {
+  if (entry.is_aa_ref) {
+    return {
+      family: 'AA Reference',
+      version: '2026-12-19',
+      effort: 'published',
+      displayName: 'AA Top Ref',
+      pathLabel: 'AA Reference / 2026-12-19 / published',
+    };
+  }
+  const rawModel = String(entry.model || entry.pack || entry.id || '').trim();
+  const base = rawModel.includes('/') ? rawModel.split('/').pop() : rawModel;
+  let family = '';
+  let version = '';
+  let m;
+  if ((m = base.match(/^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d+))?(?:-(.+))?$/i))) {
+    family = `Claude ${_mxCapWord(m[1])}`;
+    version = m[3] ? `${m[2]}.${m[3]}` : m[2];
+    if (m[4]) version += `-${m[4]}`;
+  } else if ((m = base.match(/^grok[-_ ]?([\d]+(?:\.\d+)*)(?:[-_ ](.+))?$/i))) {
+    family = 'Grok';
+    version = m[2] ? `${m[1]}-${m[2]}` : m[1];
+  } else if ((m = base.match(/^gpt[-_ ]?([\d]+(?:\.\d+)*)(?:[-_ ](.+))?$/i))) {
+    family = 'GPT';
+    version = m[2] ? `${m[1]}-${m[2]}` : m[1];
+  } else if ((m = base.match(/^gemini[-_ ]?([\d]+(?:\.\d+)*)(?:[-_ ](.+))?$/i))) {
+    family = 'Gemini';
+    version = m[2] ? `${m[1]}-${m[2]}` : m[1];
+  } else if ((m = base.match(/^deepseek[-_ ]?(.+)$/i))) {
+    family = 'DeepSeek';
+    version = m[1];
+  } else if ((m = base.match(/^qwen[-_ ]?([\d]+(?:\.\d+)*)[-_ ](.+)$/i))) {
+    family = 'Qwen';
+    version = `${m[1]}-${m[2]}`;
+  } else {
+    family = base || 'Other';
+    version = 'default';
+  }
+  const packStr = String(entry.pack || '');
+  const qm = packStr.match(/\b(Q\d+(?:_[A-Z0-9]+)+|IQ\d+_[A-Z0-9]+|MXFP4|NVFP4|FP8|FP4|BF16|FP16|EXL[23]|AWQ|GPTQ)\b/i);
+  if (qm && !version.toLowerCase().includes(qm[1].toLowerCase())) {
+    version = version === 'default' ? qm[1].toUpperCase() : `${version} · ${qm[1].toUpperCase()}`;
+  }
+  const rawEff = String(entry.effort || '').trim().toLowerCase();
+  const effort = rawEff || 'default';
+  const displayName = version === 'default' ? family : `${family} ${version}`;
+  return {
+    family,
+    version,
+    effort,
+    displayName,
+    pathLabel: `${family} / ${version} / ${effort}`,
+  };
+}
 function _mxScoreCount(entry) {
   let cnt = 0;
   for (const r of MATRIX_ROWS) {
@@ -1087,9 +1234,25 @@ function _mxScoreCount(entry) {
   return cnt;
 }
 function _mxShortLabel(entry) {
+  if (entry.tax?.displayName) return entry.tax.displayName;
   if (entry.is_aa_ref) return 'AA Top Ref';
-  const base = entry.pack || entry.model || entry.id;
-  return base;
+  return entry.pack || entry.model || entry.id;
+}
+function _mxRunCmp(a, b) {
+  const sn = _mxScoreCount(b) - _mxScoreCount(a);
+  if (sn !== 0) return sn;
+  const dr = (b.status === 'done' ? 1 : 0) - (a.status === 'done' ? 1 : 0);
+  if (dr !== 0) return dr;
+  return String(b.finished_at || '').localeCompare(String(a.finished_at || ''));
+}
+function _mxRunOptionLabel(e, siblingCount) {
+  const parts = [`${_mxScoreCount(e)}p`];
+  if (e.is_aa_ref) parts.splice(0, parts.length, 'published ref');
+  else {
+    parts.push(e.status || 'done');
+    if (siblingCount > 1) parts.push(String(e.id || '').slice(4, 10));
+  }
+  return `${e.tax.effort} — ${parts.join(' · ')}`;
 }
 function buildMatrixEntries() {
   const baseRows = filteredLeaderboardRows().map(r => ({
@@ -1178,7 +1341,7 @@ function buildMatrixEntries() {
       rig_id: 'AA Ref',
       model: 'AA Top Published Ref',
       pack: 'AA Top Published Ref',
-      effort: '',
+      effort: 'published',
       status: 'ref',
       is_frontier_baseline: true,
       is_partial: false,
@@ -1194,24 +1357,44 @@ function buildMatrixEntries() {
       finished_at: '',
     });
   }
+  for (const e of baseRows) {
+    e.tax = parseModelTaxonomy(e);
+  }
   return baseRows;
+}
+
+function getVisibleMatrixCatalog(allEntries) {
+  if (!STATE.mxHideMicro) return allEntries.slice();
+  const byFv = new Map();
+  for (const e of allEntries) {
+    const fk = `${e.tax.family}|${e.tax.version}`;
+    if (!byFv.has(fk)) byFv.set(fk, []);
+    byFv.get(fk).push(e);
+  }
+  const keepIds = new Set();
+  for (const list of byFv.values()) {
+    const big = list.filter(e => e.is_aa_ref || _mxScoreCount(e) >= 5);
+    if (big.length > 0) {
+      for (const e of big) keepIds.add(e.id);
+    } else {
+      const best = list.slice().sort(_mxRunCmp)[0];
+      if (best) keepIds.add(best.id);
+    }
+  }
+  if (STATE.mxFocusId) keepIds.add(STATE.mxFocusId);
+  for (const id of STATE.mxSelectedIds) keepIds.add(id);
+  return allEntries.filter(e => keepIds.has(e.id));
 }
 
 function pickLatestPerModel(entries) {
   const best = new Map();
   for (const e of entries) {
     if (e.is_aa_ref) continue;
-    const key = String(e.model || e.pack || e.id).trim().toLowerCase();
-    const scoreN = _mxScoreCount(e);
-    const doneRank = e.status === 'done' ? 1 : 0;
+    const key = `${e.tax.family}|${e.tax.version}|${e.tax.effort}`.toLowerCase();
     const cur = best.get(key);
-    if (!cur) { best.set(key, { e, scoreN, doneRank }); continue; }
-    const better = scoreN > cur.scoreN
-      || (scoreN === cur.scoreN && doneRank > cur.doneRank)
-      || (scoreN === cur.scoreN && doneRank === cur.doneRank && String(e.finished_at || '') > String(cur.e.finished_at || ''));
-    if (better) best.set(key, { e, scoreN, doneRank });
+    if (!cur || _mxRunCmp(e, cur) < 0) best.set(key, e);
   }
-  const ids = Array.from(best.values()).map(v => v.e.id);
+  const ids = Array.from(best.values()).map(v => v.id);
   if (entries.some(e => e.is_aa_ref)) ids.push('__aa_ref__');
   return ids;
 }
@@ -1304,6 +1487,150 @@ function toggleMxOpponent(id) {
   }
   renderMatrix();
 }
+function onMxPickFamily(fam) {
+  STATE.mxPickFamily = fam;
+  STATE.mxPickVersion = '';
+  STATE.mxPickRunId = '';
+  renderMatrix();
+}
+function onMxPickVersion(ver) {
+  STATE.mxPickVersion = ver;
+  STATE.mxPickRunId = '';
+  renderMatrix();
+}
+function onMxPickEffort(runId) {
+  STATE.mxPickRunId = runId;
+  renderMatrix();
+}
+function onMxBrowseSearch(q) {
+  STATE.mxBrowseQuery = String(q || '');
+  renderMxBrowseDrawer(getVisibleMatrixCatalog(buildMatrixEntries()));
+}
+function toggleMxBrowseDrawer() {
+  STATE.mxBrowseOpen = !STATE.mxBrowseOpen;
+  renderMatrix();
+  if (STATE.mxBrowseOpen) {
+    const inp = document.getElementById('mxBrowseSearch');
+    if (inp) setTimeout(() => inp.focus(), 0);
+  }
+}
+function addOrToggleMxPicked() {
+  const id = STATE.mxPickRunId;
+  if (!id || id === STATE.mxFocusId) return;
+  toggleMxOpponent(id);
+}
+function targetMxPicked() {
+  const id = STATE.mxPickRunId;
+  if (!id || id === '__aa_ref__') return;
+  onMxFocusChange(id);
+}
+function _buildMxHierarchy(catalog) {
+  const tree = new Map();
+  for (const e of catalog) {
+    const f = e.tax.family;
+    const v = e.tax.version;
+    if (!tree.has(f)) tree.set(f, new Map());
+    const vMap = tree.get(f);
+    if (!vMap.has(v)) vMap.set(v, []);
+    vMap.get(v).push(e);
+  }
+  const families = Array.from(tree.keys()).sort((a, b) => {
+    if (a === 'AA Reference') return 1;
+    if (b === 'AA Reference') return -1;
+    return a.localeCompare(b);
+  });
+  for (const vMap of tree.values()) {
+    for (const runs of vMap.values()) runs.sort(_mxRunCmp);
+  }
+  return { tree, families };
+}
+function renderMxCascadingPicker(catalog, allEntries) {
+  const famSel = document.getElementById('mxPickFamily');
+  const verSel = document.getElementById('mxPickVersion');
+  const effSel = document.getElementById('mxPickEffort');
+  const addBtn = document.getElementById('mxAddPickedBtn');
+  const tgtBtn = document.getElementById('mxTargetPickedBtn');
+  const hintEl = document.getElementById('mxPickHint');
+  if (!famSel || !verSel || !effSel || !addBtn || !tgtBtn) return;
+
+  const { tree, families } = _buildMxHierarchy(catalog);
+  if (!families.length) {
+    famSel.innerHTML = '<option value="">—</option>';
+    verSel.innerHTML = '<option value="">—</option>';
+    effSel.innerHTML = '<option value="">—</option>';
+    addBtn.disabled = true;
+    tgtBtn.disabled = true;
+    if (hintEl) hintEl.textContent = '';
+    return;
+  }
+  if (!tree.has(STATE.mxPickFamily)) STATE.mxPickFamily = families[0];
+  const verMap = tree.get(STATE.mxPickFamily);
+  const versions = Array.from(verMap.keys()).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  if (!verMap.has(STATE.mxPickVersion)) STATE.mxPickVersion = versions[0];
+  const runs = verMap.get(STATE.mxPickVersion) || [];
+  if (!runs.some(r => r.id === STATE.mxPickRunId)) STATE.mxPickRunId = runs[0]?.id || '';
+
+  famSel.innerHTML = families.map(f => `<option value="${esc(f)}"${f === STATE.mxPickFamily ? ' selected' : ''}>${esc(f)}</option>`).join('');
+  verSel.innerHTML = versions.map(v => `<option value="${esc(v)}"${v === STATE.mxPickVersion ? ' selected' : ''}>${esc(v)}</option>`).join('');
+  effSel.innerHTML = runs.map(r => `<option value="${esc(r.id)}"${r.id === STATE.mxPickRunId ? ' selected' : ''}>${esc(_mxRunOptionLabel(r, runs.length))}</option>`).join('');
+
+  const picked = runs.find(r => r.id === STATE.mxPickRunId) || null;
+  const isFocus = picked && picked.id === STATE.mxFocusId;
+  const isActive = picked && STATE.mxSelectedIds.includes(picked.id);
+  addBtn.disabled = !picked || isFocus;
+  addBtn.textContent = isFocus ? 'Focus' : (isActive ? '− Remove' : '+ Compare');
+  addBtn.classList.toggle('primary', !!picked && !isFocus && !isActive);
+  tgtBtn.disabled = !picked || picked.is_aa_ref || isFocus;
+
+  if (hintEl) {
+    const hiddenMicro = Math.max(0, allEntries.length - catalog.length);
+    hintEl.textContent = hiddenMicro > 0
+      ? `${hiddenMicro} micro run${hiddenMicro === 1 ? '' : 's'} hidden`
+      : `${catalog.length} run${catalog.length === 1 ? '' : 's'} available`;
+  }
+}
+function renderMxBrowseDrawer(catalog) {
+  const drawer = document.getElementById('mxBrowseDrawer');
+  const body = document.getElementById('mxBrowseBody');
+  const cntEl = document.getElementById('mxBrowseCount');
+  const btn = document.getElementById('mxBrowseBtn');
+  if (!drawer || !body) return;
+  drawer.classList.toggle('hidden', !STATE.mxBrowseOpen);
+  if (btn) {
+    btn.classList.toggle('primary', !!STATE.mxBrowseOpen);
+    btn.textContent = `Browse All (${catalog.length})`;
+  }
+  if (!STATE.mxBrowseOpen) return;
+  const q = STATE.mxBrowseQuery.trim().toLowerCase();
+  const filtered = q
+    ? catalog.filter(e => `${e.tax.pathLabel} ${e.pack || ''} ${e.model || ''} ${e.id}`.toLowerCase().includes(q))
+    : catalog;
+  if (cntEl) cntEl.textContent = `${filtered.length} shown`;
+  const { tree, families } = _buildMxHierarchy(filtered);
+  if (!families.length) {
+    body.innerHTML = '<div class="muted" style="font-size:11px; padding:8px;">No runs match your search.</div>';
+    return;
+  }
+  body.innerHTML = families.map(f => {
+    const vMap = tree.get(f);
+    const versions = Array.from(vMap.keys()).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    const verHtml = versions.map(v => {
+      const runs = vMap.get(v);
+      const itemsHtml = runs.map(r => {
+        const isFocus = r.id === STATE.mxFocusId;
+        const checked = isFocus || STATE.mxSelectedIds.includes(r.id);
+        const meta = r.is_aa_ref ? 'ref' : `${_mxScoreCount(r)}p${r.is_partial ? ' · ' + r.status : ''}`;
+        return `<label class="mx-browse-item" title="${esc(r.pack || r.model)} · ${esc(r.id)}">
+          <input type="checkbox" data-action="mx-browse-toggle" data-run-id="${esc(r.id)}"${checked ? ' checked' : ''}${isFocus ? ' disabled' : ''}>
+          <span>${esc(r.tax.effort)}${isFocus ? ' <span class="pill green" style="padding:0 4px; font-size:9px;">TARGET</span>' : ''}</span>
+          <span class="mx-browse-meta">${esc(meta)}</span>
+        </label>`;
+      }).join('');
+      return `<div class="mx-browse-ver"><div class="mx-browse-ver-title">${esc(v)}</div>${itemsHtml}</div>`;
+    }).join('');
+    return `<div class="mx-browse-fam"><div class="mx-browse-fam-title">${esc(f)}</div>${verHtml}</div>`;
+  }).join('');
+}
 function applyMxPreset(preset) {
   const entries = buildMatrixEntries();
   if (preset === 'latest') {
@@ -1316,8 +1643,6 @@ function applyMxPreset(preset) {
     rivals.sort((a, b) => (_mxScoreCount(b) - _mxScoreCount(a)) || ((b.headroom_v3 ?? b.continuity_v2 ?? -1) - (a.headroom_v3 ?? a.continuity_v2 ?? -1)));
     STATE.mxSelectedIds = STATE.mxFocusId ? [STATE.mxFocusId] : [];
     if (rivals.length) STATE.mxSelectedIds.push(rivals[0].id);
-  } else if (preset === 'all') {
-    STATE.mxSelectedIds = entries.map(e => e.id);
   } else if (preset === 'clear') {
     STATE.mxSelectedIds = STATE.mxFocusId ? [STATE.mxFocusId] : [];
   }
@@ -1328,16 +1653,21 @@ function renderMatrix() {
   const thead = document.getElementById('matrixTableHead');
   const tbody = document.getElementById('matrixTableBody');
   const focusSel = document.getElementById('mxFocusSelect');
-  const chipsBar = document.getElementById('mxChipsBar');
+  const activeStrip = document.getElementById('mxActiveStrip');
+  const activeCount = document.getElementById('mxActiveCount');
   const banner = document.getElementById('mxScoreBanner');
-  if (!thead || !tbody || !focusSel || !chipsBar || !banner) return;
+  if (!thead || !tbody || !focusSel || !activeStrip || !banner) return;
 
   const entries = buildMatrixEntries();
   ensureMxDefaults(entries);
+  const catalog = getVisibleMatrixCatalog(entries);
 
   if (!entries.length) {
     focusSel.innerHTML = '<option value="">No runs available</option>';
-    chipsBar.innerHTML = '<span class="muted" style="font-size:11px;">Run or import assessments to compare models.</span>';
+    activeStrip.innerHTML = '<span class="muted" style="font-size:11px;">Run or import assessments to compare models.</span>';
+    if (activeCount) activeCount.textContent = '';
+    renderMxCascadingPicker([], []);
+    renderMxBrowseDrawer([]);
     banner.classList.add('hidden');
     thead.innerHTML = '<tr><th class="mx-metric">Metric / Pillar</th></tr>';
     tbody.innerHTML = '<tr><td class="mx-metric" style="text-align:center; padding:24px; color:var(--muted);">No scored or partial runs match the current filter.</td></tr>';
@@ -1345,21 +1675,21 @@ function renderMatrix() {
   }
 
   const prevFocus = STATE.mxFocusId;
-  focusSel.innerHTML = entries.filter(e => !e.is_aa_ref).map(e => {
-    const eff = _mxDisplayEffort(e.effort);
-    const meta = [_mxScoreCount(e) + 'p', e.status !== 'done' ? e.status : '', e.id.slice(4, 10)].filter(Boolean).join(' · ');
-    return `<option value="${esc(e.id)}"${e.id === prevFocus ? ' selected' : ''}>${esc(_mxShortLabel(e))}${eff ? ' (' + esc(eff) + ')' : ''} — ${esc(meta)}</option>`;
+  const { tree: focusTree, families: focusFamilies } = _buildMxHierarchy(catalog.filter(e => !e.is_aa_ref));
+  focusSel.innerHTML = focusFamilies.map(f => {
+    const vMap = focusTree.get(f);
+    const items = [];
+    for (const v of Array.from(vMap.keys()).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) {
+      for (const e of vMap.get(v)) items.push(e);
+    }
+    return `<optgroup label="${esc(f)}">` + items.map(e => {
+      const meta = [_mxScoreCount(e) + 'p', e.status !== 'done' ? e.status : ''].filter(Boolean).join(' · ');
+      return `<option value="${esc(e.id)}"${e.id === prevFocus ? ' selected' : ''}>${esc(e.tax.pathLabel)} — ${esc(meta)}</option>`;
+    }).join('') + '</optgroup>';
   }).join('');
 
-  chipsBar.innerHTML = entries.map(e => {
-    const isFocus = e.id === STATE.mxFocusId;
-    const isActive = STATE.mxSelectedIds.includes(e.id);
-    const eff = _mxDisplayEffort(e.effort);
-    const cls = 'mx-chip' + (isFocus ? ' is-focus' : (isActive ? ' active' : ''));
-    const statusDot = e.is_aa_ref ? '★ ' : (isFocus ? '◎ ' : (e.is_partial ? '◔ ' : ''));
-    const title = isFocus ? 'Current Focus Model (benchmark target)' : (isActive ? 'Click to hide column' : 'Click to add column');
-    return `<button type="button" class="${cls}" data-action="mx-toggle-col" data-run-id="${esc(e.id)}" title="${esc(title)}">${statusDot}${esc(_mxShortLabel(e))}${eff ? ` <span class="mx-chip-eff">${esc(eff)}</span>` : ''}</button>`;
-  }).join('');
+  renderMxCascadingPicker(catalog, entries);
+  renderMxBrowseDrawer(catalog);
 
   let cols = entries.filter(e => STATE.mxSelectedIds.includes(e.id));
   if (!cols.length && entries.length) cols = [entries[0]];
@@ -1374,19 +1704,34 @@ function renderMatrix() {
     return (_mxScoreCount(b) - _mxScoreCount(a)) || ((b.continuity_v2 ?? -1) - (a.continuity_v2 ?? -1));
   });
 
+  if (activeCount) activeCount.textContent = `(${cols.length} selected)`;
+  activeStrip.innerHTML = cols.map(c => {
+    const isFocus = c.id === STATE.mxFocusId;
+    const effShort = _mxDisplayEffort(c.tax.effort);
+    const cls = 'mx-active-pill' + (isFocus ? ' is-focus' : (c.is_aa_ref ? ' is-aa' : ''));
+    const prefix = c.is_aa_ref ? '★ ' : (isFocus ? '◎ ' : (c.is_partial ? '◔ ' : ''));
+    const lblTitle = isFocus ? 'Current Focus Model' : (c.is_aa_ref ? 'Read-only Artificial Analysis reference' : `${c.tax.pathLabel} — click to set as Focus Model`);
+    const labelHtml = `<button type="button" class="mx-pill-lbl" data-action="${c.is_aa_ref ? '' : 'mx-set-focus'}" data-run-id="${esc(c.id)}" title="${esc(lblTitle)}">${prefix}${esc(c.tax.displayName)}${effShort ? ` <span class="mx-chip-eff">${esc(effShort)}</span>` : ''}</button>`;
+    const removeHtml = isFocus ? '' : `<button type="button" class="mx-pill-x" data-action="mx-remove-col" data-run-id="${esc(c.id)}" aria-label="Remove ${esc(c.tax.displayName)}" title="Remove column">×</button>`;
+    return `<span class="${cls}">${labelHtml}${removeHtml}</span>`;
+  }).join('');
+
   const focusEntry = cols.find(c => c.id === STATE.mxFocusId) || null;
 
   thead.innerHTML = '<tr><th class="mx-metric">Metric / Pillar</th>' + cols.map(c => {
     const isFocus = c.id === STATE.mxFocusId;
-    const eff = _mxDisplayEffort(c.effort);
+    const eff = _mxDisplayEffort(c.tax.effort);
     const metaBits = [];
     if (eff) metaBits.push(eff);
-    metaBits.push(c.is_aa_ref ? 'Published Ref' : `${_mxScoreCount(c)} pillars`);
+    metaBits.push(c.is_aa_ref ? 'Published Ref' : `${_mxScoreCount(c)}p`);
     const tag = isFocus ? '<span class="mx-badge-focus">BENCHMARK TARGET</span>'
       : (c.is_aa_ref ? '<span class="mx-badge-aa">REF</span>'
       : (c.is_partial ? `<span class="mx-badge-partial">${esc(c.status)}</span>` : ''));
-    return `<th class="${isFocus ? 'mx-focus-col' : ''}" data-action="${c.is_aa_ref ? '' : 'mx-set-focus'}" data-run-id="${esc(c.id)}" title="${c.is_aa_ref ? 'Read-only Artificial Analysis reference' : 'Click to set as Focus Model'}">
-      <span class="mx-col-title">${esc(_mxShortLabel(c))}${tag && !isFocus ? tag : ''}</span>
+    const thTitle = c.is_aa_ref
+      ? 'Read-only Artificial Analysis reference'
+      : `${c.pack || c.model} · ${c.id} — click to set as Focus Model`;
+    return `<th class="${isFocus ? 'mx-focus-col' : ''}" data-action="${c.is_aa_ref ? '' : 'mx-set-focus'}" data-run-id="${esc(c.id)}" title="${esc(thTitle)}">
+      <span class="mx-col-title">${esc(c.tax.displayName)}${tag && !isFocus ? tag : ''}</span>
       <span class="mx-col-meta">${esc(metaBits.join(' · '))}</span>
       ${isFocus ? tag : ''}
     </th>`;
@@ -1482,7 +1827,7 @@ function renderMatrix() {
       </div>`;
   } else if (focusEntry) {
     banner.classList.remove('hidden');
-    banner.innerHTML = `<div><b>${esc(_mxShortLabel(focusEntry))}</b> — select at least 1 opponent chip above to highlight head-to-head winners.</div>`;
+    banner.innerHTML = `<div><b>${esc(_mxShortLabel(focusEntry))}</b> — select at least 1 opponent using the Model / Version / Effort picker above to highlight head-to-head winners.</div>`;
   } else {
     banner.classList.add('hidden');
   }
@@ -2307,6 +2652,10 @@ document.addEventListener('click', ev => {
   else if (act === 'leader-view') setLeaderView(el.dataset.view);
   else if (act === 'mx-set-focus') onMxFocusChange(el.dataset.runId);
   else if (act === 'mx-toggle-col') toggleMxOpponent(el.dataset.runId);
+  else if (act === 'mx-add-picked') addOrToggleMxPicked();
+  else if (act === 'mx-target-picked') targetMxPicked();
+  else if (act === 'mx-remove-col') toggleMxOpponent(el.dataset.runId);
+  else if (act === 'mx-toggle-browse') toggleMxBrowseDrawer();
   else if (act === 'mx-preset') applyMxPreset(el.dataset.preset);
   else if (act === 'switch-angle') {
     const slot = el.closest('.vis-3d-slot');
@@ -2316,6 +2665,12 @@ document.addEventListener('click', ev => {
       slot.querySelectorAll('[data-action="switch-angle"]').forEach(b => b.classList.toggle('primary', b === el));
     }
   }
+});
+
+document.addEventListener('change', ev => {
+  const el = ev.target.closest('[data-action="mx-browse-toggle"]');
+  if (!el) return;
+  toggleMxOpponent(el.dataset.runId);
 });
 
 function scheduleRunsReload() {
