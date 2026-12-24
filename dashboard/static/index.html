@@ -1202,6 +1202,10 @@ function parseModelTaxonomy(entry) {
   } else if ((m = base.match(/^qwen[-_ ]?([\d]+(?:\.\d+)*)[-_ ](.+)$/i))) {
     family = 'Qwen';
     version = `${m[1]}-${m[2]}`;
+  } else if ((m = base.match(/^subq[-_ ]?(savant|snap)[-_ ]?(.+)$/i))) {
+    const tier = m[1].toLowerCase();
+    family = `SubQ ${_mxCapWord(tier)}`;
+    version = (tier === 'savant' && m[2].toLowerCase() === 'latest') ? '1.5' : m[2];
   } else if ((m = base.match(/^subq[-_ ]?(.+)$/i))) {
     family = 'SubQ';
     version = m[1];
