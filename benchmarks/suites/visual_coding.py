@@ -110,6 +110,90 @@ AA_3D_TASKS: list[dict[str, Any]] = [
     {"id": "aa3d_alpine_gondola", "title": "Alpine Ski Gondola Peak", "theme": "alpine", "prompt": "Create a snow-capped alpine mountain with a working cable-car gondola.\nForm: sculpted multi-peak terrain with snow/rock shading, timber summit station, base lodge, steel towers, twin cabins, pines.\nAnimation: gondolas traversing cables continuously between stations, gentle falling snow particles.\nSimulation: catenary cable interpolation keeping gondola cabins vertically plumb.\nBehavior: snow toggle and gondola speed control.\nLook: crisp winter sunlight, cool blue shadows, warm cabin/lodge windows.\nInteraction: OrbitControls drag orbit, scroll zoom, speed control.\nGrounding: lift towers and lodges embedded into the mountain slope." + _AA3D_SUFFIX},
     {"id": "aa3d_orbital_dock", "title": "Orbital Station Docking Bay", "theme": "scifi", "prompt": "Create a rotating orbital space station with an approaching shuttle.\nForm: counter-rotating centrifuge habitat ring, central truss spine, radiator arrays, solar wings, lit docking bay.\nAnimation: continuous centrifuge rotation, twinkling distant starfield, shuttle smooth docking approach loop.\nSimulation: thruster pulse glow synchronized with shuttle deceleration.\nBehavior: HUD toggle switching between Free Orbit and Approach View.\nLook: metallic white/titanium hull panels, crisp directional sunlight, glowing cyan bay guides.\nInteraction: OrbitControls drag orbit, scroll zoom, view toggle.\nGrounding: every solar wing, strut, and spoke solidly attached to the central hub." + _AA3D_SUFFIX},
 ]
+CYAN_SPACEPORT_PROMPT: str = (
+    'Build a highly detailed, interactive "Cyan Orbital Spaceport" in pure-code Three.js, '
+    "featuring a progressive reveal opening and a continuous one-shot cinematic flythrough, "
+    "with realistic hard-surface sci-fi visuals and film-grade camera work.\n\n"
+    "1. Art Direction & Color Palette\n"
+    "Use glacier cyan-white ceramic armor, dark teal-gray exposed space trusses, and crisp cyan "
+    "neon light strips as the primary visual language, with warm interior light glowing through "
+    'windows and concourses. Follow a "unified base, selective accents" approach: introduce '
+    "restrained touches of industrial amber, vermilion, and warm yellow on shipping containers, "
+    "gantry booms, service vehicles, shuttle tail fins, commercial awnings, and apartment balconies "
+    "to balance the cool palette with lived-in industrial warmth. Give hard-surface components fine "
+    "bevels, panel seams, exposed piping, louvered vents, and structural brackets for a "
+    "precision-engineered industrial finish.\n\n"
+    "2. Deep Space & Orbital Megastructures\n"
+    "Set the backdrop with a single colossal golden ringed gas giant hanging low in the sky "
+    "(procedural cloud bands, storms, and multi-layered fine rings) alongside a sweeping Milky Way "
+    "band and starfield, keeping a clear visual hierarchy. Populate the upper sky with massive "
+    "human-made orbital structures, surfaced with dense micro-window light arrays and fine armor "
+    "plating to convey immense scale: a heavy truss space station with multiple giant solar array "
+    "wings; a slowly rotating ring habitat station; a giant white segmented parabolic radio "
+    "telescope; an orbital elevator with a counterweight station and a tether reaching into deep "
+    "space, with climber cars traveling along the cable; an open-frame drydock mothership cradling "
+    "a frigate in its belly; and a tilted giant ring stargate with warm-toned node pods and a cyan "
+    "energy guide ring, accompanied by a solar-sail probe, an astronomical satellite formation, "
+    "navigation beacon gates, and multi-lane spacecraft traffic.\n\n"
+    "3. Ground Base & Outlying Platforms\n"
+    "Center the layout on a chamfered main deck, connected by steel truss skybridges to surrounding "
+    "outlying platforms into one continuous, walkable complex, with an illuminated under-deck keel "
+    "engineering layer beneath. Core landmarks include a tall control tower to the north-central "
+    "deck; a two-story streamlined terminal to the east with glass curtain walls, warm-toned "
+    "banners, transparent glass jet bridges linking to parked shuttles, and an interior concourse "
+    "with check-in islands, holographic flight displays, a café lounge, and travelers; plus "
+    "taxiways, landing pads, waiting canopies, and ground-crew work zones across the central plaza "
+    "and south edge. Surrounding districts include: to the north, an elevated maglev line with "
+    "trains, a twin-tower arch bridge, and low-profile station halls framing the giant planet on "
+    "the horizon; to the east, a supertall research spire with a second-level terrace, geodesic "
+    "science domes, terraced residential towers with warm balconies and rooftop gardens, a data "
+    "center, and a radio observatory array; to the west, a giant drydock arch housing a cruiser "
+    "under maintenance, maintenance hangars, and a shipyard with gantry cranes, hull sections "
+    "under construction, and scaffolding; to the south, a heavy-lift rocket launch complex "
+    "featuring a tall launch vehicle and an exposed-truss umbilical tower with swing arms and "
+    'venting cryogenic vapor, beside a colossal "SkyNet" electromagnetic launch array made of '
+    "concentric steel rings and a crisscrossing cable mesh studded with glowing nodes that slowly "
+    "counter-rotate, with a central spire projecting a soft cyan charging beam into the sky; and "
+    "to the southwest and perimeter, a tall energy-research tower cluster, a fusion power station "
+    "with steaming cooling towers, plus outer mooring buoys, floating cargo terminals, and "
+    "container anchorages.\n\n"
+    "4. Procedural Modeling & Rendering Notes\n"
+    "Organize the code into clean modules (deck, terminal, control tower, outlying sectors, "
+    "orbital megastructures, sky shader, traffic, and FX), sharing a unified material library and "
+    "reusable hard-surface generators such as beveled boxes, flanged pipes, louvered vents, and "
+    "canvas-textured signage. Use InstancedMesh for repeated elements like windows, railing posts, "
+    "bolts, containers, and light nodes, and merge static geometry by material and spatial region "
+    "to balance visual density with real-time frame rates. Combine MSAA, ambient occlusion (GTAO), "
+    "and soft-threshold bloom in post-processing; enable mipmaps and anisotropic filtering on "
+    "textures; and leave sensible depth offsets between layered window panes, light strips, and "
+    "backing panels to keep the image stable and crisp during camera motion.\n\n"
+    "5. Living Motion & Atmosphere\n"
+    "Drive all animations from a shared global clock with calm, continuous mechanical pacing: "
+    "counter-rotating SkyNet rings, spinning radars and cooling-tower fans, gantry trolleys "
+    "traversing, cryogenic vapor and cooling-tower steam drifting, ships and maglev trains gliding "
+    "along smooth routes, pedestrians strolling through plazas and skybridges, and ground vehicles "
+    "following designated roads.\n\n"
+    "6. Progressive Reveal Opening & One-Shot Camera\n"
+    "Open with a fast spatial-wavefront progressive reveal implemented via a wavefront distance "
+    "field injected into material shaders: the wave sweeps outward from the plaza across the ground "
+    "base, orbital megastructures, golden gas giant, and Milky Way, transitioning through stages of "
+    "self-drawing fine cyan-white wireframe, matte white clay geometry, grayscale textures, and "
+    "full color and lighting, before settling seamlessly into normal scene rendering. Start the "
+    "camera at a high vantage facing the golden gas giant and central plaza, pushing smoothly "
+    "forward along that same sightline as the reveal unfolds, flowing directly into a continuous "
+    "one-shot tour: diving into the central plaza, gliding straight down the taxiway through the "
+    "terminal gate, glass jet bridge, and concourse, rising past the control tower, and settling on "
+    "a high overlook that frames the stargate, rocket and SkyNet array, mothership, and tower "
+    "cluster in a balanced three-part composition. Drive camera position, look-at target, and focal "
+    "length with time-parameterized smooth continuous splines, matching velocity smoothly across "
+    "the intro-to-tour transition and keeping a straight trajectory through enclosed corridors, "
+    "delivering an upbeat, fluid, silent video."
+)
+_CYAN_SPACEPORT_PACKAGING: str = (
+    "\n\nOutput the complete application as a single self-contained HTML file "
+    '(loading Three.js and addons from a public CDN via <script type="importmap"> or ES module URLs) '
+    "so it opens and runs directly in a browser."
+)
 _JS_MIME_TYPES = {
     "text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript", "module",
 }
@@ -967,12 +1051,313 @@ def self_check_aa_3d_re() -> tuple[bool, bool]:
     return pos, neg
 
 
+def _render_capture_showcase_3d_html(
+    html_doc: str,
+    *,
+    out_dir: Path | None = None,
+    stem: str = "cyan_orbital_spaceport",
+    cache_dir: Path | None = None,
+    reveal_wait_ms: int = 1800,
+    mid_wait_ms: int = 3500,
+    late_wait_ms: int = 3000,
+) -> tuple[bool, str, bool, dict[str, Any]]:
+    """Open HTML in headless Chromium with WebGL and ALWAYS save 3 progressive frames for visual inspection."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False, "playwright_unavailable", True, {}
+
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    blocked_ext = 0
+    metrics: dict[str, Any] = {}
+
+    def _route_handler(route: Any) -> None:
+        nonlocal blocked_ext
+        u = route.request.url
+        if u.startswith(("data:", "blob:", "about:")):
+            route.continue_()
+            return
+        parsed = urllib.parse.urlparse(u)
+        if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _THREE_ALLOWED_CDN_HOSTS:
+            got = _fetch_cached_cdn(u, cache_dir)
+            if got is not None:
+                route.fulfill(status=200, content_type=got[1], body=got[0])
+                return
+            route.abort()
+            return
+        blocked_ext += 1
+        route.abort()
+
+    try:
+        with _RENDER_3D_SEM, sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=_CHROME_3D_ARGS)
+            try:
+                ctx = browser.new_context(viewport={"width": 1280, "height": 720})
+                page = ctx.new_page()
+                page.on("pageerror", lambda err: page_errors.append(str(err)[:180]))
+
+                def _on_console(msg: Any) -> None:
+                    if msg.type == "error":
+                        txt = str(msg.text or "")
+                        if "favicon" not in txt.lower():
+                            console_errors.append(txt[:180])
+
+                page.on("console", _on_console)
+                page.route("**/*", _route_handler)
+                page.set_content(html_doc, wait_until="load", timeout=25_000)
+                page.wait_for_timeout(max(200, int(reveal_wait_ms)))
+
+                raf_info = page.evaluate(
+                    "() => new Promise(resolve => { let n = 0; const t0 = performance.now();"
+                    " function step() { n++; if (performance.now() - t0 >= 800) resolve({frames: n, ms: performance.now() - t0}); else requestAnimationFrame(step); }"
+                    " requestAnimationFrame(step); })"
+                )
+                frames = int((raf_info or {}).get("frames") or 0)
+                ms_elapsed = float((raf_info or {}).get("ms") or 800.0)
+                metrics["render_fps"] = round(frames * 1000.0 / max(ms_elapsed, 1.0), 1)
+                metrics["blocked_external_requests"] = blocked_ext
+
+                hero_png = page.screenshot(type="png")
+                entropy, nonbg = _image_entropy_and_nonbg(hero_png)
+                metrics["entropy_bits"] = entropy
+                metrics["nonbg_frac"] = nonbg
+
+                page.wait_for_timeout(max(200, int(mid_wait_ms)))
+                page.mouse.move(640, 360)
+                page.mouse.down()
+                page.mouse.move(480, 310, steps=10)
+                page.mouse.up()
+                page.wait_for_timeout(300)
+                orbit_png = page.screenshot(type="png")
+
+                page.wait_for_timeout(max(200, int(late_wait_ms)))
+                page.mouse.move(640, 360)
+                page.mouse.wheel(0, -320)
+                page.wait_for_timeout(300)
+                zoom_png = page.screenshot(type="png")
+
+                metrics["orbit_diff"] = _mean_abs_pixel_diff(hero_png, orbit_png)
+                metrics["zoom_diff"] = _mean_abs_pixel_diff(orbit_png, zoom_png)
+                metrics["page_errors"] = page_errors[:5]
+                metrics["console_errors"] = console_errors[:5]
+
+                if out_dir is not None:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / f"{stem}_hero.png").write_bytes(hero_png)
+                    (out_dir / f"{stem}_orbit.png").write_bytes(orbit_png)
+                    (out_dir / f"{stem}_zoom.png").write_bytes(zoom_png)
+                    metrics["hero_png"] = f"{stem}_hero.png"
+                    metrics["orbit_png"] = f"{stem}_orbit.png"
+                    metrics["zoom_png"] = f"{stem}_zoom.png"
+            finally:
+                browser.close()
+    except Exception as exc:
+        err_s = redact_secrets(str(exc))[:180]
+        if "Executable doesn't exist" in err_s or "playwright" in err_s.lower():
+            return False, "playwright_unavailable", True, metrics
+        return False, f"render_error: {err_s}", False, metrics
+
+    notes: list[str] = []
+    if blocked_ext > 0:
+        notes.append(f"blocked_external_requests:{blocked_ext}")
+    if page_errors:
+        notes.append(f"pageerror:{page_errors[0][:80]}")
+    if console_errors:
+        notes.append(f"console_error:{console_errors[0][:80]}")
+    if frames < 3:
+        notes.append(f"low_raf_frames:{frames}")
+    if entropy < 0.35 or nonbg < 0.01:
+        notes.append(f"blank_or_low_entropy:{entropy}")
+    return (len(notes) == 0), "; ".join(notes), False, metrics
+
+
+def run_cyan_spaceport_3d(
+    client: OpenAICompatClient,
+    *,
+    fast: bool = False,
+    concurrency: int = 1,
+    visuals_dir: Path | None = None,
+    cache_dir: Path | None = None,
+    render_verify: bool = True,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Ungraded pure-code Three.js visual showcase ('Cyan Orbital Spaceport'). Always saves HTML & renders."""
+    meta = GAMBIT_CATALOG["cyan_spaceport_3d"]
+    stem = "cyan_orbital_spaceport"
+    if visuals_dir is not None:
+        vp = Path(visuals_dir)
+        stage_vis_dir = vp if vp.name == "cyan_spaceport_3d" else (vp / "cyan_spaceport_3d")
+    else:
+        stage_vis_dir = None
+
+    t0 = time.perf_counter()
+    rep: dict[str, Any] = {}
+    render_ok = False
+    truncated = False
+    try:
+        rep = client.chat(
+            [{"role": "user", "content": CYAN_SPACEPORT_PROMPT + _CYAN_SPACEPORT_PACKAGING}],
+            max_tokens=client.effective_max_tokens(49152),
+        )
+        fin = rep.get("finish_reason")
+        truncated = fin in ("length", "max_tokens")
+        raw_content = str(rep.get("content") or "")
+        html_doc = extract_html_document(raw_content)
+        if not html_doc.strip() and re.search(r"<(?:!doctype\s+html|html)\b", raw_content, re.IGNORECASE):
+            html_doc = raw_content.strip()
+        has_html = bool(html_doc.strip())
+
+        render_note = ""
+        render_metrics: dict[str, Any] = {}
+        is_infra = False
+        if fin == "content_filter":
+            status = "refused"
+            render_note = "content_filter"
+        else:
+            if has_html and stage_vis_dir is not None:
+                stage_vis_dir.mkdir(parents=True, exist_ok=True)
+                out_html = stage_vis_dir / f"{stem}.html"
+                tmp_p = stage_vis_dir / f".{stem}.{time.time_ns()}.tmp"
+                try:
+                    tmp_p.write_bytes(html_doc.encode("utf-8"))
+                    tmp_p.replace(out_html)
+                finally:
+                    try:
+                        tmp_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if has_html and render_verify:
+                render_ok, render_note, is_infra, render_metrics = _render_capture_showcase_3d_html(
+                    html_doc,
+                    out_dir=stage_vis_dir,
+                    stem=stem,
+                    cache_dir=cache_dir,
+                )
+            elif not has_html:
+                render_note = "no_html_output"
+            status = "error" if is_infra else "review"
+
+        row: dict[str, Any] = {
+            "id": stem,
+            "title": "Cyan Orbital Spaceport",
+            "theme": "scifi_spaceport",
+            "status": status,
+            "finish_reason": fin,
+            "truncated": truncated,
+            "has_html": has_html,
+            "render_ok": render_ok,
+            **row_telemetry(rep, elapsed_s=time.perf_counter() - t0),
+        }
+        if render_note:
+            row["render_note"] = render_note
+        for mk in ("render_fps", "entropy_bits", "nonbg_frac", "orbit_diff", "zoom_diff", "blocked_external_requests", "page_errors", "console_errors"):
+            if mk in render_metrics:
+                row[mk] = render_metrics[mk]
+        if has_html and stage_vis_dir is not None:
+            row["artifact"] = f"cyan_spaceport_3d/{stem}.html"
+        if render_metrics.get("hero_png"):
+            row["preview_artifact"] = f"cyan_spaceport_3d/{render_metrics['hero_png']}"
+            row["orbit_artifact"] = f"cyan_spaceport_3d/{render_metrics['orbit_png']}"
+            row["zoom_artifact"] = f"cyan_spaceport_3d/{render_metrics['zoom_png']}"
+    except Exception as exc:
+        row = {
+            "id": stem,
+            "title": "Cyan Orbital Spaceport",
+            "theme": "scifi_spaceport",
+            "status": "error",
+            "error": redact_secrets(str(exc))[:200],
+            **row_telemetry(rep, elapsed_s=time.perf_counter() - t0),
+        }
+
+    wall_s = time.perf_counter() - t0
+    if on_progress is not None:
+        ev: dict[str, Any] = {
+            "stage": "cyan_spaceport_3d",
+            "status": "running",
+            "pillar": "cyan_spaceport_3d",
+            "completed": 1,
+            "total": 1,
+            "score_pct": None,
+            "errors": int(row.get("status") == "error"),
+            "leaks": int(row.get("leaks") or 0),
+            "wall_s": round(max(0.0, wall_s), 2),
+            "prompt_tokens": int(row.get("prompt_tokens") or 0),
+            "completion_tokens": int(row.get("completion_tokens") or 0),
+            "reasoning_tokens": int(row.get("reasoning_tokens") or 0),
+        }
+        if wall_s > 0 and ev["completion_tokens"] > 0:
+            ev["tps"] = round(ev["completion_tokens"] / wall_s, 1)
+        on_progress(ev)
+
+    return summarize_rows(
+        "cyan_spaceport_3d",
+        [row],
+        wall_s,
+        meta=meta,
+        expected_n=1,
+        review_only=True,
+        extra={
+            "ungraded_visual_showcase": True,
+            "render_ok": render_ok,
+            "truncated": truncated,
+        },
+    )
+
+
+def self_check_cyan_spaceport_3d() -> tuple[bool, bool]:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        out_p = Path(td)
+        ok_pos, note_pos, infra_pos, m_pos = _render_capture_showcase_3d_html(
+            _OFFLINE_WEBGL_CUBE_HTML,
+            out_dir=out_p,
+            stem="pos_cube",
+            reveal_wait_ms=250,
+            mid_wait_ms=250,
+            late_wait_ms=250,
+        )
+        pos = bool(
+            "Cyan Orbital Spaceport" in CYAN_SPACEPORT_PROMPT
+            and "6. Progressive Reveal Opening & One-Shot Camera" in CYAN_SPACEPORT_PROMPT
+            and ok_pos
+            and not note_pos
+            and not infra_pos
+            and (out_p / "pos_cube_hero.png").is_file()
+            and (out_p / "pos_cube_orbit.png").is_file()
+            and (out_p / "pos_cube_zoom.png").is_file()
+            and m_pos.get("entropy_bits", 0.0) >= 0.35
+        )
+        bad_html = "<!DOCTYPE html><html><body style='margin:0;background:#000'><canvas width='1280' height='720'></canvas><script>undefinedCrashCall();</script></body></html>"
+        ok_neg, note_neg, infra_neg, _ = _render_capture_showcase_3d_html(
+            bad_html,
+            out_dir=out_p,
+            stem="neg_bad",
+            reveal_wait_ms=200,
+            mid_wait_ms=200,
+            late_wait_ms=200,
+        )
+        neg = bool(
+            (not ok_neg)
+            and (not infra_neg)
+            and bool(note_neg)
+            and (out_p / "neg_bad_hero.png").is_file()
+            and (out_p / "neg_bad_orbit.png").is_file()
+            and (out_p / "neg_bad_zoom.png").is_file()
+        )
+        return pos, neg
+
+
 RUNNERS: dict[str, Callable[..., dict[str, Any]]] = {
     "voxel_worlds_re": run_voxel_worlds_re,
     "aa_3d_re": run_aa_3d_re,
+    "cyan_spaceport_3d": run_cyan_spaceport_3d,
 }
 
 SELF_CHECKS: dict[str, Callable[[], tuple[bool, bool]]] = {
     "voxel_worlds_re": self_check_voxel_worlds_re,
     "aa_3d_re": self_check_aa_3d_re,
+    "cyan_spaceport_3d": self_check_cyan_spaceport_3d,
 }

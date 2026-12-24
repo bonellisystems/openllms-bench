@@ -70,6 +70,13 @@ GAMBIT_CATALOG: dict[str, dict[str, Any]] = {
         "default_n": 12, "fast_n": 8, "aa_counterpart": "AA-3D v2",
         "description": "12 interactive Three.js 3D experiences (7-line AA-3D v2 brief format) verified in headless Chromium WebGL with optional VLM screenshot rubric judge.",
     },
+    "cyan_spaceport_3d": {
+        "id": "cyan_spaceport_3d", "name": "Cyan Orbital Spaceport (3D Visual Check · 1)", "family": "Visual Coding & 3D",
+        "provenance": "open_reconstructed", "modality": "text", "requires_judge": False, "requires_hf_token": False,
+        "diagnostic_trait": True, "ungraded_visual": True,
+        "default_n": 1, "fast_n": 1, "aa_counterpart": "Visual 3D Stress Showcase",
+        "description": "Unscored pure-code Three.js visual check ('Cyan Orbital Spaceport' progressive reveal + one-shot cinematic flythrough). Always saves HTML & Chromium renders for visual inspection; excluded from IQ composites.",
+    },
     "screenspot_pro": {
         "id": "screenspot_pro", "name": "ScreenSpot-Pro GUI Grounding (180)", "family": "Computer Use & GUI",
         "provenance": "upstream_public", "modality": "vision", "requires_judge": False, "requires_hf_token": False,

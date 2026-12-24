@@ -4,9 +4,9 @@
 
 <p align="center">
   <a href="https://openllms.bonellisystems.com/"><img src="https://img.shields.io/badge/Live_Dashboard-openllms.bonellisystems.com-38bdf8?style=flat-square" alt="Live Dashboard"></a>
-  <img src="https://img.shields.io/badge/Stages-46_Atomic_(0_Overlap)-34d399?style=flat-square" alt="46 Atomic Stages">
-  <img src="https://img.shields.io/badge/Items-5%2C100_Verified-818cf8?style=flat-square" alt="5,100 Verified Items">
-  <img src="https://img.shields.io/badge/Self--Checks-15%2F15_Oracles-22d3ee?style=flat-square" alt="15/15 Oracles">
+  <img src="https://img.shields.io/badge/Stages-47_Atomic_(0_Overlap)-34d399?style=flat-square" alt="47 Atomic Stages">
+  <img src="https://img.shields.io/badge/Items-5%2C101_Verified-818cf8?style=flat-square" alt="5,101 Verified Items">
+  <img src="https://img.shields.io/badge/Self--Checks-16%2F16_Oracles-22d3ee?style=flat-square" alt="16/16 Oracles">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-fbbf24?style=flat-square" alt="License MITNC-1.0"></a>
 </p>
 
@@ -55,7 +55,7 @@ flowchart LR
   T["Targets: Local /v1 · Cloud APIs · Vertex ADC · CLIs"] --> O["Dashboard Orchestrator<br/>SQLite WAL · SSE · Cluster Locks"]
   O --> U["Upstream Public (24) + Local Sandbox (1)"]
   O --> D["Offline Docker Sandboxes (8)"]
-  O --> R["Open-RE & Chromium Gyms (9)"]
+  O --> R["Open-RE & Chromium Gyms (10)"]
   O --> S["Serving, SLO & Tool Audit (4)"]
   U --> UC["Upstream Composites:<br/>IQ v2 · Headroom v3 · Gambit Upstream Avg"]
   D --> UC
@@ -79,9 +79,9 @@ flowchart LR
 
 ---
 
-## Complete Benchmark Catalog (`46` Atomic Zero-Overlap Stages · `5,100` Items)
+## Complete Benchmark Catalog (`47` Atomic Zero-Overlap Stages · `5,101` Items)
 
-Breakdown by provenance: **`24`** `upstream_public` · **`8`** `docker_sandbox_public` · **`1`** `local_sandbox_public` · **`9`** `open_reconstructed` · **`4`** `serving` (**`4,931`** zero-Docker items + **`169`** offline Docker items = **`5,100`** total).
+Breakdown by provenance: **`24`** `upstream_public` · **`8`** `docker_sandbox_public` · **`1`** `local_sandbox_public` · **`10`** `open_reconstructed` · **`4`** `serving` (**`4,932`** zero-Docker items + **`169`** offline Docker items = **`5,101`** total).
 
 > **Provenance tags:** `UPSTREAM` = public benchmark dataset · `LOCAL-SBX` = public dataset in scrubbed local Python subprocess · `DOCKER` = public dataset inside offline `--network=none` container · `OPEN-RE` = clean-room zero-Docker reconstructed evaluation (firewalled from upstream averages) · `SERVING` = live endpoint speed/SLO/conformance probe.
 
@@ -142,7 +142,7 @@ Breakdown by provenance: **`24`** `upstream_public` · **`8`** `docker_sandbox_p
 | `quant_screen` | Paired Screen | `64` | `UPSTREAM` | Zero-Docker | Fast paired screening panel for rapid quant/flag A/B iteration. |
 | `quant_holdout` | Paired Holdout | `256` | `UPSTREAM` | Zero-Docker | Confirmation holdout panel computing exact McNemar `p` & Bonett-Price 95% CI between two packs/models. |
 
-### 6. Visual Coding & 3D (`8` stages)
+### 6. Visual Coding & 3D (`9` stages)
 
 | Stage ID | Benchmark | Items (Full / Fast) | Provenance | Requirements | What It Tests & Why |
 |---|---|---:|---|---|---|
@@ -153,6 +153,7 @@ Breakdown by provenance: **`24`** `upstream_public` · **`8`** `docker_sandbox_p
 | `svg_visual` | Pelican & SVG Visual | `8` | `OPEN-RE` | Zero-Docker | Vector SVG drawing challenges rendered cleanly for visual inspection (e.g. pelican on a bicycle). |
 | `voxel_worlds_re` | Voxel Worlds 3D | `8` / `8` | `OPEN-RE` | Chromium WebGL | 8 standalone Three.js voxel worlds verified by HTML/JS lexer + `node --check` + **headless Chromium WebGL render, FPS, RGB entropy & orbit/zoom gate**. |
 | `aa_3d_re` | AA-3D Scenes RE | `12` / `8` | `OPEN-RE` | Chromium WebGL, Opt. Judge | 12 interactive Three.js 3D briefs (7-line AA-3D v2 format: *Form, Animation, Simulation, Behavior, Look, Interaction, Grounding*) with WebGL render/orbit gate + optional VLM screenshot judge. |
+| `cyan_spaceport_3d` | Cyan Orbital Spaceport | `1` / `1` | `OPEN-RE` | Chromium WebGL | **Ungraded visual stress check** (progressive reveal + one-shot cinematic flythrough in pure-code Three.js). Always saves HTML & 3 Chromium renders for inspection; excluded from IQ composites. |
 | `code2video_re` | Code2Video RE | `12` / `8` | `OPEN-RE` | Zero-Docker | Interactive `1280×720` HTML5 animated explainer compositions (`24K` cap) with strict JS/security lexer checks. |
 
 ### 7. Computer Use & GUI (`2` stages)
@@ -177,17 +178,17 @@ Breakdown by provenance: **`24`** `upstream_public` · **`8`** `docker_sandbox_p
 
 | Preset ID | Stages | Label | Best For |
 |---|---:|---|---|
-| `full_gambit_all` | `36` | Full Gambit · Zero-Docker (All Verified) | Complete ungated zero-Docker run across intelligence, 3D, CUA, and speed. |
-| `full_gambit_with_docker` | `44` | Full Gambit · WITH Docker Containers | Everything above **plus** all 8 isolated Docker benchmarks. |
+| `full_gambit_all` | `37` | Full Gambit · Zero-Docker (All Verified) | Complete ungated zero-Docker run across intelligence, 3D, CUA, and speed. |
+| `full_gambit_with_docker` | `45` | Full Gambit · WITH Docker Containers | Everything above **plus** all 8 isolated Docker benchmarks. |
 | `docker_agentic_aa` | `8` | Docker · Agentic, Coding & Sandbox Suite | `SWE-bench Verified`, `Terminal-Bench`, `Science`, `EnterpriseOps`, `CodeEdit`, `GDPval`, `Briefcase-Lite`, `ATLAS`. |
-| `computer_use_and_3d` | `7` | Computer Use & 3D Showcase | Directly tests GUI grounding, live CUA, WebGL 3D, CAD QA, SVG, and Code2Video. |
-| `full_gambit_text` | `28` | Full Gambit · Text Only | Text-only cloud or local models (excludes vision, Docker, and local serving probes). |
+| `computer_use_and_3d` | `8` | Computer Use & 3D Showcase | Directly tests GUI grounding, live CUA, WebGL 3D, Cyan Spaceport visual check, CAD QA, SVG, and Code2Video. |
+| `full_gambit_text` | `29` | Full Gambit · Text Only | Text-only cloud or local models (excludes vision, Docker, and local serving probes). |
 | `tier1_fast_quant` | `7` | Tier 1 · Fast Quant Gate | Fast wave iteration (`IQ Fast` + `Screen 64` + `IFBench 300` + `Tool Audit`). |
 | `tier2_iq_v2` | `10` | Tier 2 · Continuity IQ v2 | Coalesced `1,638`-item 10-pillar `inspect_ai` run. |
 | `tier3_frontier_v3` | `13` | Tier 3 · Full Frontier IQ v3 | Headline release run (`IQ v2` + `Holdout 256` + `IFBench 300` + `Omniscience 300`). |
 | `headroom_only` | `6` | Headroom Anti-Saturation Suite | Just the high-headroom non-saturated pillars. |
 | `quant_paired` | `3` | Paired Quant Comparison | `Screen 64` + `Holdout 256` + `IFBench 300` for McNemar A/B pack checks. |
-| `visual_coding` | `4` | Visual Coding Showcase | `Pelican SVG` + `Voxel Worlds` + `AA-3D` + `Code2Video`. |
+| `visual_coding` | `5` | Visual Coding Showcase | `Pelican SVG` + `Voxel Worlds` + `AA-3D` + `Cyan Spaceport` + `Code2Video`. |
 | `speed_wave` | `3` | Speed, SLO & Tool Audit | Local serving speed (`c1_5w` + `concurrency_slo` + `tool_audit`). |
 
 ---
@@ -259,7 +260,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ## Integrity, Security & Anti-Gaming Guarantees
 
-- **15/15 Self-Check Oracles & Negative Controls:** `benchmarks/full_gambit.py --check` validates every grader — including booting **real headless Chromium** to run oracle GUI actions across all 6 `browser_cua_re` families and real WebGL 3D rendering against black-screen, JS-error, and static-canvas negative controls.
+- **16/16 Self-Check Oracles & Negative Controls:** `benchmarks/full_gambit.py --check` validates every grader — including booting **real headless Chromium** to run oracle GUI actions across all 6 `browser_cua_re` families and real WebGL 3D rendering against black-screen, JS-error, and static-canvas negative controls.
 - **282 Automated Unit Tests:** Covers parsers, graders, provenance firewalls, Docker archive safety, secret redaction, CLI bridges, dashboard state/locking, and regression cases (`python -m unittest discover -s tests`).
 - **Fixed Stratified Seeds (`20261202` / `20261223`):** Every model and quant receives the exact same stratified item subsets.
 - **Strict Self-Judge Ban & Error Honesty:** `judge_model == model` is blocked across all runners and the dashboard. Incomplete, smoke, cut, refused, error-tainted, or DSML-leaking receipts are surfaced explicitly rather than silently folded into headline scores.

@@ -106,7 +106,7 @@ class TestComputerUseAnd3D(unittest.TestCase):
 
     def test_dashboard_serves_png_visuals_and_new_preset(self) -> None:
         self.assertIn("computer_use_and_3d", PRESETS)
-        self.assertEqual(len(STAGES), 46)
+        self.assertEqual(len(STAGES), 47)
         with tempfile.TemporaryDirectory() as td:
             rd = Path(td)
             cmd, _ = build_stage_command(
@@ -378,6 +378,78 @@ class TestComputerUseAnd3D(unittest.TestCase):
         err_obj = json.loads(err_s)
         self.assertIn("error", err_obj)
         self.assertIn("BogusKey", err_obj["error"])
+
+    def test_cyan_spaceport_3d_ungraded_visual_showcase_and_scorecard_exclusion(self) -> None:
+        from benchmarks.frontier_scorecard import aggregate_artifacts
+        from benchmarks.suites import runtime as rt
+
+        # Exact prompt verification
+        for section in (
+            'Build a highly detailed, interactive "Cyan Orbital Spaceport" in pure-code Three.js',
+            "1. Art Direction & Color Palette",
+            "2. Deep Space & Orbital Megastructures",
+            "3. Ground Base & Outlying Platforms",
+            "4. Procedural Modeling & Rendering Notes",
+            "5. Living Motion & Atmosphere",
+            "6. Progressive Reveal Opening & One-Shot Camera",
+        ):
+            self.assertIn(section, visual_coding.CYAN_SPACEPORT_PROMPT)
+
+        # effective_max_tokens caps safely across local/cloud and thinking on/off
+        with rt.OpenAICompatClient("http://127.0.0.1:8888/v1", "m", provider="anthropic", effort="medium") as c_cm:
+            self.assertEqual(c_cm.effective_max_tokens(49152), 64000)
+        with rt.OpenAICompatClient("http://127.0.0.1:8888/v1", "m", provider="anthropic", effort="off") as c_co:
+            self.assertEqual(c_co.effective_max_tokens(49152), 49152)
+        with rt.OpenAICompatClient("http://127.0.0.1:8888/v1", "m", provider="local", effort="low") as c_lm:
+            self.assertEqual(c_lm.effective_max_tokens(49152), 24576)
+        with rt.OpenAICompatClient("http://127.0.0.1:8888/v1", "m", provider="local", effort="off") as c_lo:
+            self.assertEqual(c_lo.effective_max_tokens(49152), 32768)
+
+        # Ungraded showcase ALWAYS saves HTML & 3 PNGs even if truncated/length and stays excluded from composites
+        with tempfile.TemporaryDirectory() as td:
+            vis = Path(td) / "visuals"
+            fake_cand = mock.MagicMock()
+            fake_cand.effective_max_tokens.return_value = 64000
+            fake_cand.chat.return_value = {
+                "content": visual_coding._OFFLINE_WEBGL_CUBE_HTML,
+                "finish_reason": "length",
+                "prompt_tokens": 900,
+                "completion_tokens": 64000,
+                "leaks": 0,
+            }
+            res = visual_coding.run_cyan_spaceport_3d(fake_cand, visuals_dir=vis, render_verify=True)
+            self.assertEqual(res["summary"]["state"], "review")
+            self.assertIsNone(res["summary"]["score_pct"])
+            self.assertEqual(res["summary"]["errors"], 0)
+            row = res["rows"][0]
+            self.assertTrue(row["truncated"])
+            self.assertTrue(row["render_ok"])
+            self.assertTrue((vis / row["artifact"]).is_file())
+            self.assertTrue((vis / row["preview_artifact"]).is_file())
+            self.assertTrue((vis / row["orbit_artifact"]).is_file())
+            self.assertTrue((vis / row["zoom_artifact"]).is_file())
+
+            # Excluded from IQ/Gambit composites in frontier_scorecard
+            sc = aggregate_artifacts(
+                model="m",
+                pack="p",
+                gambit_docs={
+                    "cyan_spaceport_3d": res,
+                    "voxel_worlds_re": {
+                        "schema": "openllms-gambit/1.0",
+                        "name": "Voxel Worlds",
+                        "family": "Visual Coding & 3D",
+                        "provenance": "open_reconstructed",
+                        "diagnostic_trait": False,
+                        "summary": {"state": "scored", "n": 8, "score_pct": 75.0, "errors": 0, "leaks": 0},
+                    },
+                },
+            )
+            self.assertEqual(sc["pillars"]["cyan_spaceport_3d"]["state"], "review")
+            self.assertIsNone(sc["pillars"]["cyan_spaceport_3d"]["score_pct"])
+            self.assertTrue(sc["pillars"]["cyan_spaceport_3d"]["diagnostic_trait"])
+            self.assertEqual(sc["summary"]["gambit_reconstructed_composite"], 75.0)
+            self.assertEqual(sc["summary"]["family_scores_reconstructed"]["Visual Coding & 3D"], 75.0)
 
 
 if __name__ == "__main__":

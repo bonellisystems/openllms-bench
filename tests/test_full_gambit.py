@@ -52,6 +52,7 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 "browser_cua_re",
                 "calendar_bench_re",
                 "code2video_re",
+                "cyan_spaceport_3d",
                 "docker_workspace_extractors",
                 "healthbench_rubric",
                 "livecode_local",
@@ -132,8 +133,8 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         self.assertEqual(sc["summary"]["family_scores_reconstructed"]["Visual Coding & 3D"], 75.0)
 
     def test_dashboard_exposes_46_atomic_zero_overlap_stages_with_docker_and_open_re(self) -> None:
-        self.assertEqual(len(GAMBIT_CATALOG), 22)
-        self.assertEqual(len(STAGES), 46)
+        self.assertEqual(len(GAMBIT_CATALOG), 23)
+        self.assertEqual(len(STAGES), 47)
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             with DashboardServerHandle(
@@ -145,7 +146,7 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 data = client.get("/api/presets").json()
                 stages = data["stages"]
                 presets = data["presets"]
-                self.assertEqual(len(stages), 46)
+                self.assertEqual(len(stages), 47)
                 for sid in GAMBIT_CATALOG:
                     self.assertIn(sid, stages)
                 for removed in ("iq_v2", "iq_fast", "iq_headroom", "benchcad_all", "scicode", "enterprise_ops_local"):

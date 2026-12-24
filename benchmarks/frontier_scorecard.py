@@ -1166,15 +1166,17 @@ def aggregate_artifacts(
             total_sample_errors += g_errs
             saw_errors = True
         sc_pct = _finite_num(gs.get("score_pct"))
-        if gs.get("state") != "scored" or sc_pct is None or not (0.0 <= sc_pct <= 100.0) or g_n <= 0 or g_errs > 0:
-            continue
         cat_meta = GAMBIT_CATALOG.get(sid)
         if cat_meta is None:
             # Unknown Gambit suite IDs are untrusted and excluded from every composite average.
             continue
         allowed_ns = {int(cat_meta["fast_n"]), int(cat_meta["default_n"])}
-        if g_n not in allowed_ns:
+        if g_n not in allowed_ns or g_n <= 0 or g_errs > 0:
             continue
+        is_ungraded_review = bool(cat_meta.get("ungraded_visual")) and gs.get("state") == "review"
+        if not is_ungraded_review:
+            if gs.get("state") != "scored" or sc_pct is None or not (0.0 <= sc_pct <= 100.0):
+                continue
         g_cfg = gdoc.get("config") if isinstance(gdoc.get("config"), dict) else {}
         g_jdict = gdoc.get("judge") if isinstance(gdoc.get("judge"), dict) else {}
         raw_jm = gs.get("judge_model") or g_cfg.get("judge_model") or g_jdict.get("model") or ""
@@ -1189,39 +1191,40 @@ def aggregate_artifacts(
                 continue
             if cat_meta.get("requires_judge") and not judge_mdl:
                 continue
-            rub_scores = [
-                float(r["rubric_score"])
-                for r in g_rows
-                if isinstance(r.get("rubric_score"), (int, float))
-                and not isinstance(r.get("rubric_score"), bool)
-                and math.isfinite(r["rubric_score"])
-            ]
-            if len(rub_scores) == g_n:
-                recomp_pct = round(100.0 * sum(rub_scores) / g_n, 2)
-            else:
-                recomp_pct = round(100.0 * sum(1 for r in g_rows if r.get("status") == "pass") / g_n, 2)
-            if abs(sc_pct - recomp_pct) > 0.15:
-                continue
+            if not is_ungraded_review:
+                rub_scores = [
+                    float(r["rubric_score"])
+                    for r in g_rows
+                    if isinstance(r.get("rubric_score"), (int, float))
+                    and not isinstance(r.get("rubric_score"), bool)
+                    and math.isfinite(r["rubric_score"])
+                ]
+                if len(rub_scores) == g_n:
+                    recomp_pct = round(100.0 * sum(rub_scores) / g_n, 2)
+                else:
+                    recomp_pct = round(100.0 * sum(1 for r in g_rows if r.get("status") == "pass") / g_n, 2)
+                if abs(sc_pct - recomp_pct) > 0.15:  # type: ignore[operator]
+                    continue
         # Always derive scoring classification from canonical GAMBIT_CATALOG, never receipt self-claims.
         prov = str(cat_meta["provenance"])
         fam = str(cat_meta["family"])
-        is_trait = bool(cat_meta.get("diagnostic_trait", False))
+        is_trait = bool(cat_meta.get("diagnostic_trait", False)) or is_ungraded_review
         disp_name = str(cat_meta.get("name") or sid)
         gtel = _extract_doc_telemetry(gs)
         _accum_tel(gtel)
         pillars[sid] = {
             "pillar": disp_name,
-            "score_pct": sc_pct,
+            "score_pct": None if is_ungraded_review else sc_pct,
             "n": g_n,
             "source": "full_gambit",
             "provenance": prov,
             "family": fam,
             "diagnostic_trait": is_trait,
             "dsml_leaks": g_leaks,
-            "state": "scored",
+            "state": "review" if is_ungraded_review else "scored",
             **gtel,
         }
-        if not is_trait:
+        if not is_trait and sc_pct is not None:
             if prov in ("upstream_public", "local_sandbox_public", "docker_sandbox_public"):
                 upstream_vals.append(sc_pct)
                 family_upstream[fam].append(sc_pct)

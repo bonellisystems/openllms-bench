@@ -915,12 +915,12 @@ class OpenAICompatClient:
         if self.explicit_max_tokens:
             return self.max_tokens
         base = max(self.max_tokens, int(floor))
+        is_local = self.provider in ("local", "openai-compat")
         if (self.effort or "").lower() not in ("", "default", "off", "none"):
-            is_local = self.provider in ("local", "openai-compat")
             if is_local:
                 return min(24576, max(base + 8192, 12288))
             return min(64000, max(base + 16384, 16384))
-        return base
+        return min(32768, base) if is_local else min(64000, base)
 
     def close(self) -> None:
         self._client.close()
@@ -1373,6 +1373,7 @@ def summarize_rows(
     expected_n: int | None = None,
     grading_mode: str = "",
     judge_model: str = "",
+    review_only: bool = False,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     n = len(rows)
@@ -1422,7 +1423,9 @@ def summarize_rows(
     ]
     count_ok = True if expected_n is None else (n == int(expected_n))
     is_valid = n > 0 and errors == 0 and count_ok
-    if is_valid:
+    if review_only:
+        score_pct = None
+    elif is_valid:
         cont_scores = [
             float(r["rubric_score"])
             for r in rows
@@ -1438,7 +1441,9 @@ def summarize_rows(
         score_pct = None
     tps = round(out_tok / wall_s, 2) if (out_rows > 0 and out_tok > 0 and wall_s > 0) else None
     used_judge = grading_mode == "llm_judge" or bool((extra or {}).get("used_judge"))
-    if meta["provenance"] == "open_reconstructed":
+    if review_only:
+        disclaimer = "Ungraded visual check — HTML and rendered frames saved unconditionally for human inspection; excluded from IQ composites."
+    elif meta["provenance"] == "open_reconstructed":
         disclaimer = "Clean-room zero-Docker reconstructed suite modeled from public benchmark specification."
     elif meta["provenance"] == "docker_sandbox_public":
         if used_judge:
@@ -1478,8 +1483,8 @@ def summarize_rows(
         "avg_prompt_tokens": round(in_tok / in_rows, 1) if in_rows > 0 else None,
         "avg_completion_tokens": round(out_tok / out_rows, 1) if out_rows > 0 else None,
         "tps": tps,
-        "grading_mode": "llm_judge" if used_judge else "deterministic",
-        "state": "scored" if is_valid else "invalid",
+        "grading_mode": "visual_review" if review_only else ("llm_judge" if used_judge else "deterministic"),
+        "state": ("review" if review_only else "scored") if is_valid else "invalid",
     }
     if turns_vals:
         summary["avg_turns"] = round(sum(turns_vals) / len(turns_vals), 2)
