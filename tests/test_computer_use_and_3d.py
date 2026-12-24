@@ -360,6 +360,25 @@ class TestComputerUseAnd3D(unittest.TestCase):
                     all_issues[str(py_path.relative_to(repo_root))] = iss
         self.assertEqual(all_issues, {}, f"Undefined names detected: {all_issues}")
 
+    def test_browser_cua_key_alias_normalization_and_error_return(self) -> None:
+        self.assertEqual(computer_use._normalize_key_chord("Down"), "ArrowDown")
+        self.assertEqual(computer_use._normalize_key_chord("Return"), "Enter")
+        self.assertEqual(computer_use._normalize_key_chord("Ctrl+Return"), "Control+Enter")
+        self.assertEqual(computer_use._normalize_key_chord("esc"), "Escape")
+
+        fake_page = mock.MagicMock()
+        res_s, fin = computer_use._exec_gui_action(fake_page, "press_key", {"key": "Down"})
+        self.assertFalse(fin)
+        self.assertEqual(json.loads(res_s), {"ok": True, "action": "press_key", "key": "ArrowDown"})
+        fake_page.keyboard.press.assert_called_once_with("ArrowDown")
+
+        fake_page.keyboard.press.side_effect = RuntimeError('Keyboard.press: Unknown key: "BogusKey"')
+        err_s, fin2 = computer_use._exec_gui_action(fake_page, "press_key", {"key": "BogusKey"})
+        self.assertFalse(fin2)
+        err_obj = json.loads(err_s)
+        self.assertIn("error", err_obj)
+        self.assertIn("BogusKey", err_obj["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

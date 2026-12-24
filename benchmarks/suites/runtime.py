@@ -919,7 +919,7 @@ class OpenAICompatClient:
             is_local = self.provider in ("local", "openai-compat")
             if is_local:
                 return min(24576, max(base + 8192, 12288))
-            return min(32768, max(base + 16384, 16384))
+            return min(64000, max(base + 16384, 16384))
         return base
 
     def close(self) -> None:
@@ -1237,6 +1237,10 @@ def row_telemetry(rep: dict[str, Any], *, elapsed_s: float | None = None) -> dic
 
 
 _JUDGE_VERDICT_RE = re.compile(r"^\s*\*{0,2}(YES|NO)\*{0,2}\s*[.:!]?\s*(?:\r?\n|$)", re.IGNORECASE)
+_JUDGE_FINAL_LINE_RE = re.compile(
+    r"^\s*(?:(?:final\s+)?(?:verdict|answer)\s*:\s*)?\*{0,2}(YES|NO)\*{0,2}\s*[.:!]?\s*$",
+    re.IGNORECASE,
+)
 
 
 def judge_answer(
@@ -1264,10 +1268,14 @@ def judge_answer(
         {"role": "user", "content": payload_str},
     ]
     last_ans = ""
-    for attempt in range(2):
-        req_msgs = messages if attempt == 0 else (
-            messages + [{"role": "user", "content": "Reply with ONLY one word on the first line: YES or NO."}]
-        )
+    for attempt in range(3):
+        if attempt == 0:
+            req_msgs = messages
+        else:
+            req_msgs = messages + [
+                {"role": "assistant", "content": last_ans or "(invalid response)"},
+                {"role": "user", "content": "Invalid format. Reply with ONLY one word: YES or NO."},
+            ]
         res = judge_client.chat(req_msgs, temperature=0.0, max_tokens=max(64, int(judge_client.max_tokens)))
         if res.get("finish_reason") in ("length", "max_tokens"):
             raise RuntimeError("Judge response truncated at max_tokens")
@@ -1276,6 +1284,13 @@ def judge_answer(
         m = _JUDGE_VERDICT_RE.match(ans)
         if m:
             return m.group(1).upper() == "YES"
+        stripped = ans.strip()
+        if "\n" in stripped:
+            nonempty = [ln for ln in stripped.splitlines() if ln.strip()]
+            if nonempty:
+                m2 = _JUDGE_FINAL_LINE_RE.match(nonempty[-1])
+                if m2:
+                    return m2.group(1).upper() == "YES"
     raise RuntimeError(f"Malformed judge verdict (expected exact YES/NO): {last_ans[:80]!r}")
 
 

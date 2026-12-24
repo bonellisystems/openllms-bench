@@ -619,6 +619,85 @@ class TestCloudFrontierCompat(unittest.TestCase):
         self.assertEqual(mb.options(cloud_off, "svg").max_tokens, 8192)
         self.assertEqual(mb.options(explicit, "ifbench-all").max_tokens, 4096)
 
+    def test_patch5_judge_final_line_max_tokens_and_mlcr_skip(self) -> None:
+        import tempfile
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from benchmarks.suites import GAMBIT_CATALOG, runtime as rt, upstream_public as up
+
+        # 1. judge_answer: multi-line reasoning ending with bare verdict or Final verdict, assistant+user retry, strict rejection
+        fake_j = mock.MagicMock()
+        fake_j.max_tokens = 2048
+        fake_j.model = "judge-m"
+        fake_j.chat.return_value = {"content": "Comparing reference and candidate...\nNO", "finish_reason": "stop"}
+        self.assertFalse(rt.judge_answer("Q?", "ref", "pred", fake_j))
+        fake_j.chat.return_value = {"content": "Checking equivalence.\nFinal verdict: **YES**", "finish_reason": "stop"}
+        self.assertTrue(rt.judge_answer("Q?", "ref", "pred", fake_j))
+        # Retry with assistant + user turn breaks deterministic prose prefix
+        fake_j.chat.reset_mock()
+        fake_j.chat.side_effect = [
+            {"content": "I need to determine if the candidate matches the reference.", "finish_reason": "stop"},
+            {"content": "YES", "finish_reason": "stop"},
+        ]
+        self.assertTrue(rt.judge_answer("Q?", "ref", "pred", fake_j))
+        self.assertEqual(fake_j.chat.call_count, 2)
+        retry_msgs = fake_j.chat.call_args_list[1].args[0]
+        self.assertEqual(retry_msgs[-2]["role"], "assistant")
+        self.assertEqual(retry_msgs[-1]["role"], "user")
+        fake_j.chat.side_effect = None
+        # Single-line hedging must still fail
+        fake_j.chat.return_value = {"content": "YES, but wrong", "finish_reason": "stop"}
+        with self.assertRaises(RuntimeError):
+            rt.judge_answer("Q?", "ref", "pred", fake_j)
+
+        # 2. Cloud effective_max_tokens(32768) -> 49152 while local stays capped at 24576
+        with rt.OpenAICompatClient("http://127.0.0.1:8888/v1", "m", provider="anthropic", effort="medium") as c_cloud:
+            self.assertEqual(c_cloud.effective_max_tokens(32768), 49152)
+            self.assertEqual(c_cloud.effective_max_tokens(16384), 32768)
+        with rt.OpenAICompatClient("http://127.0.0.1:8888/v1", "m", provider="local", effort="medium") as c_loc:
+            self.assertEqual(c_loc.effective_max_tokens(32768), 24576)
+
+        # 3. run_mlcr_aa skips incomplete upstream cases and scores clean cases
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            gdir = cdir / "gambit"
+            gdir.mkdir(parents=True)
+            pq.write_table(
+                pa.table({
+                    "case_uuid": ["good-1", "bad-1", "bad-1"],
+                    "summary_file": ["001.txt", "001.txt", "002.txt"],
+                    "summary_text": ["Patient note ok.", "Valid visit.", ""],
+                }),
+                gdir / "mlcr_cases_summaries.parquet",
+            )
+            pq.write_table(
+                pa.table({
+                    "case_uuid": ["good-1", "bad-1"],
+                    "prompt_id": ["p1", "p2"],
+                    "difficulty": ["Tier 2", "Tier 2"],
+                    "question": ["What is the note?", "Bad case Q?"],
+                    "answer": ["ok", "nope"],
+                }),
+                gdir / "mlcr_questions.parquet",
+            )
+            fake_cand = mock.MagicMock()
+            fake_cand.provider = "anthropic"
+            fake_cand.timeout_s = 60.0
+            fake_cand.effective_max_tokens.return_value = 1536
+            fake_cand.chat.return_value = {"content": "ok", "finish_reason": "stop", "prompt_tokens": 50, "completion_tokens": 5, "leaks": 0}
+            fake_judge = mock.MagicMock()
+            fake_judge.model = "judge-m"
+            fake_judge.max_tokens = 256
+            fake_judge.chat.return_value = {"content": "YES", "finish_reason": "stop"}
+            with (
+                mock.patch.dict(GAMBIT_CATALOG["mlcr_aa"], {"fast_n": 1}),
+                mock.patch.object(up, "download_cached", side_effect=lambda _u, d, filename="": Path(d) / filename),
+            ):
+                res = up.run_mlcr_aa(fake_cand, fast=True, cache_dir=cdir, judge_client=fake_judge)
+            self.assertEqual(res["summary"]["state"], "scored")
+            self.assertEqual(res["summary"]["score_pct"], 100.0)
+            self.assertEqual(res["extra"]["skipped_incomplete_cases"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

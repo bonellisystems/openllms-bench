@@ -924,6 +924,49 @@ def _screenshot_part(png_bytes: bytes) -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
 
 
+_KEY_ALIASES: dict[str, str] = {
+    "return": "Enter",
+    "enter": "Enter",
+    "esc": "Escape",
+    "escape": "Escape",
+    "space": " ",
+    "spacebar": " ",
+    "up": "ArrowUp",
+    "arrow_up": "ArrowUp",
+    "down": "ArrowDown",
+    "arrow_down": "ArrowDown",
+    "left": "ArrowLeft",
+    "arrow_left": "ArrowLeft",
+    "right": "ArrowRight",
+    "arrow_right": "ArrowRight",
+    "del": "Delete",
+    "bs": "Backspace",
+    "backspace": "Backspace",
+    "tab": "Tab",
+    "pageup": "PageUp",
+    "page_up": "PageUp",
+    "pgup": "PageUp",
+    "pagedown": "PageDown",
+    "page_down": "PageDown",
+    "pgdn": "PageDown",
+    "home": "Home",
+    "end": "End",
+    "ctrl": "Control",
+    "cmd": "Meta",
+    "command": "Meta",
+    "opt": "Alt",
+    "option": "Alt",
+}
+
+
+def _normalize_key_chord(raw_key: str) -> str:
+    parts = [p.strip() for p in raw_key.split("+")]
+    if not parts or any(not p for p in parts):
+        return raw_key
+    mapped = [_KEY_ALIASES.get(p.lower(), p) for p in parts]
+    return "+".join(mapped)
+
+
 def _exec_gui_action(page: Any, name: str, args: dict[str, Any]) -> tuple[str, bool]:
     """Execute one normalized [0..1000] GUI tool call against Playwright page. Returns (json_result, finished)."""
     def _px_x(v: Any) -> float | None:
@@ -971,9 +1014,13 @@ def _exec_gui_action(page: Any, name: str, args: dict[str, Any]) -> tuple[str, b
         k = args.get("key")
         if not isinstance(k, str) or not k.strip():
             return json.dumps({"error": "key must be a non-empty string"}), False
-        page.keyboard.press(k.strip())
+        norm_k = _normalize_key_chord(k.strip())
+        try:
+            page.keyboard.press(norm_k)
+        except Exception as exc:
+            return json.dumps({"error": f"press_key failed for {k.strip()!r}: {str(exc)[:160]}"}), False
         page.wait_for_timeout(120)
-        return json.dumps({"ok": True, "action": "press_key", "key": k.strip()}), False
+        return json.dumps({"ok": True, "action": "press_key", "key": norm_k}), False
 
     if name == "scroll":
         x, y = _px_x(args.get("x")), _px_y(args.get("y"))

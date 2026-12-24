@@ -212,7 +212,7 @@ def main() -> int:
         eff_timeout = max(eff_timeout, 900)
     if any(s in stage_ids for s in ("aa_lcr", "mlcr_aa", "gdpval_docker", "aa_briefcase_lite", "atlas_finance_docker")):
         eff_timeout = max(eff_timeout, 600)
-    if any(s in stage_ids for s in ("voxel_worlds_re", "code2video_re", "vials_vision", "mmmu_pro", "healthbench", "livecode_local")):
+    if any(s in stage_ids for s in ("voxel_worlds_re", "aa_3d_re", "code2video_re", "vials_vision", "mmmu_pro", "healthbench", "livecode_local")):
         eff_timeout = max(eff_timeout, 480)
 
     any_failed = False

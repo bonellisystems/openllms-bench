@@ -639,7 +639,7 @@ def run_voxel_worlds_re(
         try:
             rep = client.chat(
                 [{"role": "user", "content": t["prompt"]}],
-                max_tokens=client.effective_max_tokens(16384),
+                max_tokens=client.effective_max_tokens(32768),
             )
             fin = rep.get("finish_reason")
             if fin == "content_filter":
@@ -757,7 +757,7 @@ def run_aa_3d_re(
         try:
             rep = client.chat(
                 [{"role": "user", "content": t["prompt"]}],
-                max_tokens=client.effective_max_tokens(24576),
+                max_tokens=client.effective_max_tokens(32768),
             )
             fin = rep.get("finish_reason")
             if fin == "content_filter":

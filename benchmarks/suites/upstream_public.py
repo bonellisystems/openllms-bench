@@ -1265,7 +1265,13 @@ def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
         cid = str(sr.get("case_uuid") or "")
         if cid:
             visits_by_case[cid].append(sr)
-    case_texts = {cid: _assemble_mlcr_case(vs) for cid, vs in visits_by_case.items()}
+    case_texts: dict[str, str] = {}
+    skipped_incomplete_cases = 0
+    for cid, vs in visits_by_case.items():
+        try:
+            case_texts[cid] = _assemble_mlcr_case(vs)
+        except RuntimeError:
+            skipped_incomplete_cases += 1
 
     # Stratify deterministically across difficulty tiers (Tier 1 Easy, Tier 2 Medium, Tier 3 Hard),
     # then sort picked items by case_uuid so sequential questions share the exact same ~45K-tok prefix!
@@ -1358,7 +1364,7 @@ def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
     return summarize_rows(
         "mlcr_aa", rows, time.perf_counter() - t0, meta=meta,
         expected_n=cap, grading_mode="llm_judge", judge_model=judge_client.model,
-        extra={"used_judge": True, "by_tier": by_tier},
+        extra={"used_judge": True, "by_tier": by_tier, "skipped_incomplete_cases": skipped_incomplete_cases},
     )
 
 
