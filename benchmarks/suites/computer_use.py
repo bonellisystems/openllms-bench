@@ -1082,7 +1082,11 @@ def _run_cua_episode(
                     reason = "task_timeout"
                     break
                 turns += 1
-                send_msgs = _prune_old_screenshots(messages, keep_last=2)
+                has_signed_thinking = (
+                    client.provider == "anthropic"
+                    or any(m.get("role") == "assistant" and m.get("reasoning_details") for m in messages)
+                )
+                send_msgs = messages if has_signed_thinking else _prune_old_screenshots(messages, keep_last=2)
                 rep = client.chat(
                     send_msgs,
                     tools=_CUA_TOOLS,

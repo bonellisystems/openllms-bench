@@ -451,6 +451,53 @@ class TestComputerUseAnd3D(unittest.TestCase):
             self.assertEqual(sc["summary"]["gambit_reconstructed_composite"], 75.0)
             self.assertEqual(sc["summary"]["family_scores_reconstructed"]["Visual Coding & 3D"], 75.0)
 
+    def test_browser_cua_preserves_screenshots_on_anthropic_signed_thinking(self) -> None:
+        import copy
+
+        def _run_4_turns(provider: str, with_rd: bool) -> list[list[dict]]:
+            seen: list[list[dict]] = []
+            rd = [{"type": "thinking", "thinking": "step", "signature": "sig-abc"}] if with_rd else None
+            replies = [
+                {"content": "", "finish_reason": "tool_calls", "reasoning_details": rd, "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "click", "arguments": {"x": 500, "y": 500}}}], "prompt_tokens": 50, "completion_tokens": 10, "leaks": 0}
+                for i in range(1, 4)
+            ] + [
+                {"content": "done", "finish_reason": "tool_calls", "reasoning_details": rd, "tool_calls": [{"id": "c4", "type": "function", "function": {"name": "finish", "arguments": "{}"}}], "prompt_tokens": 50, "completion_tokens": 5, "leaks": 0}
+            ]
+            fake_client = mock.MagicMock()
+            fake_client.send_template_kwargs = False
+            fake_client.provider = provider
+            fake_client.effective_max_tokens.return_value = 16384
+
+            def _chat(msgs, **_kwargs):
+                seen.append(copy.deepcopy(msgs))
+                return replies[len(seen) - 1]
+
+            fake_client.chat.side_effect = _chat
+            row = computer_use._run_cua_episode(fake_client, computer_use.BROWSER_CUA_TASKS[0])
+            self.assertEqual(row["turns"], 4)
+            return seen
+
+        def _count_images_and_omitted(msgs: list[dict]) -> tuple[int, int]:
+            imgs = 0
+            omitted = 0
+            for m in msgs:
+                c = m.get("content")
+                if isinstance(c, list):
+                    imgs += sum(1 for p in c if isinstance(p, dict) and p.get("type") == "image_url")
+                elif isinstance(c, str) and "[earlier screenshot omitted]" in c:
+                    omitted += 1
+            return imgs, omitted
+
+        seen_anth = _run_4_turns("anthropic", with_rd=True)
+        anth_imgs, anth_omitted = _count_images_and_omitted(seen_anth[3])
+        self.assertEqual(anth_imgs, 4)
+        self.assertEqual(anth_omitted, 0)
+
+        seen_loc = _run_4_turns("local", with_rd=False)
+        loc_imgs, loc_omitted = _count_images_and_omitted(seen_loc[3])
+        self.assertEqual(loc_imgs, 2)
+        self.assertEqual(loc_omitted, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
