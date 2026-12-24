@@ -26,12 +26,12 @@ from typing import Any, Callable
 import httpx
 
 try:
-    from ..provider_router import is_cloud_or_strict_openai, is_local_endpoint, redact_secrets
+    from ..provider_router import is_cloud_or_strict_openai, is_local_endpoint, probe_model_max_len, redact_secrets
 except ImportError:
     _BENCH = Path(__file__).resolve().parent.parent
     if str(_BENCH) not in sys.path:
         sys.path.insert(0, str(_BENCH))
-    from provider_router import is_cloud_or_strict_openai, is_local_endpoint, redact_secrets  # type: ignore
+    from provider_router import is_cloud_or_strict_openai, is_local_endpoint, probe_model_max_len, redact_secrets  # type: ignore
 
 DSML_LEAK_RE = re.compile(
     r"(?:<\s*[｜|]\s*DSML\s*[｜|]|<function_calls>|<tool_call>|</tool_call>|<invoke\s+name=|<\|im_end\|>)",
@@ -911,16 +911,22 @@ class OpenAICompatClient:
             trust_env=False,
         )
 
+    def _is_high_context_local(self) -> bool:
+        if not hasattr(self, "_cached_max_model_len"):
+            self._cached_max_model_len = probe_model_max_len(self.base_url, self.model, self.api_key)
+        ctx = self._cached_max_model_len
+        return bool(ctx is not None and ctx >= 131072)
+
     def effective_max_tokens(self, floor: int) -> int:
         if self.explicit_max_tokens:
             return self.max_tokens
         base = max(self.max_tokens, int(floor))
-        is_local = is_local_endpoint(self.provider, self.base_url)
+        is_small_local = is_local_endpoint(self.provider, self.base_url) and not self._is_high_context_local()
         if (self.effort or "").lower() not in ("", "default", "off", "none"):
-            if is_local:
+            if is_small_local:
                 return min(24576, max(base + 8192, 12288))
             return min(64000, max(base + 16384, 16384))
-        return min(32768, base) if is_local else min(64000, base)
+        return min(32768, base) if is_small_local else min(64000, base)
 
     def close(self) -> None:
         self._client.close()

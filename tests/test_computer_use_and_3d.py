@@ -530,6 +530,70 @@ class TestComputerUseAnd3D(unittest.TestCase):
             remote_cli.close()
             local_cli.close()
 
+    def test_high_context_local_max_tokens_and_thinking_temp(self) -> None:
+        import http.server
+        import sys
+        import threading
+        from benchmarks.provider_router import probe_model_max_len
+        from benchmarks.suites.runtime import OpenAICompatClient
+
+        bench_dir = str(Path(__file__).resolve().parent.parent / "benchmarks")
+        added_path = False
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+            added_path = True
+        import mac_bench
+
+        def _make_server(max_len: int):
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):  # noqa: N802
+                    body = json.dumps({"object": "list", "data": [{"id": "m-local", "max_model_len": max_len}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, _fmt, *_args):
+                    return
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            return srv, th, f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+        srv_big, th_big, url_big = _make_server(1048576)
+        srv_small, th_small, url_small = _make_server(32768)
+        big_cli = OpenAICompatClient(url_big, "m-local", provider="local", effort="max", max_tokens=2048)
+        small_cli = OpenAICompatClient(url_small, "m-local", provider="local", effort="max", max_tokens=2048)
+        try:
+            self.assertEqual(probe_model_max_len(url_big, "m-local"), 1048576)
+            self.assertEqual(probe_model_max_len(url_small, "m-local"), 32768)
+            self.assertEqual(big_cli.effective_max_tokens(32768), 49152)
+            self.assertEqual(small_cli.effective_max_tokens(32768), 24576)
+
+            args_big = SimpleNamespace(
+                provider="local", url=url_big, model="m-local", effort="max",
+                max_tokens=None, timeout=None, concurrency=4, api_key_env="",
+            )
+            args_small = SimpleNamespace(
+                provider="local", url=url_small, model="m-local", effort="max",
+                max_tokens=None, timeout=None, concurrency=4, api_key_env="",
+            )
+            self.assertEqual(mac_bench.options(args_big, "svg").max_tokens, 32768)
+            self.assertEqual(mac_bench.options(args_small, "svg").max_tokens, 16384)
+        finally:
+            big_cli.close()
+            small_cli.close()
+            srv_big.shutdown()
+            srv_small.shutdown()
+            srv_big.server_close()
+            srv_small.server_close()
+            th_big.join(timeout=2.0)
+            th_small.join(timeout=2.0)
+            if added_path and bench_dir in sys.path:
+                sys.path.remove(bench_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

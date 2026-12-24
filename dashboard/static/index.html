@@ -1214,9 +1214,10 @@ function parseModelTaxonomy(entry) {
     version = 'default';
   }
   const packStr = String(entry.pack || '');
-  const qm = packStr.match(/\b(Q\d+(?:_[A-Z0-9]+)+|IQ\d+_[A-Z0-9]+|MXFP4|NVFP4|FP8|FP4|BF16|FP16|EXL[23]|AWQ|GPTQ)\b/i);
+  const qm = packStr.match(/\b(Q\d+(?:_[A-Z0-9]+)+|IQ\d+_[A-Z0-9]+|MXFP4|NVFP4|FP8|FP4|BF16|FP16|EXL[23]|AWQ|GPTQ|Native|Turbo)\b/i);
   if (qm && !version.toLowerCase().includes(qm[1].toLowerCase())) {
-    version = version === 'default' ? qm[1].toUpperCase() : `${version} · ${qm[1].toUpperCase()}`;
+    const qTok = /^(native|turbo)$/i.test(qm[1]) ? _mxCapWord(qm[1]) : qm[1].toUpperCase();
+    version = version === 'default' ? qTok : `${version} · ${qTok}`;
   }
   const rawEff = String(entry.effort || '').trim().toLowerCase();
   const effort = rawEff || 'default';

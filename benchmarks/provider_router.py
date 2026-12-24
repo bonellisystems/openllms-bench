@@ -17,13 +17,17 @@ Supports:
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import threading
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +105,44 @@ def is_cli_provider(provider: str) -> bool:
 def is_cloud_or_strict_openai(provider: str) -> bool:
     """Return True for any non-local provider so vLLM/SGLang chat_template_kwargs are omitted."""
     return (provider or "local") != "local"
+
+
+_MODEL_MAX_LEN_CACHE: dict[tuple[str, str], int | None] = {}
+_MODEL_MAX_LEN_LOCK = threading.Lock()
+
+
+def probe_model_max_len(base_url: str, model: str, api_key: str = "local", timeout_s: float = 3.0) -> int | None:
+    """Query GET /v1/models for max_model_len / context_length with caching; returns None on error."""
+    norm = normalize_v1_url(base_url)
+    if not norm:
+        return None
+    cache_key = (norm, str(model or ""))
+    with _MODEL_MAX_LEN_LOCK:
+        if cache_key in _MODEL_MAX_LEN_CACHE:
+            return _MODEL_MAX_LEN_CACHE[cache_key]
+    max_len: int | None = None
+    try:
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        req = urllib.request.Request(f"{norm}/models", headers=headers, method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, list) and data:
+            chosen = next((item for item in data if isinstance(item, dict) and item.get("id") == model), None)
+            if chosen is None and len(data) == 1 and isinstance(data[0], dict):
+                chosen = data[0]
+            if isinstance(chosen, dict):
+                for key in ("max_model_len", "context_length", "max_context_length"):
+                    val = chosen.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                        max_len = val
+                        break
+    except Exception:
+        max_len = None
+    with _MODEL_MAX_LEN_LOCK:
+        _MODEL_MAX_LEN_CACHE[cache_key] = max_len
+    return max_len
 
 
 def is_local_endpoint(provider: str, url: str = "") -> bool:

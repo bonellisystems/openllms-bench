@@ -130,7 +130,8 @@ def main() -> int:
         ap.error("--concurrency and --timeout must be >= 1")
     if args.max_tokens is not None and args.max_tokens < 1:
         ap.error("--max-tokens must be >= 1")
-    eff_temp = 0.0 if (args.temperature is None and args.provider == "local") else args.temperature
+    eff_is_thinking = str(getattr(args, "effort", "") or "").strip().lower() not in ("", "default", "off", "none")
+    eff_temp = 0.0 if (args.temperature is None and args.provider == "local" and not eff_is_thinking) else args.temperature
     if eff_temp is not None and (not math.isfinite(eff_temp) or not (0.0 <= eff_temp <= 2.0)):
         ap.error("--temperature must be finite and in [0.0, 2.0]")
     if bool(args.judge_url) != bool(args.judge_model) and (args.judge_provider in ("", "local", "openai-compat")):

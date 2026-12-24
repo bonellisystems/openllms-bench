@@ -85,15 +85,23 @@ def options(args, panel):
     is_thinking = eff_low not in ("", "off", "none", "default")
     prov = str(getattr(args, "provider", "local") or "local").strip().lower()
     try:
-        from provider_router import is_local_endpoint
+        from provider_router import is_local_endpoint, probe_model_max_len
     except ImportError:
-        from benchmarks.provider_router import is_local_endpoint
-    is_local = is_local_endpoint(prov, getattr(args, "url", "") or "")
+        from benchmarks.provider_router import is_local_endpoint, probe_model_max_len
+    url_arg = str(getattr(args, "url", "") or "")
+    is_small_local = is_local_endpoint(prov, url_arg)
+    if is_small_local and is_thinking and url_arg:
+        key_env = str(getattr(args, "api_key_env", "") or "")
+        tok = (os.getenv(key_env, "") if key_env else "") or os.getenv("OPENLLMS_API_KEY", "") or "local"
+        if (probe_model_max_len(url_arg, str(getattr(args, "model", "") or ""), tok) or 0) >= 131072:
+            is_small_local = False
     if is_thinking:
-        if key in ("svg", "svg-load", "codeedit"):
-            thinking_floor = 24576 if not is_local else 16384
+        if not is_small_local and eff_low in ("high", "xhigh", "max"):
+            thinking_floor = 32768 if key in ("svg", "svg-load", "codeedit") else 24576
+        elif key in ("svg", "svg-load", "codeedit"):
+            thinking_floor = 24576 if not is_small_local else 16384
         else:
-            thinking_floor = 16384 if not is_local else 12288
+            thinking_floor = 16384 if not is_small_local else 12288
     else:
         thinking_floor = 4096 if eff_low == "default" else default
     opts.max_tokens = args.max_tokens or max(thinking_floor, default)
@@ -791,7 +799,8 @@ def main():
     try:
         if args.command == "run":
             provider = getattr(args, "provider", "local")
-            if args.temperature is None and provider == "local":
+            eff_is_thinking = str(getattr(args, "effort", "") or "").strip().lower() not in ("", "default", "off", "none")
+            if args.temperature is None and provider == "local" and not eff_is_thinking:
                 args.temperature = 0.0
             if (args.temperature is not None and not 0 <= args.temperature <= 2) or not 0 < args.top_p <= 1:
                 parser.error("Invalid sampling")

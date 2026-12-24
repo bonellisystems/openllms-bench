@@ -1021,6 +1021,24 @@ def main() -> int:
     from inspect_ai.log import read_eval_log
     from inspect_ai.model import GenerateConfig, get_model
 
+    if not args.dry_run and not args.from_eval_dir and str(args.effort or "").strip().lower() in ("high", "xhigh", "max"):
+        if not any(a == "--max-tokens" or a.startswith("--max-tokens=") for a in sys.argv[1:]):
+            try:
+                from provider_router import is_local_endpoint, probe_model_max_len, resolve_api_key
+            except ImportError:
+                from benchmarks.provider_router import is_local_endpoint, probe_model_max_len, resolve_api_key
+            high_ctx_ok = not is_local_endpoint(args.provider, args.url)
+            if not high_ctx_ok and args.url:
+                try:
+                    _probe_key = resolve_api_key(args.provider, api_key=args.api_key, api_key_env=args.api_key_env, auth_mode=args.auth_mode)
+                except Exception:
+                    _probe_key = "local"
+                high_ctx_ok = (probe_model_max_len(args.url, args.model, _probe_key) or 0) >= 131072
+            if high_ctx_ok:
+                args.max_tokens = max(int(args.max_tokens), 32768)
+                if not any(a == "--apps-token-limit" or a.startswith("--apps-token-limit=") for a in sys.argv[1:]):
+                    args.apps_token_limit = max(int(args.apps_token_limit), 32768)
+
     full_tier_specs = _build_tasks(args.tier, args)
     expected_pillars = sorted({s.get("pillar_group") or s["id"] for s in full_tier_specs})
     expected_components: dict[str, list[str]] = defaultdict(list)
