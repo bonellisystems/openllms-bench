@@ -185,6 +185,129 @@
   .muted { color: var(--muted); }
   .mono { font-family: var(--mono); }
   .empty { padding: 24px; text-align: center; color: var(--muted); background: var(--panel); border: 1px dashed var(--border); border-radius: 10px; }
+  /* --- Head-to-Head Comparison Matrix --- */
+  .mx-controls {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .mx-ctrl-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+  .mx-ctrl-field { min-width: 210px; flex: 1 1 210px; max-width: 340px; }
+  .mx-ctrl-field select { padding: 6px 8px; }
+  .mx-toggles { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .mx-toggles label.check-item { margin: 0; padding: 5px 9px; text-transform: none; letter-spacing: 0; font-size: 11px; color: var(--text); }
+  .mx-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .mx-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; border: 1px solid var(--border); background: #0a1020;
+    color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer;
+    transition: border-color .15s, background .15s, color .15s;
+  }
+  .mx-chip:hover { border-color: var(--accent); color: var(--text); }
+  .mx-chip.active { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.55); color: #e0f2fe; }
+  .mx-chip.is-focus { background: rgba(16, 185, 129, 0.18); border-color: #10b981; color: #a7f3d0; box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.35); }
+  .mx-chip-eff { font-family: var(--mono); font-size: 10px; opacity: 0.78; }
+  .mx-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    background: linear-gradient(90deg, rgba(16,185,129,0.12), rgba(56,189,248,0.08));
+    border: 1px solid rgba(56,189,248,0.32); border-radius: 10px; padding: 9px 14px; margin-bottom: 10px;
+    font-size: 12px;
+  }
+  .mx-banner-stats { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-family: var(--mono); font-size: 11px; }
+  .mx-wrap {
+    overflow: auto; max-height: 76vh; background: #080d18;
+    border: 1px solid var(--border); border-radius: 10px;
+  }
+  table.mx-table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
+  table.mx-table th, table.mx-table td {
+    padding: 8px 14px; border-bottom: 1px solid rgba(32,45,77,0.85);
+    text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  table.mx-table thead th {
+    position: sticky; top: 0; z-index: 4; background: #0f172a;
+    color: var(--text); font-size: 12px; font-weight: 700; text-transform: none; letter-spacing: 0;
+    cursor: pointer; border-bottom: 1px solid var(--border); vertical-align: bottom; min-width: 148px;
+  }
+  table.mx-table thead th:hover { background: #16223d; }
+  table.mx-table thead th.mx-metric {
+    position: sticky; left: 0; top: 0; z-index: 6; text-align: left;
+    min-width: 252px; max-width: 300px; cursor: default; background: #0c1324;
+    color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.45px;
+    border-right: 1px solid var(--border);
+  }
+  table.mx-table td.mx-metric {
+    position: sticky; left: 0; z-index: 3; text-align: left;
+    min-width: 252px; max-width: 300px; white-space: normal;
+    background: #0c1324; color: #cbd5e1; border-right: 1px solid var(--border);
+    font-family: var(--sans);
+  }
+  table.mx-table td.mx-val { font-family: var(--mono); color: #dbe7fb; }
+  table.mx-table td.mx-muted { color: #56688f; }
+  table.mx-table .mx-focus-col {
+    border-left: 2px solid #38bdf8 !important;
+    border-right: 2px solid #38bdf8 !important;
+    background: rgba(56, 189, 248, 0.06);
+  }
+  table.mx-table thead th.mx-focus-col {
+    border-top: 2px solid #38bdf8 !important;
+    background: #102542;
+    color: #e0f2fe;
+  }
+  table.mx-table tbody tr:hover td { background: rgba(56, 189, 248, 0.08); }
+  table.mx-table tbody tr:hover td.mx-metric { background: #13203b; }
+  table.mx-table tbody tr.mx-section td {
+    position: sticky; left: 0; background: #0a1122; color: #7dd3fc;
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.9px;
+    padding: 6px 14px; text-align: left; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  }
+  table.mx-table tbody tr.mx-row-focus-win td { background: rgba(16, 185, 129, 0.14) !important; }
+  table.mx-table tbody tr.mx-row-focus-win td.mx-metric {
+    background: #0b2421 !important; border-left: 3px solid #10b981; color: #ecfdf5; font-weight: 700;
+  }
+  table.mx-table tbody tr.mx-row-focus-win td.mx-focus-col {
+    color: #6ee7b7 !important; font-weight: 800; background: rgba(16, 185, 129, 0.22) !important;
+  }
+  table.mx-table tbody tr.mx-row-focus-tie td { background: rgba(56, 189, 248, 0.09) !important; }
+  table.mx-table tbody tr.mx-row-focus-tie td.mx-metric {
+    background: #0c2033 !important; border-left: 3px solid #38bdf8; color: #e0f2fe; font-weight: 700;
+  }
+  table.mx-table tbody tr.mx-row-focus-tie td.mx-focus-col,
+  table.mx-table tbody tr.mx-row-focus-tie td.mx-cell-win {
+    color: #bae6fd !important; font-weight: 700;
+  }
+  table.mx-table td.mx-cell-win { color: #fde68a !important; font-weight: 800; }
+  table.mx-table tr.mx-row-composite td { font-weight: 700; font-size: 13px; border-bottom: 1px solid #2b3d66; }
+  .mx-sub { display: block; font-size: 10px; font-weight: 400; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
+  .mx-delta { display: inline-block; font-size: 10px; margin-left: 5px; font-weight: 600; }
+  .mx-delta.pos { color: #6ee7b7; }
+  .mx-delta.neg { color: #fda4af; }
+  .mx-delta.flat { color: var(--muted); }
+  .mx-badge-win {
+    display: inline-block; margin-left: 6px; padding: 1px 5px; border-radius: 4px;
+    background: rgba(16,185,129,0.22); border: 1px solid rgba(16,185,129,0.55);
+    color: #6ee7b7; font-size: 9px; font-weight: 800; letter-spacing: 0.5px; vertical-align: middle;
+  }
+  .mx-badge-tie {
+    display: inline-block; margin-left: 6px; padding: 1px 5px; border-radius: 4px;
+    background: rgba(56,189,248,0.2); border: 1px solid rgba(56,189,248,0.55);
+    color: #7dd3fc; font-size: 9px; font-weight: 800; letter-spacing: 0.5px; vertical-align: middle;
+  }
+  .mx-badge-focus {
+    display: inline-block; margin-top: 4px; padding: 1px 6px; border-radius: 999px;
+    background: rgba(56,189,248,0.18); border: 1px solid #38bdf8;
+    color: #7dd3fc; font-size: 9px; font-weight: 700; letter-spacing: 0.4px;
+  }
+  .mx-badge-partial {
+    display: inline-block; margin-left: 4px; padding: 1px 5px; border-radius: 999px;
+    background: rgba(245,158,11,0.18); border: 1px solid rgba(245,158,11,0.45);
+    color: #fcd34d; font-size: 9px; font-weight: 700;
+  }
+  .mx-badge-aa {
+    display: inline-block; margin-left: 4px; padding: 1px 5px; border-radius: 999px;
+    background: rgba(245,158,11,0.15); border: 1px solid rgba(245,158,11,0.4);
+    color: #fde68a; font-size: 9px; font-weight: 700;
+  }
+  .mx-col-title { display: block; line-height: 1.25; }
+  .mx-col-meta { display: block; font-size: 10px; font-weight: 400; color: var(--muted); font-family: var(--mono); margin-top: 3px; }
 </style>
 </head>
 <body>
@@ -244,40 +367,94 @@
 
   <!-- TAB 2: LEADERBOARD & FRONTIER COMPARE -->
   <section id="tab-leaderboard" class="tab-pane">
-    <div class="toolbar">
-      <button id="fltAll" class="primary" onclick="setLeaderFilter('all')">All</button>
-      <button id="fltLocal" onclick="setLeaderFilter('local')">Local Models & Quants</button>
-      <button id="fltFrontier" onclick="setLeaderFilter('frontier')">Frontier Baselines</button>
+    <div class="toolbar" style="justify-content:space-between;">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <button id="viewMatrixBtn" class="primary" data-action="leader-view" data-view="matrix">Head-to-Head Matrix</button>
+        <button id="viewCompactBtn" data-action="leader-view" data-view="compact">Compact Table</button>
+        <span style="width:1px; height:22px; background:var(--border); margin:0 2px;"></span>
+        <button id="fltAll" class="primary" onclick="setLeaderFilter('all')">All</button>
+        <button id="fltLocal" onclick="setLeaderFilter('local')">Local Models & Quants</button>
+        <button id="fltFrontier" onclick="setLeaderFilter('frontier')">Frontier Baselines</button>
+      </div>
       <label class="check-item" style="margin:0; text-transform:none; letter-spacing:0;">
         <input type="checkbox" id="showAaRef" onchange="loadLeaderboard()"> Include AA Published Reference (2026-12-19, read-only)
       </label>
     </div>
 
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Model / Pack</th>
-            <th>Transport</th>
-            <th>Headroom v3 (6P)</th>
-            <th>Det (5P)</th>
-            <th>IQ v2</th>
-            <th>Upstream Avg</th>
-            <th>Open-RE Avg</th>
-            <th>IFBench (300)</th>
-            <th>Omniscience</th>
-            <th>Holdout (256)</th>
-            <th>BBEH</th>
-            <th>LiveBench</th>
-            <th>GPQA</th>
-            <th>BFCL (leaks)</th>
-            <th>Solo tok/s</th>
-            <th>Wall</th>
-            <th>Tokens</th>
-          </tr>
-        </thead>
-        <tbody id="leaderboardBody"></tbody>
-      </table>
+    <!-- HEAD-TO-HEAD MATRIX VIEW -->
+    <div id="matrixViewWrap">
+      <div class="mx-controls">
+        <div class="mx-ctrl-row">
+          <div class="mx-ctrl-field">
+            <label for="mxFocusSelect">Benchmark Target (Focus Model)</label>
+            <select id="mxFocusSelect" onchange="onMxFocusChange(this.value)"></select>
+          </div>
+          <div class="mx-ctrl-field" style="max-width:210px; min-width:170px;">
+            <label for="mxSortSelect">Sort Columns</label>
+            <select id="mxSortSelect" onchange="onMxSortChange(this.value)">
+              <option value="focus_first">Focus First</option>
+              <option value="iq_v2">By IQ v2 (High → Low)</option>
+              <option value="headroom_v3">By Headroom v3 (High → Low)</option>
+              <option value="name">By Name (A → Z)</option>
+            </select>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+            <button type="button" class="btn-xs primary" data-action="mx-preset" data-preset="latest">Latest per Model</button>
+            <button type="button" class="btn-xs" data-action="mx-preset" data-preset="1v1">1v1 vs Top Rival</button>
+            <button type="button" class="btn-xs" data-action="mx-preset" data-preset="all">Select All</button>
+            <button type="button" class="btn-xs" data-action="mx-preset" data-preset="clear">Clear Opponents</button>
+          </div>
+        </div>
+        <div class="mx-toggles">
+          <label class="check-item"><input type="checkbox" id="mxHighlightWins" checked onchange="onMxToggleOpt('mxHighlightWins', this.checked)"> Highlight Focus Wins</label>
+          <label class="check-item"><input type="checkbox" id="mxShowDelta" onchange="onMxToggleOpt('mxShowDelta', this.checked)"> Show Δ vs Focus</label>
+          <label class="check-item"><input type="checkbox" id="mxHideEmpty" checked onchange="onMxToggleOpt('mxHideEmpty', this.checked)"> Hide empty rows</label>
+          <label class="check-item"><input type="checkbox" id="mxIncludePartial" checked onchange="onMxToggleOpt('mxIncludePartial', this.checked)"> Include live / partial runs</label>
+        </div>
+        <div>
+          <label style="margin-bottom:5px;">Compare Against <span class="muted" style="text-transform:none; letter-spacing:0;">(click chips to toggle columns · click any column header to make it Focus)</span></label>
+          <div id="mxChipsBar" class="mx-chips"></div>
+        </div>
+      </div>
+
+      <div id="mxScoreBanner" class="mx-banner hidden"></div>
+
+      <div class="mx-wrap">
+        <table class="mx-table">
+          <thead id="matrixTableHead"></thead>
+          <tbody id="matrixTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- COMPACT TABLE VIEW -->
+    <div id="compactTableWrap" class="hidden">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Model / Pack</th>
+              <th>Transport</th>
+              <th>Headroom v3 (6P)</th>
+              <th>Det (5P)</th>
+              <th>IQ v2</th>
+              <th>Upstream Avg</th>
+              <th>Open-RE Avg</th>
+              <th>IFBench (300)</th>
+              <th>Omniscience</th>
+              <th>Holdout (256)</th>
+              <th>BBEH</th>
+              <th>LiveBench</th>
+              <th>GPQA</th>
+              <th>BFCL (leaks)</th>
+              <th>Solo tok/s</th>
+              <th>Wall</th>
+              <th>Tokens</th>
+            </tr>
+          </thead>
+          <tbody id="leaderboardBody"></tbody>
+        </table>
+      </div>
     </div>
 
     <div class="grid-2">
@@ -501,7 +678,7 @@
 </div>
 
 <script>
-let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, docker: { available: false, detail: '' }, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all', sseReloadTimer: null, reqSeq: { export: 0, leaderboard: 0, compare: 0, testRig: 0, docker: 0, env: 0 } };
+let STATE = { rigs: [], locks: { node_locks: {}, active_by_rig: {} }, health: {}, docker: { available: false, detail: '' }, presets: {}, stages: {}, runs: [], leaderboard: [], aaRef: null, filter: 'all', leaderView: 'matrix', mxFocusId: '', mxSelectedIds: [], mxInitialized: false, mxIncludePartial: true, mxHighlightWins: true, mxShowDelta: false, mxHideEmpty: true, mxSort: 'focus_first', openLogs: {}, lastExportText: '', lastExportExt: 'md', selectedRigId: '', envVars: {}, bannerDismissed: false, visItems: [], visFilter: 'all', sseReloadTimer: null, reqSeq: { export: 0, leaderboard: 0, compare: 0, testRig: 0, docker: 0, env: 0 } };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -801,8 +978,514 @@ function setLeaderFilter(f) {
   document.getElementById('fltAll').classList.toggle('primary', f === 'all');
   document.getElementById('fltLocal').classList.toggle('primary', f === 'local');
   document.getElementById('fltFrontier').classList.toggle('primary', f === 'frontier');
+  renderMatrix();
   renderLeaderboard();
   renderScatter();
+}
+
+function setLeaderView(view) {
+  STATE.leaderView = view === 'compact' ? 'compact' : 'matrix';
+  document.getElementById('viewMatrixBtn')?.classList.toggle('primary', STATE.leaderView === 'matrix');
+  document.getElementById('viewCompactBtn')?.classList.toggle('primary', STATE.leaderView === 'compact');
+  document.getElementById('matrixViewWrap')?.classList.toggle('hidden', STATE.leaderView !== 'matrix');
+  document.getElementById('compactTableWrap')?.classList.toggle('hidden', STATE.leaderView !== 'compact');
+  if (STATE.leaderView === 'matrix') renderMatrix();
+}
+
+const MX_STAGE_TO_PILLAR = {
+  iq_humaneval: 'humaneval_rush',
+  iq_apps: 'apps_competition',
+  iq_aime: 'aime_25_26',
+  iq_gpqa: 'gpqa_diamond',
+  iq_mmlu_pro: 'mmlu_pro',
+  iq_bfcl: 'bfcl_v3',
+  iq_ifeval: 'ifeval',
+  iq_bbeh: 'bbeh_extra_hard',
+  iq_livebench: 'livebench',
+  iq_musr: 'musr_deductive',
+};
+
+const MATRIX_ROWS = [
+  { type: 'section', label: 'Composite Indices' },
+  { key: 'continuity_v2', label: 'Frontier IQ v2 (10-Pillar · 1,638)', src: 'top', fmt: 'num', composite: true, higherIsBetter: true },
+  { key: 'headroom_det_5p', label: 'Headroom v3 Det (5-Pillar)', src: 'top', fmt: 'num', composite: true, higherIsBetter: true },
+  { key: 'headroom_v3', label: 'Headroom v3 Full (6-Pillar)', src: 'top', fmt: 'num', composite: true, higherIsBetter: true },
+  { key: 'gambit_upstream', label: 'Gambit Upstream Avg', src: 'top', fmt: 'pct', composite: true, higherIsBetter: true },
+  { key: 'gambit_recon', label: 'Gambit Open-RE Avg', src: 'top', fmt: 'pct', composite: true, higherIsBetter: true },
+
+  { type: 'section', label: 'IQ v2 Pillars (10)' },
+  { key: 'humaneval_rush', label: 'HumanEval-164 Rush', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'apps_competition', label: 'APPS-Competition (30)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'aime_25_26', label: 'AIME 25+26 (60)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'gpqa_diamond', label: 'GPQA Diamond (198)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'mmlu_pro', label: 'MMLU-Pro (200)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'bfcl_v3', label: 'BFCL v3 Tools (256)', src: 'pillar', fmt: 'bfcl', higherIsBetter: true },
+  { key: 'ifeval', label: 'IFEval Strict (200)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'bbeh_extra_hard', label: 'BBEH Extra Hard (230)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'livebench', label: 'LiveBench (150)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'musr_deductive', label: 'MuSR Deductive (150)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+
+  { type: 'section', label: 'Headroom, Quant & Visual Panels' },
+  { key: 'quant_screen', label: 'Paired Screen (64)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'quant_holdout', label: 'Paired Holdout (256)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'ifbench_all', label: 'IFBench (300)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'omniscience_all', label: 'AA-Omniscience (300 · idx / acc / hall)', src: 'pillar', fmt: 'omni', higherIsBetter: true },
+  { key: 'benchcad', label: 'BenchCAD QA (24)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'svg_visual', label: 'Pelican & SVG Visual (8)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+
+  { type: 'section', label: 'Full Gambit — Upstream, Computer Use & 3D' },
+  { key: 'math_500', label: 'MATH-500', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'global_mmlu_lite', label: 'Global-MMLU-Lite', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'aa_lcr', label: 'AA-LCR v1.1 (Long Context)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'mlcr_aa', label: 'MLCR-AA (Medical Long Context)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'healthbench', label: 'HealthBench Hard', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'hle_diamond', label: 'HLE-Diamond (200)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'mmmu_pro', label: 'MMMU-Pro (Vision)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'vials_vision', label: 'VIALS-AA (Vision Science)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'livecode_local', label: 'LiveCodeBench (Local Sandbox)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'screenspot_pro', label: 'ScreenSpot-Pro (GUI Grounding)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'browser_cua_re', label: 'Browser CUA Gym RE (60)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'voxel_worlds_re', label: 'Voxel Worlds 3D (8)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'aa_3d_re', label: 'AA-3D Interactive Scenes RE (12)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'cyan_spaceport_3d', label: 'Cyan Orbital Spaceport (Visual Check)', src: 'pillar', fmt: 'review', comparable: false },
+  { key: 'analyst_agent_re', label: 'AA-AnalystAgent RE (60)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'automation_bench_re', label: 'AutomationBench RE (60)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'calendar_bench_re', label: 'AA-CalendarBench RE (60)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'code2video_re', label: 'Code2Video RE (12)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'personality_bench_re', label: 'PersonalityBench RE (Trait · 60)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+
+  { type: 'section', label: 'Docker Sandbox Suites' },
+  { key: 'mac_terminal', label: 'Terminal-Bench (Docker)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'mac_science', label: 'Terminal-Bench-Science (Docker)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'mac_enterprise', label: 'EnterpriseOps-Gym (Docker)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'mac_codeedit', label: 'BenchCAD Edit-Bench (Docker 3D IoU)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'gdpval_docker', label: 'GDPval-AA (Docker)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'aa_briefcase_lite', label: 'AA-Briefcase-Lite (Docker)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'atlas_finance_docker', label: 'ATLAS-Finance (Docker)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+  { key: 'swebench_verified_docker', label: 'SWE-bench Verified (Docker)', src: 'pillar', fmt: 'pct', higherIsBetter: true },
+
+  { type: 'section', label: 'Speed & Telemetry (Info Only)' },
+  { key: 'solo_off_median_tps', label: 'Solo c=1 Median tok/s', src: 'top', fmt: 'tps', higherIsBetter: true },
+  { key: 'total_wall_s', label: 'Total Wall Time', src: 'tel', fmt: 'dur', comparable: false },
+  { key: 'total_tokens', label: 'Total Tokens', src: 'tel', fmt: 'tok', comparable: false },
+];
+
+function _mxDisplayEffort(eff) {
+  const s = String(eff || '').trim().toLowerCase();
+  if (!s || s === 'default') return '';
+  return s === 'medium' ? 'med' : s;
+}
+function _mxScoreCount(entry) {
+  let cnt = 0;
+  for (const r of MATRIX_ROWS) {
+    if (r.type === 'section') continue;
+    if (r.src === 'pillar' && entry.pillars?.[r.key]) {
+      const v = entry.pillars[r.key].score_pct;
+      if (typeof v === 'number' && Number.isFinite(v)) cnt += 1;
+    }
+  }
+  return cnt;
+}
+function _mxShortLabel(entry) {
+  if (entry.is_aa_ref) return 'AA Top Ref';
+  const base = entry.pack || entry.model || entry.id;
+  return base;
+}
+function buildMatrixEntries() {
+  const baseRows = filteredLeaderboardRows().map(r => ({
+    ...r,
+    is_partial: r.status !== 'done',
+    is_aa_ref: false,
+    pillars: r.pillars || {},
+    telemetry: r.telemetry || {},
+  }));
+  const seenIds = new Set(baseRows.map(r => r.id));
+
+  if (STATE.mxIncludePartial) {
+    for (const run of STATE.runs || []) {
+      if (seenIds.has(run.id)) continue;
+      if (STATE.filter === 'local' && run.is_frontier_baseline) continue;
+      if (STATE.filter === 'frontier' && !run.is_frontier_baseline) continue;
+      const sc = run.summary?.scorecard_summary || {};
+      const rawPillars = run.summary?.pillars || {};
+      const pillars = {};
+      for (const [pk, pv] of Object.entries(rawPillars)) {
+        if (!pv || typeof pv !== 'object') continue;
+        if (pv.state === 'review' || pk === 'cyan_spaceport_3d') {
+          pillars[pk] = { score_pct: null, state: 'review', n: pv.n, wall_s: pv.wall_s, total_tokens: pv.total_tokens };
+        } else if (typeof pv.score_pct === 'number' && Number.isFinite(pv.score_pct)) {
+          pillars[pk] = { ...pv };
+        }
+      }
+      for (const st of run.stage_progress || []) {
+        if (st.status !== 'done') continue;
+        const pk = MX_STAGE_TO_PILLAR[st.stage] || st.stage;
+        if (pillars[pk]) continue;
+        if (pk === 'cyan_spaceport_3d') {
+          pillars[pk] = { score_pct: null, state: 'review', n: st.total || 1, wall_s: st.wall_s, total_tokens: (st.prompt_tokens || 0) + (st.completion_tokens || 0) };
+        } else if (typeof st.score_pct === 'number' && Number.isFinite(st.score_pct)) {
+          pillars[pk] = {
+            score_pct: st.score_pct,
+            n: st.completed || st.total,
+            dsml_leaks: st.leaks || 0,
+            wall_s: st.wall_s,
+            total_tokens: (st.prompt_tokens || 0) + (st.completion_tokens || 0),
+          };
+        }
+      }
+      const hasAny = Object.keys(pillars).length > 0 || typeof sc.continuity_v2_composite === 'number';
+      if (!hasAny) continue;
+      const stageWall = (run.stage_progress || []).reduce((a, s) => a + ((typeof s.wall_s === 'number' && s.wall_s > 0) ? s.wall_s : 0), 0);
+      const stageTok = (run.stage_progress || []).reduce((a, s) => a + (Number(s.prompt_tokens) || 0) + (Number(s.completion_tokens) || 0), 0);
+      const tel = sc.telemetry && (sc.telemetry.total_wall_s || sc.telemetry.total_tokens)
+        ? sc.telemetry
+        : { total_wall_s: stageWall || null, total_tokens: stageTok || null };
+      baseRows.push({
+        id: run.id,
+        rig_id: run.rig_id,
+        provider: run.provider,
+        transport: run.transport,
+        model: run.model,
+        pack: run.pack || run.model,
+        wave: run.wave || '',
+        effort: run.options?.effort || 'default',
+        status: run.status,
+        is_frontier_baseline: !!run.is_frontier_baseline,
+        is_partial: run.status !== 'done',
+        is_aa_ref: false,
+        continuity_v2: sc.continuity_v2_composite ?? null,
+        headroom_det_5p: sc.headroom_v3_deterministic_composite ?? null,
+        headroom_v3: sc.headroom_v3_composite ?? null,
+        gambit_upstream: sc.gambit_upstream_composite ?? null,
+        gambit_recon: sc.gambit_reconstructed_composite ?? null,
+        solo_off_median_tps: run.summary?.speed?.solo_off_median_tps ?? null,
+        pillars,
+        telemetry: tel,
+        finished_at: run.finished_at || run.updated_at || run.started_at || '',
+      });
+    }
+  }
+
+  if (STATE.aaRef && Array.isArray(STATE.aaRef.benchmarks)) {
+    const aaPillars = {};
+    for (const b of STATE.aaRef.benchmarks) {
+      if (b && b.id && typeof b.score_pct === 'number' && Number.isFinite(b.score_pct)) {
+        aaPillars[b.id] = { score_pct: b.score_pct };
+      }
+    }
+    baseRows.push({
+      id: '__aa_ref__',
+      rig_id: 'AA Ref',
+      model: 'AA Top Published Ref',
+      pack: 'AA Top Published Ref',
+      effort: '',
+      status: 'ref',
+      is_frontier_baseline: true,
+      is_partial: false,
+      is_aa_ref: true,
+      continuity_v2: null,
+      headroom_det_5p: null,
+      headroom_v3: null,
+      gambit_upstream: null,
+      gambit_recon: null,
+      solo_off_median_tps: null,
+      pillars: aaPillars,
+      telemetry: {},
+      finished_at: '',
+    });
+  }
+  return baseRows;
+}
+
+function pickLatestPerModel(entries) {
+  const best = new Map();
+  for (const e of entries) {
+    if (e.is_aa_ref) continue;
+    const key = String(e.model || e.pack || e.id).trim().toLowerCase();
+    const scoreN = _mxScoreCount(e);
+    const doneRank = e.status === 'done' ? 1 : 0;
+    const cur = best.get(key);
+    if (!cur) { best.set(key, { e, scoreN, doneRank }); continue; }
+    const better = scoreN > cur.scoreN
+      || (scoreN === cur.scoreN && doneRank > cur.doneRank)
+      || (scoreN === cur.scoreN && doneRank === cur.doneRank && String(e.finished_at || '') > String(cur.e.finished_at || ''));
+    if (better) best.set(key, { e, scoreN, doneRank });
+  }
+  const ids = Array.from(best.values()).map(v => v.e.id);
+  if (entries.some(e => e.is_aa_ref)) ids.push('__aa_ref__');
+  return ids;
+}
+
+function ensureMxDefaults(entries) {
+  const validIds = new Set(entries.map(e => e.id));
+  if (!entries.length) { STATE.mxFocusId = ''; STATE.mxSelectedIds = []; return; }
+  if (!STATE.mxInitialized) {
+    const picked = pickLatestPerModel(entries);
+    STATE.mxSelectedIds = picked;
+    const focusCandidates = entries.filter(e => picked.includes(e.id) && !e.is_aa_ref);
+    const localPick = focusCandidates.find(e => !e.is_frontier_baseline);
+    const topPick = focusCandidates.slice().sort((a, b) => (_mxScoreCount(b) - _mxScoreCount(a)) || ((b.continuity_v2 || -1) - (a.continuity_v2 || -1)))[0];
+    STATE.mxFocusId = (localPick || topPick || entries[0]).id;
+    STATE.mxInitialized = true;
+    return;
+  }
+  STATE.mxSelectedIds = STATE.mxSelectedIds.filter(id => validIds.has(id));
+  if (!validIds.has(STATE.mxFocusId)) {
+    const nonRef = entries.find(e => !e.is_aa_ref);
+    STATE.mxFocusId = (nonRef || entries[0]).id;
+  }
+  if (STATE.mxFocusId && !STATE.mxSelectedIds.includes(STATE.mxFocusId)) {
+    STATE.mxSelectedIds.unshift(STATE.mxFocusId);
+  }
+}
+
+function getMxNumericValue(entry, row) {
+  if (!entry) return null;
+  if (row.src === 'top') {
+    const v = entry[row.key];
+    return (typeof v === 'number' && Number.isFinite(v)) ? v : null;
+  }
+  if (row.src === 'tel') {
+    const v = entry.telemetry?.[row.key];
+    return (typeof v === 'number' && Number.isFinite(v) && v > 0) ? v : null;
+  }
+  const p = entry.pillars?.[row.key];
+  if (!p) return null;
+  if (row.fmt === 'review') return null;
+  return (typeof p.score_pct === 'number' && Number.isFinite(p.score_pct)) ? p.score_pct : null;
+}
+
+function formatMxCell(entry, row) {
+  if (row.fmt === 'review') {
+    const p = entry.pillars?.[row.key];
+    if (!p) return { text: '—', sub: '', muted: true };
+    return { text: p.state === 'review' ? 'review' : 'saved', sub: p.wall_s ? fmtDur(p.wall_s) : '', muted: false };
+  }
+  const val = getMxNumericValue(entry, row);
+  if (val === null) return { text: '—', sub: '', muted: true };
+  if (row.fmt === 'num') return { text: val.toFixed(2), sub: '', muted: false };
+  if (row.fmt === 'pct') return { text: val.toFixed(2) + '%', sub: '', muted: false };
+  if (row.fmt === 'tps') return { text: val.toFixed(1) + ' tok/s', sub: '', muted: false };
+  if (row.fmt === 'dur') return { text: fmtDur(val) || '—', sub: '', muted: false };
+  if (row.fmt === 'tok') return { text: fmtTok(val) || '—', sub: '', muted: false };
+  if (row.fmt === 'bfcl') {
+    const lk = entry.pillars?.[row.key]?.dsml_leaks;
+    return { text: val.toFixed(2) + '%', sub: (typeof lk === 'number' && lk > 0) ? `${lk} leak${lk === 1 ? '' : 's'}` : '', muted: false };
+  }
+  if (row.fmt === 'omni') {
+    const p = entry.pillars?.[row.key] || {};
+    const acc = (typeof p.accuracy_pct === 'number' && Number.isFinite(p.accuracy_pct)) ? p.accuracy_pct.toFixed(1) + '%' : '';
+    const hall = (typeof p.hallucination_pct === 'number' && Number.isFinite(p.hallucination_pct)) ? p.hallucination_pct.toFixed(1) + '%' : '';
+    return { text: val.toFixed(2) + '%', sub: (acc || hall) ? `${acc || '—'} acc / ${hall || '—'} hall` : '', muted: false };
+  }
+  return { text: String(val), sub: '', muted: false };
+}
+
+function onMxFocusChange(id) {
+  if (!id) return;
+  STATE.mxFocusId = id;
+  if (!STATE.mxSelectedIds.includes(id)) STATE.mxSelectedIds.unshift(id);
+  renderMatrix();
+}
+function onMxSortChange(val) {
+  STATE.mxSort = val || 'focus_first';
+  renderMatrix();
+}
+function onMxToggleOpt(key, checked) {
+  STATE[key] = !!checked;
+  renderMatrix();
+}
+function toggleMxOpponent(id) {
+  if (id === STATE.mxFocusId) return;
+  if (STATE.mxSelectedIds.includes(id)) {
+    STATE.mxSelectedIds = STATE.mxSelectedIds.filter(x => x !== id);
+  } else {
+    STATE.mxSelectedIds = [...STATE.mxSelectedIds, id];
+  }
+  renderMatrix();
+}
+function applyMxPreset(preset) {
+  const entries = buildMatrixEntries();
+  if (preset === 'latest') {
+    STATE.mxSelectedIds = pickLatestPerModel(entries);
+    if (STATE.mxFocusId && !STATE.mxSelectedIds.includes(STATE.mxFocusId) && entries.some(e => e.id === STATE.mxFocusId)) {
+      STATE.mxSelectedIds.unshift(STATE.mxFocusId);
+    }
+  } else if (preset === '1v1') {
+    const rivals = entries.filter(e => e.id !== STATE.mxFocusId && !e.is_aa_ref);
+    rivals.sort((a, b) => (_mxScoreCount(b) - _mxScoreCount(a)) || ((b.headroom_v3 ?? b.continuity_v2 ?? -1) - (a.headroom_v3 ?? a.continuity_v2 ?? -1)));
+    STATE.mxSelectedIds = STATE.mxFocusId ? [STATE.mxFocusId] : [];
+    if (rivals.length) STATE.mxSelectedIds.push(rivals[0].id);
+  } else if (preset === 'all') {
+    STATE.mxSelectedIds = entries.map(e => e.id);
+  } else if (preset === 'clear') {
+    STATE.mxSelectedIds = STATE.mxFocusId ? [STATE.mxFocusId] : [];
+  }
+  renderMatrix();
+}
+
+function renderMatrix() {
+  const thead = document.getElementById('matrixTableHead');
+  const tbody = document.getElementById('matrixTableBody');
+  const focusSel = document.getElementById('mxFocusSelect');
+  const chipsBar = document.getElementById('mxChipsBar');
+  const banner = document.getElementById('mxScoreBanner');
+  if (!thead || !tbody || !focusSel || !chipsBar || !banner) return;
+
+  const entries = buildMatrixEntries();
+  ensureMxDefaults(entries);
+
+  if (!entries.length) {
+    focusSel.innerHTML = '<option value="">No runs available</option>';
+    chipsBar.innerHTML = '<span class="muted" style="font-size:11px;">Run or import assessments to compare models.</span>';
+    banner.classList.add('hidden');
+    thead.innerHTML = '<tr><th class="mx-metric">Metric / Pillar</th></tr>';
+    tbody.innerHTML = '<tr><td class="mx-metric" style="text-align:center; padding:24px; color:var(--muted);">No scored or partial runs match the current filter.</td></tr>';
+    return;
+  }
+
+  const prevFocus = STATE.mxFocusId;
+  focusSel.innerHTML = entries.filter(e => !e.is_aa_ref).map(e => {
+    const eff = _mxDisplayEffort(e.effort);
+    const meta = [_mxScoreCount(e) + 'p', e.status !== 'done' ? e.status : '', e.id.slice(4, 10)].filter(Boolean).join(' · ');
+    return `<option value="${esc(e.id)}"${e.id === prevFocus ? ' selected' : ''}>${esc(_mxShortLabel(e))}${eff ? ' (' + esc(eff) + ')' : ''} — ${esc(meta)}</option>`;
+  }).join('');
+
+  chipsBar.innerHTML = entries.map(e => {
+    const isFocus = e.id === STATE.mxFocusId;
+    const isActive = STATE.mxSelectedIds.includes(e.id);
+    const eff = _mxDisplayEffort(e.effort);
+    const cls = 'mx-chip' + (isFocus ? ' is-focus' : (isActive ? ' active' : ''));
+    const statusDot = e.is_aa_ref ? '★ ' : (isFocus ? '◎ ' : (e.is_partial ? '◔ ' : ''));
+    const title = isFocus ? 'Current Focus Model (benchmark target)' : (isActive ? 'Click to hide column' : 'Click to add column');
+    return `<button type="button" class="${cls}" data-action="mx-toggle-col" data-run-id="${esc(e.id)}" title="${esc(title)}">${statusDot}${esc(_mxShortLabel(e))}${eff ? ` <span class="mx-chip-eff">${esc(eff)}</span>` : ''}</button>`;
+  }).join('');
+
+  let cols = entries.filter(e => STATE.mxSelectedIds.includes(e.id));
+  if (!cols.length && entries.length) cols = [entries[0]];
+  cols.sort((a, b) => {
+    if (STATE.mxSort === 'focus_first') {
+      if (a.id === STATE.mxFocusId) return -1;
+      if (b.id === STATE.mxFocusId) return 1;
+    }
+    if (STATE.mxSort === 'iq_v2') return (b.continuity_v2 ?? -1) - (a.continuity_v2 ?? -1);
+    if (STATE.mxSort === 'headroom_v3') return (b.headroom_v3 ?? b.headroom_det_5p ?? -1) - (a.headroom_v3 ?? a.headroom_det_5p ?? -1);
+    if (STATE.mxSort === 'name') return _mxShortLabel(a).localeCompare(_mxShortLabel(b));
+    return (_mxScoreCount(b) - _mxScoreCount(a)) || ((b.continuity_v2 ?? -1) - (a.continuity_v2 ?? -1));
+  });
+
+  const focusEntry = cols.find(c => c.id === STATE.mxFocusId) || null;
+
+  thead.innerHTML = '<tr><th class="mx-metric">Metric / Pillar</th>' + cols.map(c => {
+    const isFocus = c.id === STATE.mxFocusId;
+    const eff = _mxDisplayEffort(c.effort);
+    const metaBits = [];
+    if (eff) metaBits.push(eff);
+    metaBits.push(c.is_aa_ref ? 'Published Ref' : `${_mxScoreCount(c)} pillars`);
+    const tag = isFocus ? '<span class="mx-badge-focus">BENCHMARK TARGET</span>'
+      : (c.is_aa_ref ? '<span class="mx-badge-aa">REF</span>'
+      : (c.is_partial ? `<span class="mx-badge-partial">${esc(c.status)}</span>` : ''));
+    return `<th class="${isFocus ? 'mx-focus-col' : ''}" data-action="${c.is_aa_ref ? '' : 'mx-set-focus'}" data-run-id="${esc(c.id)}" title="${c.is_aa_ref ? 'Read-only Artificial Analysis reference' : 'Click to set as Focus Model'}">
+      <span class="mx-col-title">${esc(_mxShortLabel(c))}${tag && !isFocus ? tag : ''}</span>
+      <span class="mx-col-meta">${esc(metaBits.join(' · '))}</span>
+      ${isFocus ? tag : ''}
+    </th>`;
+  }).join('') + '</tr>';
+
+  let wins = 0, ties = 0, losses = 0, sharedRows = 0;
+  let pendingSection = null;
+  let bodyHtml = '';
+  const colSpan = cols.length + 1;
+
+  for (const row of MATRIX_ROWS) {
+    if (row.type === 'section') {
+      pendingSection = row.label;
+      continue;
+    }
+    const vals = cols.map(c => getMxNumericValue(c, row));
+    const hasAnyCell = row.fmt === 'review'
+      ? cols.some(c => !!c.pillars?.[row.key])
+      : vals.some(v => v !== null);
+    if (STATE.mxHideEmpty && !hasAnyCell) continue;
+
+    if (pendingSection) {
+      bodyHtml += `<tr class="mx-section"><td colspan="${colSpan}">${esc(pendingSection)}</td></tr>`;
+      pendingSection = null;
+    }
+
+    const numericPairs = cols.map((c, idx) => ({ id: c.id, v: vals[idx] })).filter(x => x.v !== null);
+    let winIds = new Set();
+    const canCompare = row.comparable !== false && numericPairs.length >= 2;
+    if (canCompare) {
+      const bestVal = row.higherIsBetter === false
+        ? Math.min(...numericPairs.map(x => x.v))
+        : Math.max(...numericPairs.map(x => x.v));
+      winIds = new Set(numericPairs.filter(x => Math.abs(x.v - bestVal) <= 0.005).map(x => x.id));
+    }
+
+    const focusIdx = focusEntry ? cols.findIndex(c => c.id === focusEntry.id) : -1;
+    const focusVal = focusIdx >= 0 ? vals[focusIdx] : null;
+    const focusWonSole = canCompare && focusVal !== null && winIds.has(focusEntry.id) && winIds.size === 1;
+    const focusTied = canCompare && focusVal !== null && winIds.has(focusEntry.id) && winIds.size > 1;
+    const focusLost = canCompare && focusVal !== null && !winIds.has(focusEntry.id);
+    if (canCompare && focusVal !== null) {
+      sharedRows += 1;
+      if (focusWonSole) wins += 1;
+      else if (focusTied) ties += 1;
+      else if (focusLost) losses += 1;
+    }
+
+    const trClasses = [];
+    if (row.composite) trClasses.push('mx-row-composite');
+    if (STATE.mxHighlightWins) {
+      if (focusWonSole) trClasses.push('mx-row-focus-win');
+      else if (focusTied) trClasses.push('mx-row-focus-tie');
+    }
+
+    const winBadge = (STATE.mxHighlightWins && focusWonSole)
+      ? '<span class="mx-badge-win">WIN</span>'
+      : ((STATE.mxHighlightWins && focusTied) ? '<span class="mx-badge-tie">TIE</span>' : '');
+
+    bodyHtml += `<tr${trClasses.length ? ` class="${trClasses.join(' ')}"` : ''}>`;
+    bodyHtml += `<td class="mx-metric">${esc(row.label)}${winBadge}</td>`;
+    cols.forEach((c, idx) => {
+      const isFocus = c.id === STATE.mxFocusId;
+      const isWin = canCompare && winIds.has(c.id);
+      const cell = formatMxCell(c, row);
+      const tdCls = ['mx-val'];
+      if (cell.muted) tdCls.push('mx-muted');
+      if (isFocus) tdCls.push('mx-focus-col');
+      if (isWin && !focusWonSole) tdCls.push('mx-cell-win');
+      let deltaHtml = '';
+      if (STATE.mxShowDelta && !isFocus && row.comparable !== false && focusVal !== null && vals[idx] !== null) {
+        const diff = vals[idx] - focusVal;
+        const dCls = Math.abs(diff) <= 0.005 ? 'flat' : (diff > 0 ? 'pos' : 'neg');
+        const unit = row.fmt === 'pct' || row.fmt === 'omni' || row.fmt === 'bfcl' ? ' pp' : '';
+        const txt = Math.abs(diff) <= 0.005 ? '±0.0' : `${diff > 0 ? '+' : ''}${diff.toFixed(1)}${unit}`;
+        deltaHtml = `<span class="mx-delta ${dCls}">(${esc(txt)})</span>`;
+      }
+      bodyHtml += `<td class="${tdCls.join(' ')}">${esc(cell.text)}${deltaHtml}${cell.sub ? `<span class="mx-sub">${esc(cell.sub)}</span>` : ''}</td>`;
+    });
+    bodyHtml += '</tr>';
+  }
+
+  tbody.innerHTML = bodyHtml || `<tr><td colspan="${colSpan}" style="text-align:center; padding:24px; color:var(--muted);">No metrics populated for the selected columns.</td></tr>`;
+
+  if (focusEntry && cols.length >= 2) {
+    banner.classList.remove('hidden');
+    const eff = _mxDisplayEffort(focusEntry.effort);
+    banner.innerHTML = `<div><b>${esc(_mxShortLabel(focusEntry))}${eff ? ` <span class="mono muted">(${esc(eff)})</span>` : ''}</b> vs. ${cols.length - 1} selected opponent${cols.length - 1 === 1 ? '' : 's'} across <b>${sharedRows}</b> comparable metrics</div>
+      <div class="mx-banner-stats">
+        <span class="pill green">WIN: ${wins}</span>
+        <span class="pill cyan">TIE: ${ties}</span>
+        <span class="pill red">BEHIND: ${losses}</span>
+      </div>`;
+  } else if (focusEntry) {
+    banner.classList.remove('hidden');
+    banner.innerHTML = `<div><b>${esc(_mxShortLabel(focusEntry))}</b> — select at least 1 opponent chip above to highlight head-to-head winners.</div>`;
+  } else {
+    banner.classList.add('hidden');
+  }
 }
 
 async function loadLeaderboard() {
@@ -813,6 +1496,7 @@ async function loadLeaderboard() {
     if (seq !== STATE.reqSeq.leaderboard) return;
     STATE.leaderboard = data.rows || [];
     STATE.aaRef = data.aa_reference || null;
+    renderMatrix();
     renderLeaderboard();
     renderScatter();
   } catch (e) {
@@ -1620,6 +2304,10 @@ document.addEventListener('click', ev => {
   else if (act === 'clear-env') clearEnvVar(el.dataset.envName);
   else if (act === 'open-visual') openVisualModal(el.dataset.url, el.dataset.title);
   else if (act === 'load-3d') loadVisual3D(el.closest('.vis-3d-slot'), el.dataset.url, el.dataset.title);
+  else if (act === 'leader-view') setLeaderView(el.dataset.view);
+  else if (act === 'mx-set-focus') onMxFocusChange(el.dataset.runId);
+  else if (act === 'mx-toggle-col') toggleMxOpponent(el.dataset.runId);
+  else if (act === 'mx-preset') applyMxPreset(el.dataset.preset);
   else if (act === 'switch-angle') {
     const slot = el.closest('.vis-3d-slot');
     const img = slot ? slot.querySelector('.vis-3d-preview') : null;
@@ -1710,7 +2398,7 @@ function connectSSE() {
         renderRigs();
       }
       scheduleRunsReload();
-      if (ev.kind === 'run_finished') loadLeaderboard();
+      if (ev.kind === 'run_finished' || ev.kind === 'stage_done') loadLeaderboard();
     }
   };
 }
