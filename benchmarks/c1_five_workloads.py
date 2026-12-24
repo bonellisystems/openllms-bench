@@ -584,10 +584,19 @@ def main() -> int:
         ]
     else:
         off_extra["chat_template_kwargs"] = {"enable_thinking": False}
+        max_mode_extra: dict[str, Any] = {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": args.max_effort, "chat_template_kwargs": {"enable_thinking": True}}
+        try:
+            from provider_router import mlx_reasoning_budget_for_effort, probe_server_owned_by
+        except ImportError:
+            from benchmarks.provider_router import mlx_reasoning_budget_for_effort, probe_server_owned_by
+        if probe_server_owned_by(args.url, args.model, args.api_key) == "mlx-serve":
+            bud = mlx_reasoning_budget_for_effort(args.max_effort)
+            if bud is not None:
+                max_mode_extra["reasoning_budget_tokens"] = bud
         modes = [
             ("off", off_extra),
             ("low", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": True}}),
-            ("max", {"temperature": 1.0, "top_p": 1.0, "reasoning_effort": args.max_effort, "chat_template_kwargs": {"enable_thinking": True}}),
+            ("max", max_mode_extra),
         ]
 
     summary: dict[str, Any] = {"model": args.model, "reps": args.reps, "workloads": {}}

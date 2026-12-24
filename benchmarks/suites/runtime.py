@@ -26,12 +26,26 @@ from typing import Any, Callable
 import httpx
 
 try:
-    from ..provider_router import is_cloud_or_strict_openai, is_local_endpoint, probe_model_max_len, redact_secrets
+    from ..provider_router import (
+        is_cloud_or_strict_openai,
+        is_local_endpoint,
+        mlx_reasoning_budget_for_effort,
+        probe_model_max_len,
+        probe_server_owned_by,
+        redact_secrets,
+    )
 except ImportError:
     _BENCH = Path(__file__).resolve().parent.parent
     if str(_BENCH) not in sys.path:
         sys.path.insert(0, str(_BENCH))
-    from provider_router import is_cloud_or_strict_openai, is_local_endpoint, probe_model_max_len, redact_secrets  # type: ignore
+    from provider_router import (  # type: ignore
+        is_cloud_or_strict_openai,
+        is_local_endpoint,
+        mlx_reasoning_budget_for_effort,
+        probe_model_max_len,
+        probe_server_owned_by,
+        redact_secrets,
+    )
 
 DSML_LEAK_RE = re.compile(
     r"(?:<\s*[｜|]\s*DSML\s*[｜|]|<function_calls>|<tool_call>|</tool_call>|<invoke\s+name=|<\|im_end\|>)",
@@ -911,6 +925,11 @@ class OpenAICompatClient:
             trust_env=False,
         )
 
+    def _server_owned_by(self) -> str:
+        if not hasattr(self, "_cached_owned_by"):
+            self._cached_owned_by = probe_server_owned_by(self.base_url, self.model, self.api_key)
+        return str(self._cached_owned_by or "")
+
     def _is_high_context_local(self) -> bool:
         if not hasattr(self, "_cached_max_model_len"):
             self._cached_max_model_len = probe_model_max_len(self.base_url, self.model, self.api_key)
@@ -971,6 +990,10 @@ class OpenAICompatClient:
             is_on = eff_low not in ("off", "none")
             payload["chat_template_kwargs"] = {"enable_thinking": is_on, "thinking": is_on}
             payload["reasoning_effort"] = "none" if not is_on else eff_low
+            if is_on and self._server_owned_by() == "mlx-serve":
+                bud = mlx_reasoning_budget_for_effort(eff_low)
+                if bud is not None:
+                    payload["reasoning_budget_tokens"] = bud
         elif self.provider == "anthropic" and eff_low in ("off", "none"):
             payload["reasoning_effort"] = "none"
         elif is_oai_reasoning and eff_low in ("off", "none"):

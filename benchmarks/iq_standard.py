@@ -1250,6 +1250,22 @@ def main() -> int:
             flush=True,
         )
         done_items_now = sum(int(r.get("n_scored") or 0) for r in benchmark_rows)
+        if row["pillar_group"] in ("aime_25_26", "musr_deductive"):
+            emit_comp = sum(int(r.get("n_scored") or 0) for r in benchmark_rows if r.get("pillar_group") == row["pillar_group"])
+            emit_tot = sum(int(s["n_target"]) for s in specs if (s.get("pillar_group") or s["id"]) == row["pillar_group"])
+            emitter.emit(
+                "iq_standard",
+                status="running",
+                pillar=bid,
+                completed=emit_comp,
+                total=emit_tot,
+                score_pct=acc,
+                tps=agg_tps,
+                leaks=sum(int(r.get("dsml_leaks") or 0) for r in benchmark_rows),
+                errors=sum(int(r.get("sample_errors") or 0) for r in benchmark_rows),
+                message=f"{bid}: {acc}% ({n_scored}/{spec['n_target']})",
+            )
+            return
         emitter.emit(
             "iq_standard",
             status="running",
@@ -1388,6 +1404,15 @@ def main() -> int:
                 if args.provider == "local":
                     eb = dict(gen_kwargs.get("extra_body") or {})
                     eb["chat_template_kwargs"] = {"enable_thinking": is_on, "thinking": is_on}
+                    if is_on:
+                        try:
+                            from provider_router import mlx_reasoning_budget_for_effort, probe_server_owned_by
+                        except ImportError:
+                            from benchmarks.provider_router import mlx_reasoning_budget_for_effort, probe_server_owned_by
+                        if probe_server_owned_by(target.get("base_url", ""), args.model, target.get("api_key", "")) == "mlx-serve":
+                            bud = mlx_reasoning_budget_for_effort(mapped_effort)
+                            if bud is not None:
+                                eb["reasoning_budget_tokens"] = bud
                     gen_kwargs["extra_body"] = eb
                     gen_kwargs["reasoning_effort"] = mapped_effort
                     effort_sent = True
@@ -1460,17 +1485,97 @@ def main() -> int:
 
             stop_poll = threading.Event()
 
+            def _classify_eval_bid(ef_path: Path) -> str | None:
+                try:
+                    hdr = read_eval_log(str(ef_path), header_only=True)
+                    ev = getattr(hdr, "eval", None)
+                    ds_n = str(getattr(getattr(ev, "dataset", None), "name", "") or "").lower()
+                    t_n = str(getattr(ev, "task", "") or "").lower()
+                except Exception:
+                    return None
+                for key_text in (ds_n, t_n):
+                    if not key_text:
+                        continue
+                    if "humaneval" in key_text:
+                        return "humaneval_rush"
+                    if "apps_comp" in key_text:
+                        return "apps_competition"
+                    if "aime25" in key_text or "aime2025" in key_text or "aime_2025" in key_text:
+                        return "aime2025"
+                    if "aime26" in key_text or "aime2026" in key_text or "aime_2026" in key_text:
+                        return "aime2026"
+                    if "gpqa" in key_text:
+                        return "gpqa_diamond"
+                    if "mmlu_pro" in key_text or "mmlu-pro" in key_text:
+                        return "mmlu_pro"
+                    if "bfcl" in key_text:
+                        return "bfcl_smoke" if "smoke" in key_text else "bfcl_v3"
+                    if "ifeval" in key_text:
+                        return "ifeval"
+                    if "bbeh" in key_text:
+                        return "bbeh_extra_hard"
+                    if "livebench" in key_text:
+                        return "livebench"
+                    if "musr_murder" in key_text:
+                        return "musr_murder_mysteries"
+                    if "musr_object" in key_text:
+                        return "musr_object_placements"
+                    if "musr_team" in key_text:
+                        return "musr_team_allocation"
+                return None
+
             def _poll_eval_progress() -> None:
                 last_n = -1
+                ef_to_bid: dict[Path, str | None] = {}
+                last_stage_counts: dict[str, int] = {}
+                group_buckets: dict[str, tuple[str, list[str], int]] = {}
+                for sp in specs:
+                    sid = sp["id"]
+                    if sid in ("aime2025", "aime2026"):
+                        rep, bkey = "aime2025", "aime"
+                    elif sid.startswith("musr_"):
+                        rep, bkey = "musr_murder_mysteries", "musr"
+                    else:
+                        rep, bkey = sid, sid
+                    if bkey not in group_buckets:
+                        group_buckets[bkey] = (rep, [sid], int(sp["n_target"]))
+                    else:
+                        _rep, sids, tot_b = group_buckets[bkey]
+                        sids.append(sid)
+                        group_buckets[bkey] = (_rep, sids, tot_b + int(sp["n_target"]))
+
                 while not stop_poll.wait(3.0):
                     try:
                         n_done = 0
+                        counts_by_bid: dict[str, int] = defaultdict(int)
                         for ef in log_dir.glob("*.eval"):
-                            if ef.resolve() in existing_evals:
+                            ef_res = ef.resolve()
+                            if ef_res in existing_evals:
                                 continue
-                            if zipfile.is_zipfile(ef):
-                                with zipfile.ZipFile(ef, "r") as zf:
-                                    n_done += sum(1 for nm in zf.namelist() if nm.startswith("samples/") and nm.endswith(".json"))
+                            if not zipfile.is_zipfile(ef):
+                                continue
+                            with zipfile.ZipFile(ef, "r") as zf:
+                                cnt = sum(1 for nm in zf.namelist() if nm.startswith("samples/") and nm.endswith(".json"))
+                            n_done += cnt
+                            bid = ef_to_bid.get(ef_res)
+                            if bid is None:
+                                bid = _classify_eval_bid(ef)
+                                ef_to_bid[ef_res] = bid
+                            if bid:
+                                counts_by_bid[bid] += cnt
+                        for _bkey, (rep_pillar, sids, g_tot) in group_buckets.items():
+                            g_comp = sum(counts_by_bid.get(s, 0) for s in sids)
+                            if g_comp > last_stage_counts.get(rep_pillar, -1) and (g_comp > 0 or rep_pillar in counts_by_bid):
+                                last_stage_counts[rep_pillar] = g_comp
+                                shown = min(g_comp, g_tot)
+                                emitter.emit(
+                                    "iq_standard",
+                                    status="running",
+                                    pillar=rep_pillar,
+                                    completed=shown,
+                                    total=g_tot,
+                                    message=f"{shown}/{g_tot} samples written",
+                                )
                         if n_done > last_n:
                             last_n = n_done
                             emitter.emit(

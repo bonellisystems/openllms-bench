@@ -107,20 +107,20 @@ def is_cloud_or_strict_openai(provider: str) -> bool:
     return (provider or "local") != "local"
 
 
-_MODEL_MAX_LEN_CACHE: dict[tuple[str, str], int | None] = {}
-_MODEL_MAX_LEN_LOCK = threading.Lock()
+_MODEL_INFO_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+_MODEL_INFO_LOCK = threading.Lock()
 
 
-def probe_model_max_len(base_url: str, model: str, api_key: str = "local", timeout_s: float = 3.0) -> int | None:
-    """Query GET /v1/models for max_model_len / context_length with caching; returns None on error."""
+def _probe_model_entry(base_url: str, model: str, api_key: str = "local", timeout_s: float = 3.0) -> dict[str, Any]:
+    """Query GET /v1/models for max_model_len and owned_by with caching; safe on offline/error."""
     norm = normalize_v1_url(base_url)
     if not norm:
-        return None
+        return {"max_model_len": None, "owned_by": ""}
     cache_key = (norm, str(model or ""))
-    with _MODEL_MAX_LEN_LOCK:
-        if cache_key in _MODEL_MAX_LEN_CACHE:
-            return _MODEL_MAX_LEN_CACHE[cache_key]
-    max_len: int | None = None
+    with _MODEL_INFO_LOCK:
+        if cache_key in _MODEL_INFO_CACHE:
+            return dict(_MODEL_INFO_CACHE[cache_key])
+    info: dict[str, Any] = {"max_model_len": None, "owned_by": ""}
     try:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         req = urllib.request.Request(f"{norm}/models", headers=headers, method="GET")
@@ -136,13 +136,37 @@ def probe_model_max_len(base_url: str, model: str, api_key: str = "local", timeo
                 for key in ("max_model_len", "context_length", "max_context_length"):
                     val = chosen.get(key)
                     if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                        max_len = val
+                        info["max_model_len"] = val
                         break
+                info["owned_by"] = str(chosen.get("owned_by") or "").strip().lower()
     except Exception:
-        max_len = None
-    with _MODEL_MAX_LEN_LOCK:
-        _MODEL_MAX_LEN_CACHE[cache_key] = max_len
-    return max_len
+        info = {"max_model_len": None, "owned_by": ""}
+    with _MODEL_INFO_LOCK:
+        _MODEL_INFO_CACHE[cache_key] = info
+    return dict(info)
+
+
+def probe_model_max_len(base_url: str, model: str, api_key: str = "local", timeout_s: float = 3.0) -> int | None:
+    """Query GET /v1/models for max_model_len / context_length with caching; returns None on error."""
+    val = _probe_model_entry(base_url, model, api_key=api_key, timeout_s=timeout_s).get("max_model_len")
+    return val if isinstance(val, int) else None
+
+
+def probe_server_owned_by(base_url: str, model: str, api_key: str = "local", timeout_s: float = 3.0) -> str:
+    """Query GET /v1/models for lowercased owned_by (e.g. 'mlx-serve' or 'dsgb10') with caching."""
+    return str(_probe_model_entry(base_url, model, api_key=api_key, timeout_s=timeout_s).get("owned_by") or "")
+
+
+def mlx_reasoning_budget_for_effort(effort: str) -> int | None:
+    """Map reasoning_effort to mlx-serve's independent reasoning_budget_tokens field."""
+    eff = str(effort or "").strip().lower()
+    if eff == "medium":
+        return 4096
+    if eff == "high":
+        return 16384
+    if eff in ("xhigh", "max"):
+        return -1
+    return None
 
 
 def is_local_endpoint(provider: str, url: str = "") -> bool:

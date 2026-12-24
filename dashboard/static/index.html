@@ -1180,41 +1180,42 @@ function parseModelTaxonomy(entry) {
   }
   const rawModel = String(entry.model || entry.pack || entry.id || '').trim();
   const base = rawModel.includes('/') ? rawModel.split('/').pop() : rawModel;
+  const cleanBase = base.replace(/^hyperion--/i, '');
   let family = '';
   let version = '';
   let m;
-  if ((m = base.match(/^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d+))?(?:-(.+))?$/i))) {
+  if ((m = cleanBase.match(/^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d+))?(?:-(.+))?$/i))) {
     family = `Claude ${_mxCapWord(m[1])}`;
     version = m[3] ? `${m[2]}.${m[3]}` : m[2];
     if (m[4]) version += `-${m[4]}`;
-  } else if ((m = base.match(/^grok[-_ ]?([\d]+(?:\.\d+)*)(?:[-_ ](.+))?$/i))) {
+  } else if ((m = cleanBase.match(/^grok[-_ ]?([\d]+(?:\.\d+)*)(?:[-_ ](.+))?$/i))) {
     family = 'Grok';
     version = m[2] ? `${m[1]}-${m[2]}` : m[1];
-  } else if ((m = base.match(/^gpt[-_ ]?([\d]+(?:\.\d+)*)(?:[-_ ](.+))?$/i))) {
+  } else if ((m = cleanBase.match(/^gpt[-_ ]?([\d]+(?:\.\d+)*)(?:[-_ ](.+))?$/i))) {
     family = 'GPT';
     version = m[2] ? `${m[1]}-${m[2]}` : m[1];
-  } else if ((m = base.match(/^gemini[-_ ]?([\d]+(?:\.\d+)*)(?:[-_ ](.+))?$/i))) {
+  } else if ((m = cleanBase.match(/^gemini[-_ ]?([\d]+(?:\.\d+)*)(?:[-_ ](.+))?$/i))) {
     family = 'Gemini';
     version = m[2] ? `${m[1]}-${m[2]}` : m[1];
-  } else if ((m = base.match(/^deepseek[-_ ]?(.+)$/i))) {
+  } else if ((m = cleanBase.match(/^deepseek[-_ ]?(.+)$/i))) {
     family = 'DeepSeek';
-    version = m[1];
-  } else if ((m = base.match(/^qwen[-_ ]?([\d]+(?:\.\d+)*)[-_ ](.+)$/i))) {
+    version = m[1].replace(/-lossless$/i, '');
+  } else if ((m = cleanBase.match(/^qwen[-_ ]?([\d]+(?:\.\d+)*)[-_ ](.+)$/i))) {
     family = 'Qwen';
     version = `${m[1]}-${m[2]}`;
-  } else if ((m = base.match(/^subq[-_ ]?(savant|snap)[-_ ]?(.+)$/i))) {
+  } else if ((m = cleanBase.match(/^subq[-_ ]?(savant|snap)[-_ ]?(.+)$/i))) {
     const tier = m[1].toLowerCase();
     family = `SubQ ${_mxCapWord(tier)}`;
     version = (tier === 'savant' && m[2].toLowerCase() === 'latest') ? '1.5' : m[2];
-  } else if ((m = base.match(/^subq[-_ ]?(.+)$/i))) {
+  } else if ((m = cleanBase.match(/^subq[-_ ]?(.+)$/i))) {
     family = 'SubQ';
     version = m[1];
   } else {
-    family = base || 'Other';
+    family = cleanBase || 'Other';
     version = 'default';
   }
   const packStr = String(entry.pack || '');
-  const qm = packStr.match(/\b(Q\d+(?:_[A-Z0-9]+)+|IQ\d+_[A-Z0-9]+|MXFP4|NVFP4|FP8|FP4|BF16|FP16|EXL[23]|AWQ|GPTQ|Native|Turbo)\b/i);
+  const qm = packStr.match(/\b(Q\d+(?:_[A-Z0-9]+)+|IQ\d+_[A-Z0-9]+|MXFP4|NVFP4|FP8|FP4|BF16|FP16|EXL[23]|AWQ|GPTQ|Native|Turbo|M5)\b/i);
   if (qm && !version.toLowerCase().includes(qm[1].toLowerCase())) {
     const qTok = /^(native|turbo)$/i.test(qm[1]) ? _mxCapWord(qm[1]) : qm[1].toUpperCase();
     version = version === 'default' ? qTok : `${version} · ${qTok}`;

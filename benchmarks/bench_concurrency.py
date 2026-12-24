@@ -115,6 +115,7 @@ def one_stream(
     api_key: str = "openllms",
     no_template_kwargs: bool = False,
     no_reasoning_effort: bool = False,
+    reasoning_budget_tokens: int | None = None,
     barrier: threading.Barrier | None = None,
 ) -> dict[str, Any]:
     prompt = (
@@ -139,6 +140,8 @@ def one_stream(
             payload["reasoning_effort"] = thinking
         if not no_template_kwargs:
             payload["chat_template_kwargs"] = {"enable_thinking": True}
+        if reasoning_budget_tokens is not None:
+            payload["reasoning_budget_tokens"] = int(reasoning_budget_tokens)
 
     try:
         from provider_router import normalize_v1_url
@@ -287,12 +290,22 @@ def main() -> int:
         except Exception:
             pass
 
+    mlx_bud: int | None = None
+    if not args.no_template_kwargs and backends and args.thinking != "off":
+        try:
+            from provider_router import mlx_reasoning_budget_for_effort, probe_server_owned_by
+        except ImportError:
+            from benchmarks.provider_router import mlx_reasoning_budget_for_effort, probe_server_owned_by
+        if probe_server_owned_by(backends[0], args.model, eff_api_key) == "mlx-serve":
+            mlx_bud = mlx_reasoning_budget_for_effort(args.thinking)
+
     for w in range(args.warmup):
         one_stream(
             backends[w % len(backends)], args.model, -(w + 1),
             max_tok=min(64, args.max_tokens), thinking=args.thinking, temperature=args.temperature,
             api_key=eff_api_key, no_template_kwargs=args.no_template_kwargs,
             no_reasoning_effort=args.no_reasoning_effort,
+            reasoning_budget_tokens=mlx_bud,
         )
 
     rows: list[dict[str, Any]] = []
@@ -310,6 +323,7 @@ def main() -> int:
                         max_tok=args.max_tokens, thinking=args.thinking, temperature=args.temperature,
                         api_key=eff_api_key, no_template_kwargs=args.no_template_kwargs,
                         no_reasoning_effort=args.no_reasoning_effort,
+                        reasoning_budget_tokens=mlx_bud,
                         barrier=barrier,
                     ),
                     tasks,

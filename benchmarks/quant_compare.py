@@ -114,6 +114,23 @@ def request_options(args):
             payload["reasoning_effort"] = "none" if args.effort == "off" else args.effort
         if not no_tk:
             payload["chat_template_kwargs"] = {"enable_thinking": args.effort != "off"}
+            if args.effort not in ("off", "none"):
+                url_arg = str(getattr(args, "url", "") or "")
+                if url_arg:
+                    try:
+                        from provider_router import mlx_reasoning_budget_for_effort, probe_server_owned_by
+                    except ImportError:
+                        from benchmarks.provider_router import mlx_reasoning_budget_for_effort, probe_server_owned_by
+                    tok = (
+                        str(getattr(args, "api_key", "") or "")
+                        or os.environ.get(str(getattr(args, "api_key_env", "") or ""), "")
+                        or os.environ.get("OPENLLMS_API_KEY", "")
+                        or "local"
+                    )
+                    if probe_server_owned_by(url_arg, model, tok) == "mlx-serve":
+                        bud = mlx_reasoning_budget_for_effort(args.effort)
+                        if bud is not None:
+                            payload["reasoning_budget_tokens"] = bud
     return payload
 
 

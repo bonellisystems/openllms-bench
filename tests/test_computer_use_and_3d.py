@@ -594,6 +594,107 @@ class TestComputerUseAnd3D(unittest.TestCase):
             if added_path and bench_dir in sys.path:
                 sys.path.remove(bench_dir)
 
+    def test_mlx_serve_reasoning_budget_and_taxonomy(self) -> None:
+        import http.server
+        import sys
+        import threading
+        from benchmarks.provider_router import mlx_reasoning_budget_for_effort, probe_server_owned_by
+        from benchmarks.suites.runtime import OpenAICompatClient
+
+        bench_dir = str(Path(__file__).resolve().parent.parent / "benchmarks")
+        added_path = False
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+            added_path = True
+        import quant_compare
+
+        self.assertIsNone(mlx_reasoning_budget_for_effort("off"))
+        self.assertIsNone(mlx_reasoning_budget_for_effort("low"))
+        self.assertEqual(mlx_reasoning_budget_for_effort("medium"), 4096)
+        self.assertEqual(mlx_reasoning_budget_for_effort("high"), 16384)
+        self.assertEqual(mlx_reasoning_budget_for_effort("max"), -1)
+
+        def _make_stub(owned_by: str):
+            captured: list[dict] = []
+
+            class _H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):  # noqa: N802
+                    body = json.dumps({
+                        "object": "list",
+                        "data": [{"id": "m-local", "owned_by": owned_by, "max_model_len": 1048576}],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self):  # noqa: N802
+                    ln = int(self.headers.get("Content-Length") or 0)
+                    captured.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+                    body = json.dumps({
+                        "id": "cmpl-1",
+                        "object": "chat.completion",
+                        "model": "m-local",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, _fmt, *_args):
+                    return
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            return srv, th, f"http://127.0.0.1:{srv.server_address[1]}/v1", captured
+
+        s_mlx, t_mlx, u_mlx, cap_mlx = _make_stub("mlx-serve")
+        s_ds, t_ds, u_ds, cap_ds = _make_stub("dsgb10")
+        c_mlx_hi = OpenAICompatClient(u_mlx, "m-local", provider="local", effort="high", max_tokens=2048)
+        c_mlx_max = OpenAICompatClient(u_mlx, "m-local", provider="local", effort="max", max_tokens=2048)
+        c_ds_hi = OpenAICompatClient(u_ds, "m-local", provider="local", effort="high", max_tokens=2048)
+        try:
+            self.assertEqual(probe_server_owned_by(u_mlx, "m-local"), "mlx-serve")
+            self.assertEqual(probe_server_owned_by(u_ds, "m-local"), "dsgb10")
+
+            opts_hi = quant_compare.request_options(SimpleNamespace(
+                provider="local", model="m-local", url=u_mlx, effort="high",
+                max_tokens=2048, temperature=None, top_p=1.0, no_template_kwargs=False,
+            ))
+            opts_max = quant_compare.request_options(SimpleNamespace(
+                provider="local", model="m-local", url=u_mlx, effort="max",
+                max_tokens=2048, temperature=None, top_p=1.0, no_template_kwargs=False,
+            ))
+            opts_ds = quant_compare.request_options(SimpleNamespace(
+                provider="local", model="m-local", url=u_ds, effort="high",
+                max_tokens=2048, temperature=None, top_p=1.0, no_template_kwargs=False,
+            ))
+            self.assertEqual(opts_hi.get("reasoning_budget_tokens"), 16384)
+            self.assertEqual(opts_max.get("reasoning_budget_tokens"), -1)
+            self.assertNotIn("reasoning_budget_tokens", opts_ds)
+
+            c_mlx_hi.chat([{"role": "user", "content": "hi"}])
+            c_mlx_max.chat([{"role": "user", "content": "hi"}])
+            c_ds_hi.chat([{"role": "user", "content": "hi"}])
+            self.assertEqual(cap_mlx[0].get("reasoning_budget_tokens"), 16384)
+            self.assertEqual(cap_mlx[1].get("reasoning_budget_tokens"), -1)
+            self.assertNotIn("reasoning_budget_tokens", cap_ds[0])
+        finally:
+            c_mlx_hi.close()
+            c_mlx_max.close()
+            c_ds_hi.close()
+            for srv, th in ((s_mlx, t_mlx), (s_ds, t_ds)):
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=2.0)
+            if added_path and bench_dir in sys.path:
+                sys.path.remove(bench_dir)
+
 
 if __name__ == "__main__":
     unittest.main()
