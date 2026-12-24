@@ -16,6 +16,7 @@ Supports:
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shlex
@@ -100,6 +101,23 @@ def is_cli_provider(provider: str) -> bool:
 def is_cloud_or_strict_openai(provider: str) -> bool:
     """Return True for any non-local provider so vLLM/SGLang chat_template_kwargs are omitted."""
     return (provider or "local") != "local"
+
+
+def is_local_endpoint(provider: str, url: str = "") -> bool:
+    """Return True for local / LAN OpenAI-compatible servers, False for public cloud endpoints."""
+    prov = (provider or "local").strip().lower()
+    if prov == "local":
+        return True
+    if prov != "openai-compat":
+        return False
+    host = (urllib.parse.urlsplit(url or "").hostname or "").strip().lower()
+    if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    except ValueError:
+        return False
 
 
 def default_auth_mode_for(provider: str) -> str:

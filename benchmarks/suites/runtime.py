@@ -26,12 +26,12 @@ from typing import Any, Callable
 import httpx
 
 try:
-    from ..provider_router import is_cloud_or_strict_openai, redact_secrets
+    from ..provider_router import is_cloud_or_strict_openai, is_local_endpoint, redact_secrets
 except ImportError:
     _BENCH = Path(__file__).resolve().parent.parent
     if str(_BENCH) not in sys.path:
         sys.path.insert(0, str(_BENCH))
-    from provider_router import is_cloud_or_strict_openai, redact_secrets  # type: ignore
+    from provider_router import is_cloud_or_strict_openai, is_local_endpoint, redact_secrets  # type: ignore
 
 DSML_LEAK_RE = re.compile(
     r"(?:<\s*[｜|]\s*DSML\s*[｜|]|<function_calls>|<tool_call>|</tool_call>|<invoke\s+name=|<\|im_end\|>)",
@@ -915,7 +915,7 @@ class OpenAICompatClient:
         if self.explicit_max_tokens:
             return self.max_tokens
         base = max(self.max_tokens, int(floor))
-        is_local = self.provider in ("local", "openai-compat")
+        is_local = is_local_endpoint(self.provider, self.base_url)
         if (self.effort or "").lower() not in ("", "default", "off", "none"):
             if is_local:
                 return min(24576, max(base + 8192, 12288))

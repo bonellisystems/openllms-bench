@@ -84,7 +84,11 @@ def options(args, panel):
     eff_low = str(getattr(args, "effort", "") or "").strip().lower()
     is_thinking = eff_low not in ("", "off", "none", "default")
     prov = str(getattr(args, "provider", "local") or "local").strip().lower()
-    is_local = prov in ("local", "openai-compat")
+    try:
+        from provider_router import is_local_endpoint
+    except ImportError:
+        from benchmarks.provider_router import is_local_endpoint
+    is_local = is_local_endpoint(prov, getattr(args, "url", "") or "")
     if is_thinking:
         if key in ("svg", "svg-load", "codeedit"):
             thinking_floor = 24576 if not is_local else 16384

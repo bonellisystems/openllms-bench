@@ -498,6 +498,38 @@ class TestComputerUseAnd3D(unittest.TestCase):
         self.assertEqual(loc_imgs, 2)
         self.assertEqual(loc_omitted, 2)
 
+    def test_is_local_endpoint_and_remote_compat_max_tokens(self) -> None:
+        from benchmarks.provider_router import is_local_endpoint
+        from benchmarks.suites.runtime import OpenAICompatClient
+
+        self.assertTrue(is_local_endpoint("local", "https://example.com/v1"))
+        self.assertTrue(is_local_endpoint("openai-compat", "http://127.0.0.1:8080/v1"))
+        self.assertTrue(is_local_endpoint("openai-compat", "http://10.1.2.3:8080/v1"))
+        self.assertTrue(is_local_endpoint("openai-compat", "http://studio.local:8080/v1"))
+        self.assertFalse(is_local_endpoint("openai-compat", "https://api.subq.ai/v1"))
+        self.assertFalse(is_local_endpoint("anthropic", ""))
+
+        remote_cli = OpenAICompatClient(
+            "https://api.subq.ai/v1",
+            "subq-savant-latest",
+            provider="openai-compat",
+            effort="medium",
+            max_tokens=2048,
+        )
+        local_cli = OpenAICompatClient(
+            "http://127.0.0.1:8080/v1",
+            "local-model",
+            provider="openai-compat",
+            effort="medium",
+            max_tokens=2048,
+        )
+        try:
+            self.assertEqual(remote_cli.effective_max_tokens(32768), 49152)
+            self.assertEqual(local_cli.effective_max_tokens(32768), 24576)
+        finally:
+            remote_cli.close()
+            local_cli.close()
+
 
 if __name__ == "__main__":
     unittest.main()
