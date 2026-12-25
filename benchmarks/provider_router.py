@@ -107,6 +107,41 @@ def is_cloud_or_strict_openai(provider: str) -> bool:
     return (provider or "local") != "local"
 
 
+_MODEL_PROVIDER_PREFIX_RE = re.compile(
+    r"^(?:openai-api/(?:[a-z0-9_-]+)/|anthropic/|openai/|google/|google-vertex/|xai/|openrouter/)",
+    re.IGNORECASE,
+)
+_MODEL_EXPLICIT_ALIASES: dict[str, str] = {
+    "subq-savant-latest": "subq-savant-1.5",
+    "subq-snap-latest": "subq-snap-1.3",
+}
+_MODEL_SNAPSHOT_SUFFIX_RE = re.compile(r"-(?:20\d{2}-?\d{2}-?\d{2}|latest)$", re.IGNORECASE)
+
+
+def normalize_model_identity(model_id: str) -> str:
+    """Normalize provider routing prefixes and known explicit aliases on a model ID."""
+    raw = str(model_id or "").strip().lower()
+    if not raw:
+        return ""
+    stripped = _MODEL_PROVIDER_PREFIX_RE.sub("", raw)
+    return _MODEL_EXPLICIT_ALIASES.get(stripped, stripped)
+
+
+def models_match_requested(requested: str, served: str) -> bool:
+    """Return False when a provider silently falls back to a different model/version (e.g. 5.6 -> 5.5)."""
+    nr = normalize_model_identity(requested)
+    ns = normalize_model_identity(served)
+    if not nr or not ns:
+        return True
+    if nr == ns:
+        return True
+    nr_s = _MODEL_SNAPSHOT_SUFFIX_RE.sub("", nr)
+    ns_s = _MODEL_SNAPSHOT_SUFFIX_RE.sub("", ns)
+    nr_base = _MODEL_EXPLICIT_ALIASES.get(nr_s, nr_s)
+    ns_base = _MODEL_EXPLICIT_ALIASES.get(ns_s, ns_s)
+    return bool(nr_base and nr_base == ns_base)
+
+
 _MODEL_INFO_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 _MODEL_INFO_LOCK = threading.Lock()
 

@@ -271,8 +271,12 @@ def _sample_is_correct(sample: Any) -> bool:
     return frac is not None and frac >= 1.0
 
 
-def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
-    """Scan all samples in an inspect EvalLog for tokens, leaks, empties, truncations & forensics."""
+def _inspect_log_telemetry(log: Any, expected_model: str = "") -> dict[str, Any]:
+    """Scan all samples in an inspect EvalLog for tokens, leaks, empties, refusals, fallbacks & forensics."""
+    try:
+        from provider_router import models_match_requested
+    except ImportError:
+        from benchmarks.provider_router import models_match_requested
     prompt_tok = 0
     comp_tok = 0
     reasoning_tok = 0
@@ -283,6 +287,10 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
     truncations = 0
     token_limit_kills = 0
     aborted_unknown = 0
+    refusals = 0
+    fallbacks = 0
+    fallback_models: set[str] = set()
+    served_models: set[str] = set()
     sample_errors = 0
     n_samples = 0
     n_scored = 0
@@ -316,20 +324,31 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
         if has_err:
             sample_errors += 1
         out = getattr(sample, "output", None)
+        out_model = str(getattr(out, "model", "") or "").strip() if out is not None else ""
+        if out_model:
+            served_models.add(out_model)
+        is_fallback = bool(expected_model and out_model and not models_match_requested(expected_model, out_model))
+        if is_fallback:
+            fallbacks += 1
+            fallback_models.add(out_model)
         choices = getattr(out, "choices", None) if out is not None else None
         sr = getattr(choices[0], "stop_reason", None) if choices else None
+        sr_low = str(sr or "").strip().lower()
         lim = getattr(sample, "limit", None)
         is_lim_tok = lim is not None and str(getattr(lim, "type", "")) == "token"
-        is_sr_trunc = sr in ("length", "max_tokens")
-        is_sr_abort = sr in ("unknown", "abort")
+        is_sr_trunc = sr_low in ("length", "max_tokens")
+        is_sr_abort = sr_low in ("unknown", "abort")
+        is_sr_refusal = sr_low in ("content_filter", "refusal")
         if is_sr_trunc:
             truncations += 1
         if is_sr_abort:
             aborted_unknown += 1
+        if is_sr_refusal:
+            refusals += 1
         if is_lim_tok:
             token_limit_kills += 1
 
-        frac = _sample_score_fraction(sample)
+        frac = 0.0 if (is_fallback or is_sr_refusal) else _sample_score_fraction(sample)
         if frac is not None:
             n_scored += 1
             if is_sr_trunc or is_lim_tok:
@@ -392,6 +411,10 @@ def _inspect_log_telemetry(log: Any) -> dict[str, Any]:
         "truncations": truncations,
         "aborted_unknown": aborted_unknown,
         "token_limit_kills": token_limit_kills,
+        "refusals": refusals,
+        "fallbacks": fallbacks,
+        "fallback_models": sorted(fallback_models),
+        "served_models": sorted(served_models),
         "forensics": forensics,
         "breakdown": breakdown,
     }
@@ -531,6 +554,8 @@ def _summarize_suite(
             "score_pct": w_score,
             "n": tot_n,
             "wall_clock_s": pg_wall,
+            "refusals": sum(int(r.get("refusals") or 0) for r in rows),
+            "fallbacks": sum(int(r.get("fallbacks") or 0) for r in rows),
             "components": [r["id"] for r in rows],
         }
         pillar_scores.append(w_score)
@@ -1178,7 +1203,7 @@ def main() -> int:
     def record_result(spec: dict[str, Any], log: Any, wall_s: float, *, pipelined: bool = False) -> None:
         bid = spec["id"]
         acc, se, raw_metrics = _primary_metric(log, spec["preferred_metrics"])
-        tel = _inspect_log_telemetry(log)
+        tel = _inspect_log_telemetry(log, expected_model=args.model)
         task_wall = wall_s
         has_own_timing = False
         row_started_at = None
@@ -1203,16 +1228,18 @@ def main() -> int:
             else None
         )
         n_scored = tel["n_scored"]
+        fb_failed = int(tel.get("fallbacks") or 0) > 0
+        eff_acc = None if fb_failed else acc
         row = {
             "id": bid,
             "pillar": spec["pillar"],
             "pillar_group": spec.get("pillar_group") or bid,
             "name": spec["name"],
-            "status": str(log.status),
+            "status": "fallback_failed" if fb_failed else str(log.status),
             "n_target": spec["n_target"],
             "n_scored": n_scored,
             "n_samples": tel["n_samples"],
-            "score_pct": acc,
+            "score_pct": eff_acc,
             "stderr_pct": se,
             "wall_clock_s": task_wall,
             "pipelined": pipelined,
@@ -1231,9 +1258,15 @@ def main() -> int:
             "empty_replies": tel["empty_replies"],
             "truncations": tel["truncations"],
             "token_limit_kills": tel["token_limit_kills"],
+            "refusals": tel["refusals"],
+            "fallbacks": tel["fallbacks"],
+            "fallback_models": tel["fallback_models"],
+            "fallback_failed": fb_failed,
             "sample_errors": tel["sample_errors"],
             "metrics": raw_metrics,
         }
+        if fb_failed and acc is not None:
+            row["raw_score_pct"] = acc
         if bid == "ifeval" and "prompt_strict_acc" in raw_metrics:
             row["prompt_strict_pct"] = raw_metrics["prompt_strict_acc"]
         if tel["breakdown"]:
@@ -1734,6 +1767,9 @@ def main() -> int:
     tot_empty = sum(r["empty_replies"] for r in benchmark_rows)
     tot_trunc = sum(r["truncations"] for r in benchmark_rows)
     tot_lim = sum(r["token_limit_kills"] for r in benchmark_rows)
+    tot_refusals = sum(int(r.get("refusals") or 0) for r in benchmark_rows)
+    tot_fallbacks = sum(int(r.get("fallbacks") or 0) for r in benchmark_rows)
+    tot_fb_models = sorted({m for r in benchmark_rows for m in (r.get("fallback_models") or []) if m})
     tot_err = sum(r["sample_errors"] for r in benchmark_rows)
 
     he_row = results_by_id.get("humaneval_rush")
@@ -1811,6 +1847,9 @@ def main() -> int:
             "empty_replies": tot_empty,
             "truncations": tot_trunc,
             "token_limit_kills": tot_lim,
+            "refusals": tot_refusals,
+            "fallbacks": tot_fallbacks,
+            "fallback_models": tot_fb_models,
             "sample_errors": tot_err,
         },
         "pillars": pillars,

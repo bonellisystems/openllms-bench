@@ -105,7 +105,7 @@ def options(args, panel):
     else:
         thinking_floor = 4096 if eff_low == "default" else default
     opts.max_tokens = args.max_tokens or max(thinking_floor, default)
-    min_to = 900 if is_thinking else 120
+    min_to = 900 if is_thinking else (300 if int(getattr(args, "concurrency", 1) or 1) >= 16 else 120)
     opts.timeout = args.timeout or (900 if panel in AGENTS else max(min_to, opts.max_tokens // 10))
     if panel in AGENTS:
         opts.concurrency = 1
@@ -145,7 +145,37 @@ def overview(run):
     summary = qc.summary(dict(run, rows=rows))
     counts = summary["outcomes"]
     summary["budget_misses"] = sum(counts.get(k, 0) for k in qc.BUDGET_FAILURES)
+    try:
+        from provider_router import models_match_requested
+    except ImportError:
+        from benchmarks.provider_router import models_match_requested
+    req_model = str(run.get("model") or "")
+    fb_models = sorted({
+        str(r["served_model"]).strip()
+        for r in rows
+        if isinstance(r, dict)
+        and isinstance(r.get("served_model"), str)
+        and r["served_model"].strip()
+        and req_model
+        and not models_match_requested(req_model, r["served_model"])
+    })
+    fb_cnt = sum(
+        1 for r in rows
+        if isinstance(r, dict)
+        and isinstance(r.get("served_model"), str)
+        and r["served_model"].strip()
+        and req_model
+        and not models_match_requested(req_model, r["served_model"])
+    )
     failed = any(k in counts for k in ("error", "pending")) or counts.get("timeout", 0) > 0
+    if fb_cnt > 0:
+        for key in ("solved", "solved_per_hour", "output_per_solve", "pass_pct"):
+            summary.pop(key, None)
+        summary["fallbacks"] = fb_cnt
+        summary["fallback_models"] = fb_models
+        summary["fallback_failed"] = True
+        summary["state"] = "fallback_failed"
+        return summary
     if name == "svg-load":
         import mac_load
         for key in ("solved", "solved_per_hour", "output_per_solve", "wall_output_tps"):

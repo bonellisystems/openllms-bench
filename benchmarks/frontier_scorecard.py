@@ -452,6 +452,51 @@ def aggregate_artifacts(
     def _nonneg_int_opt(val: Any) -> int | None:
         return val if (isinstance(val, int) and not isinstance(val, bool) and val >= 0) else None
 
+    try:
+        from .provider_router import models_match_requested
+    except ImportError:
+        from provider_router import models_match_requested  # type: ignore
+
+    def _mac_refusal_fallback_meta(doc_obj: dict[str, Any]) -> dict[str, Any]:
+        s_obj = doc_obj.get("summary") if isinstance(doc_obj.get("summary"), dict) else {}
+        out_obj = s_obj.get("outcomes") if isinstance(s_obj.get("outcomes"), dict) else {}
+        r_list = doc_obj.get("rows") if isinstance(doc_obj.get("rows"), list) else []
+        ref_out = (_nonneg_int_opt(out_obj.get("content_filter")) or 0) + (_nonneg_int_opt(out_obj.get("refused")) or 0)
+        ref_rows = sum(
+            1 for r in r_list
+            if isinstance(r, dict) and (r.get("status") in ("content_filter", "refused") or r.get("finish") == "content_filter")
+        )
+        refs = max(ref_out, ref_rows, _nonneg_int_opt(s_obj.get("refusals")) or 0)
+        req_m = str(doc_obj.get("model") or model or "").strip()
+        row_fb_m = {
+            str(r["served_model"]).strip()
+            for r in r_list
+            if isinstance(r, dict)
+            and isinstance(r.get("served_model"), str)
+            and r["served_model"].strip()
+            and req_m
+            and not models_match_requested(req_m, r["served_model"])
+        }
+        row_fb_n = sum(
+            1 for r in r_list
+            if isinstance(r, dict)
+            and isinstance(r.get("served_model"), str)
+            and r["served_model"].strip()
+            and req_m
+            and not models_match_requested(req_m, r["served_model"])
+        )
+        sum_fb_n = _nonneg_int_opt(s_obj.get("fallbacks")) or 0
+        sum_fb_m = {str(m).strip() for m in (s_obj.get("fallback_models") or []) if isinstance(m, str) and m.strip()}
+        fbs = max(row_fb_n, sum_fb_n)
+        fb_m = sorted(row_fb_m | sum_fb_m)
+        fb_fail = bool(fbs > 0 or s_obj.get("state") == "fallback_failed" or s_obj.get("fallback_failed"))
+        return {
+            "refusals": refs,
+            "fallbacks": fbs,
+            "fallback_models": fb_m,
+            "fallback_failed": fb_fail,
+        }
+
     def _extract_doc_telemetry(summ: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         wall = _nonneg_fin(summ.get("wall_s"))
@@ -634,6 +679,14 @@ def aggregate_artifacts(
                     mb_in = sum(_nonneg_int_opt(b.get("prompt_tokens")) or 0 for b in matching_benches)
                     mb_out = sum(_nonneg_int_opt(b.get("completion_tokens")) or 0 for b in matching_benches)
                     mb_reas = sum(_nonneg_int_opt(b.get("reasoning_tokens")) or 0 for b in matching_benches)
+                    mb_refs = sum(_nonneg_int_opt(b.get("refusals")) or 0 for b in matching_benches)
+                    mb_fbs = sum(_nonneg_int_opt(b.get("fallbacks")) or 0 for b in matching_benches)
+                    mb_fb_models = sorted({
+                        str(m).strip()
+                        for b in matching_benches
+                        for m in (b.get("fallback_models") or [])
+                        if isinstance(m, str) and m.strip()
+                    })
                     mb_walls = [
                         _nonneg_fin(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"))
                         for b in matching_benches
@@ -645,7 +698,43 @@ def aggregate_artifacts(
                         row_meta["total_tokens"] = mb_in + mb_out
                     if any(w is not None for w in mb_walls):
                         row_meta["wall_s"] = round(max(float(w) for w in mb_walls if w is not None), 2)
+                    row_meta["refusals"] = mb_refs
+                    row_meta["fallbacks"] = mb_fbs
+                    if mb_fb_models:
+                        row_meta["fallback_models"] = mb_fb_models
+                    row_meta["fallback_failed"] = mb_fbs > 0
+                else:
+                    row_meta["refusals"] = _nonneg_int_opt(pdata.get("refusals")) or 0
+                    row_meta["fallbacks"] = _nonneg_int_opt(pdata.get("fallbacks")) or 0
+                    row_meta["fallback_failed"] = bool(row_meta["fallbacks"] > 0)
                 pillars[pid] = row_meta
+
+            for pid, grp_benches in benches_by_group.items():
+                if not pid or pid in pillars:
+                    continue
+                grp_fbs = sum(_nonneg_int_opt(b.get("fallbacks")) or 0 for b in grp_benches)
+                if grp_fbs > 0 or any(b.get("status") == "fallback_failed" or b.get("fallback_failed") for b in grp_benches):
+                    grp_n = sum(_nonneg_int_opt(b.get("n_target") or b.get("n_samples")) or 0 for b in grp_benches)
+                    grp_refs = sum(_nonneg_int_opt(b.get("refusals")) or 0 for b in grp_benches)
+                    grp_fb_m = sorted({
+                        str(m).strip()
+                        for b in grp_benches
+                        for m in (b.get("fallback_models") or [])
+                        if isinstance(m, str) and m.strip()
+                    })
+                    pillars[pid] = {
+                        "pillar": grp_benches[0].get("pillar", pid),
+                        "score_pct": None,
+                        "n": grp_n,
+                        "source": "iq_standard",
+                        "state": "fallback_failed",
+                        "is_fast": is_fast_tier,
+                        "eligible": False,
+                        "refusals": grp_refs,
+                        "fallbacks": grp_fbs,
+                        "fallback_models": grp_fb_m,
+                        "fallback_failed": True,
+                    }
 
         if continuity_v2_composite is None:
             incomplete_v2.append("iq_v2 not complete Tier 2")
@@ -654,8 +743,8 @@ def aggregate_artifacts(
     _headroom_iq_min = {"bbeh_extra_hard": 230, "livebench": 150, "musr_deductive": 150}
     for pid, min_n in _headroom_iq_min.items():
         pd = pillars.get(pid)
-        if not pd:
-            reason = f"{pid}: missing or unscored in iq receipt"
+        if not pd or pd.get("fallback_failed") or pd.get("score_pct") is None:
+            reason = f"{pid}: {'fallback_failed' if (pd and pd.get('fallback_failed')) else 'missing or unscored in iq receipt'}"
             incomplete_det.append(reason)
             incomplete_full.append(reason)
         elif pd.get("is_fast") or int(pd.get("n") or 0) < min_n:
@@ -702,7 +791,26 @@ def aggregate_artifacts(
             total_sample_errors += errs + ifb_timeouts
             saw_errors = True
         panel_ok = (not ifb_panel) or ifb_panel.startswith("ifbench")
-        if state == "scored" and loose_pct is not None and 0.0 <= loose_pct <= 100.0 and n_att > 0:
+        ifb_rf = _mac_refusal_fallback_meta(ifbench_doc)
+        if ifb_rf["fallback_failed"] and panel_ok and n_att > 0:
+            ifb_tel = _extract_doc_telemetry(summ)
+            _accum_tel(ifb_tel)
+            pillars["ifbench_all"] = {
+                "pillar": "IFBench (300)",
+                "score_pct": None,
+                "strict_pct": None,
+                "loose_pct": None,
+                "n": n_att,
+                "source": "mac_bench",
+                "state": "fallback_failed",
+                "eligible": False,
+                **ifb_rf,
+                **ifb_tel,
+            }
+            reason = f"ifbench_all: fallback_failed ({ifb_rf['fallbacks']} fallback responses)"
+            incomplete_det.append(reason)
+            incomplete_full.append(reason)
+        elif state == "scored" and loose_pct is not None and 0.0 <= loose_pct <= 100.0 and n_att > 0:
             eligible_ifb = panel_ok and ifb_counts_ok and (not ifb_smoke) and n_att >= 300 and errs == 0 and ifb_timeouts == 0
             ifb_tel = _extract_doc_telemetry(summ)
             _accum_tel(ifb_tel)
@@ -715,6 +823,7 @@ def aggregate_artifacts(
                 "source": "mac_bench",
                 "state": "scored" if eligible_ifb else "partial",
                 "eligible": eligible_ifb,
+                **ifb_rf,
                 **ifb_tel,
             }
             if not eligible_ifb:
@@ -768,7 +877,27 @@ def aggregate_artifacts(
         judge_mdl = str(raw_judge_mdl).strip() if isinstance(raw_judge_mdl, str) else ""
         panel_ok = (not omni_panel) or omni_panel.startswith("omniscience")
         judge_distinct = bool(judge_mdl) and (not model or judge_mdl.casefold() != model.casefold())
-        if state == "scored" and acc_pct is not None and non_halluc is not None and 0.0 <= acc_pct <= 100.0 and 0.0 <= non_halluc <= 100.0 and n_att > 0:
+        omni_rf = _mac_refusal_fallback_meta(omniscience_doc)
+        if omni_rf["fallback_failed"] and panel_ok and n_att > 0:
+            omni_tel = _extract_doc_telemetry(summ)
+            _accum_tel(omni_tel)
+            pillars["omniscience_all"] = {
+                "pillar": "AA-Omniscience (300)",
+                "score_pct": None,
+                "accuracy_pct": None,
+                "hallucination_pct": None,
+                "non_hallucination_pct": None,
+                "net_pct": None,
+                "judge_model": judge_mdl or None,
+                "n": n_att,
+                "source": "mac_bench",
+                "state": "fallback_failed",
+                "eligible": False,
+                **omni_rf,
+                **omni_tel,
+            }
+            incomplete_full.append(f"omniscience_all: fallback_failed ({omni_rf['fallbacks']} fallback responses)")
+        elif state == "scored" and acc_pct is not None and non_halluc is not None and 0.0 <= acc_pct <= 100.0 and 0.0 <= non_halluc <= 100.0 and n_att > 0:
             aa_idx = compute_aa_omniscience_index(acc_pct, non_halluc)
             eligible_omni = (
                 panel_ok
@@ -793,6 +922,7 @@ def aggregate_artifacts(
                 "source": "mac_bench",
                 "state": "scored" if eligible_omni else "partial",
                 "eligible": eligible_omni,
+                **omni_rf,
                 **omni_tel,
             }
             if not eligible_omni:
@@ -810,13 +940,33 @@ def aggregate_artifacts(
         incomplete_full.append(reason)
     else:
         hm = _extract_holdout_metrics(holdout_doc)
+        h_rf = _mac_refusal_fallback_meta(holdout_doc)
         panel_name = str(holdout_doc.get("panel") or "")
         h_cfg = holdout_doc.get("config")
         is_smoke = bool(h_cfg.get("smoke")) if isinstance(h_cfg, dict) else False
         if not is_smoke and hm.get("error_count", 0) > 0:
             total_sample_errors += int(hm["error_count"])
             saw_errors = True
-        if hm["state"] == "scored" and hm["score_pct"] is not None and 0.0 <= hm["score_pct"] <= 100.0 and hm["n"] > 0:
+        if h_rf["fallback_failed"] and hm["n"] > 0:
+            hs_raw = holdout_doc.get("summary")
+            h_tel = _extract_doc_telemetry(hs_raw) if isinstance(hs_raw, dict) else {}
+            _accum_tel(h_tel)
+            pillars["quant_holdout"] = {
+                "pillar": "Paired Holdout (256)",
+                "score_pct": None,
+                "n": hm["n"],
+                "solved": None,
+                "areas": hm["areas"],
+                "source": hm["source_schema"],
+                "state": "fallback_failed",
+                "eligible": False,
+                **h_rf,
+                **h_tel,
+            }
+            reason = f"quant_holdout: fallback_failed ({h_rf['fallbacks']} fallback responses)"
+            incomplete_det.append(reason)
+            incomplete_full.append(reason)
+        elif hm["state"] == "scored" and hm["score_pct"] is not None and 0.0 <= hm["score_pct"] <= 100.0 and hm["n"] > 0:
             eligible_holdout = hm["n"] == 256 and panel_name == "holdout" and not is_smoke
             hs_raw = holdout_doc.get("summary")
             if not isinstance(hs_raw, dict) and str(holdout_doc.get("schema") or "").startswith("openllms-paired/"):
@@ -835,6 +985,7 @@ def aggregate_artifacts(
                 "source": hm["source_schema"],
                 "state": "scored" if eligible_holdout else "partial",
                 "eligible": eligible_holdout,
+                **h_rf,
                 **h_tel,
             }
             if not eligible_holdout:
@@ -855,12 +1006,26 @@ def aggregate_artifacts(
     # Optional additional Mac panels: screen (64), benchcad, svg_visual
     if screen_doc is not None:
         sm = _extract_holdout_metrics(screen_doc)
+        s_rf = _mac_refusal_fallback_meta(screen_doc)
         s_cfg = screen_doc.get("config")
         s_smoke = bool(s_cfg.get("smoke")) if isinstance(s_cfg, dict) else False
         if not s_smoke and sm.get("error_count", 0) > 0:
             total_sample_errors += int(sm["error_count"])
             saw_errors = True
-        if sm["state"] == "scored" and sm["score_pct"] is not None and sm["n"] > 0:
+        if s_rf["fallback_failed"] and sm["n"] > 0:
+            sc_raw = screen_doc.get("summary")
+            sc_tel = _extract_doc_telemetry(sc_raw) if isinstance(sc_raw, dict) else {}
+            _accum_tel(sc_tel)
+            pillars["quant_screen"] = {
+                "pillar": "Paired Screen (64)",
+                "score_pct": None,
+                "n": sm["n"],
+                "source": sm["source_schema"],
+                "state": "fallback_failed",
+                **s_rf,
+                **sc_tel,
+            }
+        elif sm["state"] == "scored" and sm["score_pct"] is not None and sm["n"] > 0:
             sc_raw = screen_doc.get("summary")
             if not isinstance(sc_raw, dict) and str(screen_doc.get("schema") or "").startswith("openllms-paired/"):
                 try:
@@ -875,12 +1040,14 @@ def aggregate_artifacts(
                 "n": sm["n"],
                 "source": sm["source_schema"],
                 "state": "scored",
+                **s_rf,
                 **sc_tel,
             }
     if benchcad_doc is not None:
         bs_raw = benchcad_doc.get("summary")
         bc_cfg = benchcad_doc.get("config")
         bc_smoke = bool(bc_cfg.get("smoke")) if isinstance(bc_cfg, dict) else False
+        bc_rf = _mac_refusal_fallback_meta(benchcad_doc)
         if isinstance(bs_raw, dict):
             bc_out = bs_raw.get("outcomes") if isinstance(bs_raw.get("outcomes"), dict) else {}
             if not bc_smoke:
@@ -897,7 +1064,19 @@ def aggregate_artifacts(
                 bc_n = len(benchcad_doc["rows"])
             else:
                 bc_n = 0
-            if bs_raw.get("state") == "scored" and bp is not None and 0.0 <= bp <= 100.0 and bc_n > 0:
+            if bc_rf["fallback_failed"] and bc_n > 0:
+                bc_tel = _extract_doc_telemetry(bs_raw)
+                _accum_tel(bc_tel)
+                pillars["benchcad"] = {
+                    "pillar": "BenchCAD QA",
+                    "score_pct": None,
+                    "n": bc_n,
+                    "source": "mac_bench",
+                    "state": "fallback_failed",
+                    **bc_rf,
+                    **bc_tel,
+                }
+            elif bs_raw.get("state") == "scored" and bp is not None and 0.0 <= bp <= 100.0 and bc_n > 0:
                 bc_tel = _extract_doc_telemetry(bs_raw)
                 _accum_tel(bc_tel)
                 pillars["benchcad"] = {
@@ -906,6 +1085,7 @@ def aggregate_artifacts(
                     "n": bc_n,
                     "source": "mac_bench",
                     "state": "scored",
+                    **bc_rf,
                     **bc_tel,
                 }
     if svg_doc is not None:
@@ -914,16 +1094,30 @@ def aggregate_artifacts(
         if srows:
             sv_raw = svg_doc.get("summary")
             sv_tel = _extract_doc_telemetry(sv_raw) if isinstance(sv_raw, dict) else {}
+            sv_rf = _mac_refusal_fallback_meta(svg_doc)
             _accum_tel(sv_tel)
-            pillars["svg_visual"] = {
-                "pillar": "Pelican & SVG Visual (8)",
-                "score_pct": round(100.0 * valid_svg / len(srows), 2),
-                "n": len(srows),
-                "valid_svg": valid_svg,
-                "source": "mac_bench",
-                "state": "review",
-                **sv_tel,
-            }
+            if sv_rf["fallback_failed"]:
+                pillars["svg_visual"] = {
+                    "pillar": "Pelican & SVG Visual (8)",
+                    "score_pct": None,
+                    "n": len(srows),
+                    "valid_svg": 0,
+                    "source": "mac_bench",
+                    "state": "fallback_failed",
+                    **sv_rf,
+                    **sv_tel,
+                }
+            else:
+                pillars["svg_visual"] = {
+                    "pillar": "Pelican & SVG Visual (8)",
+                    "score_pct": round(100.0 * valid_svg / len(srows), 2),
+                    "n": len(srows),
+                    "valid_svg": valid_svg,
+                    "source": "mac_bench",
+                    "state": "review",
+                    **sv_rf,
+                    **sv_tel,
+                }
 
     det_composite: float | None = None
     if not incomplete_det and all(pid in pillars for pid in DETERMINISTIC_HEADROOM_PILLARS):
@@ -1173,8 +1367,34 @@ def aggregate_artifacts(
         allowed_ns = {int(cat_meta["fast_n"]), int(cat_meta["default_n"])}
         if g_n not in allowed_ns or g_n <= 0 or g_errs > 0:
             continue
-        is_ungraded_review = bool(cat_meta.get("ungraded_visual")) and gs.get("state") == "review"
-        if not is_ungraded_review:
+        g_rows = gdoc.get("rows")
+        req_gm = str(gdoc.get("model") or model or "").strip()
+        g_refs = _strict_nonneg_int(gs.get("refusals")) or 0
+        g_fbs = _strict_nonneg_int(gs.get("fallbacks")) or 0
+        g_fb_m: set[str] = {str(m).strip() for m in (gs.get("fallback_models") or []) if isinstance(m, str) and m.strip()}
+        if isinstance(g_rows, list):
+            row_refs = sum(
+                1 for r in g_rows
+                if isinstance(r, dict) and (r.get("status") in ("refused", "content_filter") or r.get("finish_reason") in ("content_filter", "refusal"))
+            )
+            row_fbs = sum(
+                1 for r in g_rows
+                if isinstance(r, dict) and (
+                    r.get("status") == "fallback_fail"
+                    or r.get("model_fallback")
+                    or (isinstance(r.get("served_model"), str) and r["served_model"].strip() and req_gm and not models_match_requested(req_gm, r["served_model"]))
+                )
+            )
+            for r in g_rows:
+                if isinstance(r, dict) and isinstance(r.get("served_model"), str) and r["served_model"].strip():
+                    sm_id = r["served_model"].strip()
+                    if r.get("status") == "fallback_fail" or r.get("model_fallback") or (req_gm and not models_match_requested(req_gm, sm_id)):
+                        g_fb_m.add(sm_id)
+            g_refs = max(g_refs, row_refs)
+            g_fbs = max(g_fbs, row_fbs)
+        is_fb_failed = bool(g_fbs > 0 or gs.get("state") == "fallback_failed" or gs.get("fallback_failed"))
+        is_ungraded_review = bool(cat_meta.get("ungraded_visual")) and gs.get("state") == "review" and not is_fb_failed
+        if not is_ungraded_review and not is_fb_failed:
             if gs.get("state") != "scored" or sc_pct is None or not (0.0 <= sc_pct <= 100.0):
                 continue
         g_cfg = gdoc.get("config") if isinstance(gdoc.get("config"), dict) else {}
@@ -1183,15 +1403,14 @@ def aggregate_artifacts(
         judge_mdl = str(raw_jm).strip() if isinstance(raw_jm, str) else ""
         if model and judge_mdl and judge_mdl.casefold() == model.casefold():
             continue
-        g_rows = gdoc.get("rows")
         if g_rows is not None:
             if not isinstance(g_rows, list) or len(g_rows) != g_n or not _has_unique_row_ids(g_rows):
                 continue
             if any(not isinstance(r, dict) or r.get("status") in ("error", "pending", "timeout") for r in g_rows):
                 continue
-            if cat_meta.get("requires_judge") and not judge_mdl:
+            if cat_meta.get("requires_judge") and not judge_mdl and not is_fb_failed:
                 continue
-            if not is_ungraded_review:
+            if not is_ungraded_review and not is_fb_failed:
                 rub_scores = [
                     float(r["rubric_score"])
                     for r in g_rows
@@ -1214,17 +1433,21 @@ def aggregate_artifacts(
         _accum_tel(gtel)
         pillars[sid] = {
             "pillar": disp_name,
-            "score_pct": None if is_ungraded_review else sc_pct,
+            "score_pct": None if (is_ungraded_review or is_fb_failed) else sc_pct,
             "n": g_n,
             "source": "full_gambit",
             "provenance": prov,
             "family": fam,
             "diagnostic_trait": is_trait,
             "dsml_leaks": g_leaks,
-            "state": "review" if is_ungraded_review else "scored",
+            "refusals": g_refs,
+            "fallbacks": g_fbs,
+            "fallback_models": sorted(g_fb_m),
+            "fallback_failed": is_fb_failed,
+            "state": "fallback_failed" if is_fb_failed else ("review" if is_ungraded_review else "scored"),
             **gtel,
         }
-        if not is_trait and sc_pct is not None:
+        if not is_trait and not is_fb_failed and sc_pct is not None:
             if prov in ("upstream_public", "local_sandbox_public", "docker_sandbox_public"):
                 upstream_vals.append(sc_pct)
                 family_upstream[fam].append(sc_pct)
@@ -1244,6 +1467,16 @@ def aggregate_artifacts(
         if pid in _headroom_iq_min:
             return (not pd.get("is_fast")) and int(pd.get("n") or 0) >= _headroom_iq_min[pid]
         return bool(pd.get("eligible", False))
+
+    total_refusals = sum(int(p.get("refusals") or 0) for p in pillars.values() if isinstance(p, dict))
+    total_fallbacks = sum(int(p.get("fallbacks") or 0) for p in pillars.values() if isinstance(p, dict))
+    all_fallback_models = sorted({
+        str(m).strip()
+        for p in pillars.values()
+        if isinstance(p, dict)
+        for m in (p.get("fallback_models") or [])
+        if isinstance(m, str) and m.strip()
+    })
 
     eff_provider = provider or "local"
     eff_auth_mode = auth_mode or default_auth_mode_for(eff_provider)
@@ -1274,6 +1507,9 @@ def aggregate_artifacts(
             "headroom_deterministic_pillars_scored": sum(1 for p in DETERMINISTIC_HEADROOM_PILLARS if _is_eligible_headroom(p)),
             "headroom_full_pillars_scored": sum(1 for p in FULL_HEADROOM_PILLARS if _is_eligible_headroom(p)),
             "dsml_leaks": total_dsml_leaks if saw_leaks else iq_summary.get("dsml_leaks"),
+            "total_refusals": total_refusals,
+            "total_fallbacks": total_fallbacks,
+            "fallback_models": all_fallback_models,
             "sample_errors": total_sample_errors if saw_errors else iq_summary.get("sample_errors"),
             "humaneval_rush_tps": iq_summary.get("humaneval_rush_tps"),
             "overall_comp_tps": iq_summary.get("overall_comp_tps"),

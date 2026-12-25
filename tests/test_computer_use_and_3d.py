@@ -695,6 +695,119 @@ class TestComputerUseAnd3D(unittest.TestCase):
             if added_path and bench_dir in sys.path:
                 sys.path.remove(bench_dir)
 
+    def test_model_fallback_marked_fail_and_refusal_tracking(self) -> None:
+        import sys
+        from benchmarks.frontier_scorecard import aggregate_artifacts
+        from benchmarks.provider_router import models_match_requested
+        from benchmarks.suites.runtime import summarize_rows
+
+        bench_dir = str(Path(__file__).resolve().parent.parent / "benchmarks")
+        added_path = False
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+            added_path = True
+        try:
+            import mac_bench
+
+            # Model identity & silent fallback detection
+            self.assertFalse(models_match_requested("claude-opus-5-6", "claude-opus-5-5"))
+            self.assertFalse(models_match_requested("claude-sonnet-5-6", "claude-sonnet-5-5-20260301"))
+            self.assertFalse(models_match_requested("DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214-turbo"))
+            self.assertTrue(models_match_requested("claude-opus-5-6", "claude-opus-5-6-20260501"))
+            self.assertTrue(models_match_requested("subq-savant-latest", "subq-savant-1.5"))
+            self.assertTrue(models_match_requested("grok-4.7", "grok-4.7-2026-11-15"))
+
+            # High-concurrency off-thinking timeout floor bump (c=8 stays 120s, c>=16 bumps to 300s)
+            self.assertEqual(
+                mac_bench.options(SimpleNamespace(effort="off", max_tokens=None, timeout=None, concurrency=8), "holdout").timeout,
+                120,
+            )
+            self.assertEqual(
+                mac_bench.options(SimpleNamespace(effort="off", max_tokens=None, timeout=None, concurrency=32), "ifbench-all").timeout,
+                300,
+            )
+
+            # summarize_rows grades fallback items 0 credit and fails the stage
+            gambit_rows = [
+                {"id": f"q{i}", "status": "pass", "served_model": "claude-opus-5-6", "seconds": 1.0, "leaks": 0}
+                for i in range(99)
+            ] + [
+                {
+                    "id": "q99",
+                    "status": "pass",
+                    "served_model": "claude-opus-5-5",
+                    "model_fallback": True,
+                    "seconds": 1.0,
+                    "leaks": 0,
+                }
+            ]
+            g_doc = summarize_rows(
+                "math_500",
+                gambit_rows,
+                12.0,
+                meta={"name": "MATH-500", "family": "Math & Science", "provenance": "upstream_public", "modality": "text"},
+                expected_n=100,
+            )
+            self.assertEqual(g_doc["summary"]["state"], "fallback_failed")
+            self.assertTrue(g_doc["summary"]["fallback_failed"])
+            self.assertIsNone(g_doc["summary"]["score_pct"])
+            self.assertEqual(g_doc["summary"]["fallbacks"], 1)
+            self.assertEqual(g_doc["summary"]["fallback_models"], ["claude-opus-5-5"])
+            self.assertEqual(g_doc["summary"]["passed"], 99)
+
+            # mac_bench.overview marks mixed fallback responses as fallback_failed
+            fb_mac = {
+                "panel": "ifbench-all",
+                "model": "claude-opus-5-6",
+                "pack": "Claude-Opus-5.6",
+                "wall_s": 10.0,
+                "rows": [
+                    {"id": "1", "status": "pass", "strict": True, "loose": True, "served_model": "claude-opus-5-6", "seconds": 1.0, "input": 10, "output": 5, "reasoning": 0},
+                    {"id": "2", "status": "pass", "strict": True, "loose": True, "served_model": "claude-opus-5-5", "seconds": 1.0, "input": 10, "output": 5, "reasoning": 0},
+                ],
+            }
+            ov = mac_bench.overview(fb_mac)
+            self.assertEqual(ov["state"], "fallback_failed")
+            self.assertTrue(ov["fallback_failed"])
+            self.assertEqual(ov["fallbacks"], 1)
+            self.assertEqual(ov["fallback_models"], ["claude-opus-5-5"])
+            self.assertNotIn("pass_pct", ov)
+
+            # frontier_scorecard propagates fallback_failed + refusals and excludes fallback stages from composites
+            sc = aggregate_artifacts(
+                model="claude-opus-5-6",
+                pack="Claude-Opus-5.6",
+                gambit_docs={
+                    "math_500": {
+                        "schema": "openllms-gambit/1.0",
+                        "suite": "math_500",
+                        "model": "claude-opus-5-6",
+                        "pack": "Claude-Opus-5.6",
+                        "summary": g_doc["summary"],
+                        "rows": gambit_rows,
+                    },
+                    "hle_diamond": {
+                        "schema": "openllms-gambit/1.0",
+                        "suite": "hle_diamond",
+                        "model": "claude-opus-5-6",
+                        "pack": "Claude-Opus-5.6",
+                        "summary": {"state": "scored", "n": 200, "score_pct": 62.0, "refusals": 18, "errors": 0, "leaks": 0},
+                    },
+                },
+            )
+            self.assertEqual(sc["pillars"]["math_500"]["state"], "fallback_failed")
+            self.assertIsNone(sc["pillars"]["math_500"]["score_pct"])
+            self.assertTrue(sc["pillars"]["math_500"]["fallback_failed"])
+            self.assertEqual(sc["pillars"]["hle_diamond"]["refusals"], 18)
+            self.assertEqual(sc["summary"]["total_refusals"], 18)
+            self.assertEqual(sc["summary"]["total_fallbacks"], 1)
+            self.assertEqual(sc["summary"]["fallback_models"], ["claude-opus-5-5"])
+            self.assertEqual(sc["summary"]["gambit_upstream_composite"], 62.0)
+            self.assertEqual(sc["summary"]["gambit_upstream_count"], 1)
+        finally:
+            if added_path and bench_dir in sys.path:
+                sys.path.remove(bench_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

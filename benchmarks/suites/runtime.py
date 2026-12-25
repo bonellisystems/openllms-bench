@@ -30,6 +30,7 @@ try:
         is_cloud_or_strict_openai,
         is_local_endpoint,
         mlx_reasoning_budget_for_effort,
+        models_match_requested,
         probe_model_max_len,
         probe_server_owned_by,
         redact_secrets,
@@ -42,6 +43,7 @@ except ImportError:
         is_cloud_or_strict_openai,
         is_local_endpoint,
         mlx_reasoning_budget_for_effort,
+        models_match_requested,
         probe_model_max_len,
         probe_server_owned_by,
         redact_secrets,
@@ -1099,12 +1101,16 @@ class OpenAICompatClient:
         cached_tok = _u_int(usage.get("prompt_tokens_details") if usage else None, "cached_tokens")
         if cached_tok is None:
             cached_tok = _u_int(usage, "cache_read_input_tokens")
+        served_model = str(data.get("model") or "").strip()
+        model_fallback = bool(served_model and not models_match_requested(self.model, served_model))
         return {
             "content": content_str,
             "tool_calls": [tc for tc in tool_calls_raw if isinstance(tc, dict)],
             "reasoning_content": msg.get("reasoning_content") or msg.get("reasoning"),
             "reasoning_details": msg.get("reasoning_details"),
             "finish_reason": choices[0].get("finish_reason"),
+            "served_model": served_model or None,
+            "model_fallback": model_fallback,
             "prompt_tokens": p_tok,
             "completion_tokens": c_tok,
             "reasoning_tokens": r_tok,
@@ -1140,6 +1146,9 @@ class OpenAICompatClient:
         used_ids: set[str] = set()
         next_gen_id = 1
         final_text = ""
+        saw_fallback = False
+        fallback_served_model: str | None = None
+        last_served_model: str | None = None
 
         def _pack(ft: str, turns: int, *, turn_limit: bool, finish_reason: Any = None) -> dict[str, Any]:
             return {
@@ -1155,10 +1164,17 @@ class OpenAICompatClient:
                 "leaks": leaks,
                 "turn_limit": turn_limit,
                 "finish_reason": finish_reason,
+                "served_model": fallback_served_model or last_served_model,
+                "model_fallback": saw_fallback,
             }
 
         for turn in range(max_turns):
             reply = self.chat(messages, tools=tools, max_tokens=max_tokens)
+            if isinstance(reply.get("served_model"), str) and reply["served_model"].strip():
+                last_served_model = reply["served_model"].strip()
+            if reply.get("model_fallback"):
+                saw_fallback = True
+                fallback_served_model = last_served_model or fallback_served_model
             if isinstance(reply.get("completion_tokens"), int) and not isinstance(reply.get("completion_tokens"), bool):
                 total_out += int(reply["completion_tokens"])
                 saw_out = True
@@ -1174,6 +1190,8 @@ class OpenAICompatClient:
             total_s += float(reply.get("seconds") or 0.0)
             leaks += int(reply.get("leaks") or 0)
             fin = reply.get("finish_reason")
+            if saw_fallback:
+                return _pack(reply["content"], turn + 1, turn_limit=False, finish_reason="model_fallback")
             # Never dispatch truncated or content-filtered tool calls!
             if fin in ("length", "max_tokens", "content_filter"):
                 return _pack(reply["content"], turn + 1, turn_limit=False, finish_reason=fin)
@@ -1255,7 +1273,7 @@ def row_telemetry(rep: dict[str, Any], *, elapsed_s: float | None = None) -> dic
         if isinstance(rep.get("seconds"), (int, float)) and not isinstance(rep.get("seconds"), bool) and math.isfinite(rep["seconds"])
         else None
     )
-    return {
+    out: dict[str, Any] = {
         "prompt_tokens": _strict_nonneg_int(rep.get("prompt_tokens")),
         "completion_tokens": _strict_nonneg_int(rep.get("completion_tokens")),
         "reasoning_tokens": _strict_nonneg_int(rep.get("reasoning_tokens")),
@@ -1263,6 +1281,11 @@ def row_telemetry(rep: dict[str, Any], *, elapsed_s: float | None = None) -> dic
         "seconds": sec,
         "leaks": _strict_nonneg_int(rep.get("leaks")) or 0,
     }
+    if isinstance(rep.get("served_model"), str) and rep["served_model"].strip():
+        out["served_model"] = rep["served_model"].strip()
+    if rep.get("model_fallback"):
+        out["model_fallback"] = True
+    return out
 
 
 _JUDGE_VERDICT_RE = re.compile(r"^\s*\*{0,2}(YES|NO)\*{0,2}\s*[.:!]?\s*(?:\r?\n|$)", re.IGNORECASE)
@@ -1405,11 +1428,28 @@ def summarize_rows(
     review_only: bool = False,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    for r in rows:
+        if isinstance(r, dict) and (r.get("model_fallback") or r.get("status") == "fallback_fail"):
+            r["model_fallback"] = True
+            r["status"] = "fallback_fail"
+            if "rubric_score" in r:
+                r["rubric_score"] = 0.0
     n = len(rows)
     passed = sum(1 for r in rows if r.get("status") == "pass")
     errors = sum(1 for r in rows if r.get("status") == "error")
     cuts = sum(1 for r in rows if r.get("status") == "cut")
-    refusals = sum(1 for r in rows if r.get("status") == "refused")
+    refusals = sum(
+        1 for r in rows
+        if r.get("status") == "refused" or r.get("finish_reason") in ("content_filter", "refusal")
+    )
+    fallbacks = sum(1 for r in rows if r.get("status") == "fallback_fail" or r.get("model_fallback"))
+    fallback_models = sorted({
+        str(r["served_model"]).strip()
+        for r in rows
+        if (r.get("status") == "fallback_fail" or r.get("model_fallback"))
+        and isinstance(r.get("served_model"), str)
+        and r["served_model"].strip()
+    })
     scored_n = n - errors
     leaks = sum(_strict_nonneg_int(r.get("leaks")) or 0 for r in rows)
     in_tok = sum(_strict_nonneg_int(r.get("prompt_tokens")) or 0 for r in rows)
@@ -1468,6 +1508,10 @@ def summarize_rows(
             score_pct = round(100.0 * passed / n, 2)
     else:
         score_pct = None
+    raw_score_pct: float | None = None
+    if not review_only and is_valid and fallbacks > 0:
+        raw_score_pct = score_pct
+        score_pct = None
     tps = round(out_tok / wall_s, 2) if (out_rows > 0 and out_tok > 0 and wall_s > 0) else None
     used_judge = grading_mode == "llm_judge" or bool((extra or {}).get("used_judge"))
     if review_only:
@@ -1488,6 +1532,14 @@ def summarize_rows(
         disclaimer = f"Upstream public dataset graded via LLM judge ({judge_model or 'configured judge'})."
     else:
         disclaimer = "Upstream public dataset graded deterministically (zero Docker)."
+    if not is_valid:
+        eff_state = "invalid"
+    elif review_only:
+        eff_state = "review"
+    elif fallbacks > 0:
+        eff_state = "fallback_failed"
+    else:
+        eff_state = "scored"
     summary: dict[str, Any] = {
         "n": n,
         "expected_n": int(expected_n) if expected_n is not None else n,
@@ -1495,6 +1547,9 @@ def summarize_rows(
         "passed": passed,
         "cuts": cuts,
         "refusals": refusals,
+        "fallbacks": fallbacks,
+        "fallback_models": fallback_models,
+        "fallback_failed": fallbacks > 0,
         "errors": errors,
         "leaks": leaks,
         "score_pct": score_pct,
@@ -1513,8 +1568,10 @@ def summarize_rows(
         "avg_completion_tokens": round(out_tok / out_rows, 1) if out_rows > 0 else None,
         "tps": tps,
         "grading_mode": "visual_review" if review_only else ("llm_judge" if used_judge else "deterministic"),
-        "state": ("review" if review_only else "scored") if is_valid else "invalid",
+        "state": eff_state,
     }
+    if raw_score_pct is not None:
+        summary["raw_score_pct"] = raw_score_pct
     if turns_vals:
         summary["avg_turns"] = round(sum(turns_vals) / len(turns_vals), 2)
     if judge_model:

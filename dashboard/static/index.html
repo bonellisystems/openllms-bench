@@ -375,6 +375,42 @@
   .mx-browse-item:hover { background: rgba(56, 189, 248, 0.08); }
   .mx-browse-item input { width: auto; margin: 0; }
   .mx-browse-meta { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--muted); white-space: nowrap; }
+  table.mx-table td.mx-cell-fail {
+    background: rgba(244, 63, 94, 0.13) !important;
+    color: #fecdd3 !important;
+    font-weight: 800;
+  }
+  .mx-fail-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1px 7px; border-radius: 5px;
+    background: rgba(244, 63, 94, 0.24); border: 1px solid rgba(244, 63, 94, 0.68);
+    color: #fecdd3; font-size: 10.5px; font-weight: 800; letter-spacing: 0.5px;
+  }
+  .mx-warn-txt { color: #fcd34d; font-weight: 700; }
+  .mx-ok-txt { color: #6ee7b7; font-weight: 700; }
+  .mx-fn-ref {
+    display: inline-block; margin-left: 3px; font-size: 9.5px; font-weight: 700;
+    color: #fcd34d; vertical-align: super; line-height: 1; font-family: var(--mono);
+  }
+  .mx-fn-ref.is-fail { color: #fda4af; }
+  .mx-cliffnotes {
+    margin-top: 12px; background: #091020; border: 1px solid rgba(244, 63, 94, 0.34);
+    border-radius: 10px; padding: 12px 14px; font-size: 12px; line-height: 1.5;
+  }
+  .mx-cliff-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid rgba(32, 45, 77, 0.85);
+  }
+  .mx-cliff-title { font-weight: 700; color: #fecdd3; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.45px; }
+  .mx-cliff-policy { color: var(--muted); font-size: 11px; margin-bottom: 9px; }
+  .mx-cliff-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+  .mx-cliff-item {
+    background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border);
+    border-radius: 7px; padding: 7px 10px; color: #dbe7fb; font-size: 11.5px;
+  }
+  .mx-cliff-item.is-fail { border-color: rgba(244, 63, 94, 0.5); background: rgba(244, 63, 94, 0.08); }
+  .mx-cliff-num { font-family: var(--mono); font-weight: 800; color: #fcd34d; margin-right: 6px; }
+  .mx-cliff-item.is-fail .mx-cliff-num { color: #fda4af; }
 </style>
 </head>
 <body>
@@ -536,6 +572,7 @@
               <th>LiveBench</th>
               <th>GPQA</th>
               <th>BFCL (leaks)</th>
+              <th>Refusals</th>
               <th>Solo tok/s</th>
               <th>Wall</th>
               <th>Tokens</th>
@@ -545,6 +582,8 @@
         </table>
       </div>
     </div>
+
+    <div id="mxCliffnotes" class="mx-cliffnotes hidden"></div>
 
     <div class="grid-2">
       <div class="panel">
@@ -1079,6 +1118,7 @@ function setLeaderView(view) {
   document.getElementById('matrixViewWrap')?.classList.toggle('hidden', STATE.leaderView !== 'matrix');
   document.getElementById('compactTableWrap')?.classList.toggle('hidden', STATE.leaderView !== 'compact');
   if (STATE.leaderView === 'matrix') renderMatrix();
+  else renderLeaderboard();
 }
 
 const MX_STAGE_TO_PILLAR = {
@@ -1101,6 +1141,7 @@ const MATRIX_ROWS = [
   { key: 'headroom_v3', label: 'Headroom v3 Full (6-Pillar)', src: 'top', fmt: 'num', composite: true, higherIsBetter: true },
   { key: 'gambit_upstream', label: 'Gambit Upstream Avg', src: 'top', fmt: 'pct', composite: true, higherIsBetter: true },
   { key: 'gambit_recon', label: 'Gambit Open-RE Avg', src: 'top', fmt: 'pct', composite: true, higherIsBetter: true },
+  { key: 'policy_refusals', label: 'Policy Refusals & Model Fallbacks', src: 'integrity', fmt: 'integrity', higherIsBetter: false, comparable: true },
 
   { type: 'section', label: 'IQ v2 Pillars (10)' },
   { key: 'humaneval_rush', label: 'HumanEval-164 Rush', src: 'pillar', fmt: 'pct', higherIsBetter: true },
@@ -1236,8 +1277,9 @@ function _mxScoreCount(entry) {
   for (const r of MATRIX_ROWS) {
     if (r.type === 'section') continue;
     if (r.src === 'pillar' && entry.pillars?.[r.key]) {
-      const v = entry.pillars[r.key].score_pct;
-      if (typeof v === 'number' && Number.isFinite(v)) cnt += 1;
+      const p = entry.pillars[r.key];
+      const v = p.score_pct;
+      if ((typeof v === 'number' && Number.isFinite(v)) || p.fallback_failed || p.state === 'fallback_failed') cnt += 1;
     }
   }
   return cnt;
@@ -1264,13 +1306,60 @@ function _mxRunOptionLabel(e, siblingCount) {
   return `${e.tax.effort} — ${parts.join(' · ')}`;
 }
 function buildMatrixEntries() {
-  const baseRows = filteredLeaderboardRows().map(r => ({
-    ...r,
-    is_partial: r.status !== 'done',
-    is_aa_ref: false,
-    pillars: r.pillars || {},
-    telemetry: r.telemetry || {},
-  }));
+  const runById = new Map((STATE.runs || []).map(r => [r.id, r]));
+  const baseRows = filteredLeaderboardRows().map(r => {
+    const fullRun = runById.get(r.id);
+    const rawPillars = fullRun?.summary?.pillars || {};
+    const rawSc = fullRun?.summary?.scorecard_summary || {};
+    const mergedPillars = {};
+    for (const [pk, pv] of Object.entries(r.pillars || {})) {
+      if (!pv || typeof pv !== 'object') continue;
+      const rp = rawPillars[pk] || {};
+      mergedPillars[pk] = {
+        ...pv,
+        state: pv.state ?? rp.state,
+        refusals: pv.refusals ?? rp.refusals ?? 0,
+        fallbacks: pv.fallbacks ?? rp.fallbacks ?? 0,
+        fallback_models: pv.fallback_models ?? rp.fallback_models ?? [],
+        fallback_failed: !!(pv.fallback_failed || rp.fallback_failed || pv.state === 'fallback_failed' || rp.state === 'fallback_failed'),
+      };
+    }
+    for (const [pk, rp] of Object.entries(rawPillars)) {
+      if (!rp || typeof rp !== 'object' || mergedPillars[pk]) continue;
+      if (rp.fallback_failed || rp.state === 'fallback_failed' || (Number(rp.fallbacks) || 0) > 0) {
+        mergedPillars[pk] = {
+          score_pct: null,
+          state: 'fallback_failed',
+          n: rp.n,
+          refusals: rp.refusals || 0,
+          fallbacks: rp.fallbacks || 0,
+          fallback_models: rp.fallback_models || [],
+          fallback_failed: true,
+          wall_s: rp.wall_s,
+          total_tokens: rp.total_tokens,
+        };
+      } else if (rp.state === 'review' || pk === 'cyan_spaceport_3d') {
+        mergedPillars[pk] = { score_pct: null, state: 'review', n: rp.n, wall_s: rp.wall_s, total_tokens: rp.total_tokens };
+      }
+    }
+    const sumRefs = Object.values(mergedPillars).reduce((a, p) => a + (Number(p?.refusals) || 0), 0);
+    const sumFbs = Object.values(mergedPillars).reduce((a, p) => a + (Number(p?.fallbacks) || 0), 0);
+    const sumFbModels = Array.from(new Set([
+      ...(r.fallback_models || []),
+      ...(rawSc.fallback_models || []),
+      ...Object.values(mergedPillars).flatMap(p => Array.isArray(p?.fallback_models) ? p.fallback_models : []),
+    ].filter(Boolean)));
+    return {
+      ...r,
+      is_partial: r.status !== 'done',
+      is_aa_ref: false,
+      pillars: mergedPillars,
+      telemetry: r.telemetry || {},
+      total_refusals: typeof r.total_refusals === 'number' ? r.total_refusals : (typeof rawSc.total_refusals === 'number' ? rawSc.total_refusals : sumRefs),
+      total_fallbacks: typeof r.total_fallbacks === 'number' ? r.total_fallbacks : (typeof rawSc.total_fallbacks === 'number' ? rawSc.total_fallbacks : sumFbs),
+      fallback_models: sumFbModels,
+    };
+  });
   const seenIds = new Set(baseRows.map(r => r.id));
 
   if (STATE.mxIncludePartial) {
@@ -1283,7 +1372,9 @@ function buildMatrixEntries() {
       const pillars = {};
       for (const [pk, pv] of Object.entries(rawPillars)) {
         if (!pv || typeof pv !== 'object') continue;
-        if (pv.state === 'review' || pk === 'cyan_spaceport_3d') {
+        if (pv.fallback_failed || pv.state === 'fallback_failed' || (Number(pv.fallbacks) || 0) > 0) {
+          pillars[pk] = { ...pv, score_pct: null, state: 'fallback_failed', fallback_failed: true };
+        } else if (pv.state === 'review' || pk === 'cyan_spaceport_3d') {
           pillars[pk] = { score_pct: null, state: 'review', n: pv.n, wall_s: pv.wall_s, total_tokens: pv.total_tokens };
         } else if (typeof pv.score_pct === 'number' && Number.isFinite(pv.score_pct)) {
           pillars[pk] = { ...pv };
@@ -1312,6 +1403,12 @@ function buildMatrixEntries() {
       const tel = sc.telemetry && (sc.telemetry.total_wall_s || sc.telemetry.total_tokens)
         ? sc.telemetry
         : { total_wall_s: stageWall || null, total_tokens: stageTok || null };
+      const sumRefs = Object.values(pillars).reduce((a, p) => a + (Number(p?.refusals) || 0), 0);
+      const sumFbs = Object.values(pillars).reduce((a, p) => a + (Number(p?.fallbacks) || 0), 0);
+      const sumFbModels = Array.from(new Set([
+        ...(sc.fallback_models || []),
+        ...Object.values(pillars).flatMap(p => Array.isArray(p?.fallback_models) ? p.fallback_models : []),
+      ].filter(Boolean)));
       baseRows.push({
         id: run.id,
         rig_id: run.rig_id,
@@ -1331,6 +1428,9 @@ function buildMatrixEntries() {
         gambit_upstream: sc.gambit_upstream_composite ?? null,
         gambit_recon: sc.gambit_reconstructed_composite ?? null,
         solo_off_median_tps: run.summary?.speed?.solo_off_median_tps ?? null,
+        total_refusals: typeof sc.total_refusals === 'number' ? sc.total_refusals : sumRefs,
+        total_fallbacks: typeof sc.total_fallbacks === 'number' ? sc.total_fallbacks : sumFbs,
+        fallback_models: sumFbModels,
         pillars,
         telemetry: tel,
         finished_at: run.finished_at || run.updated_at || run.started_at || '',
@@ -1431,8 +1531,147 @@ function ensureMxDefaults(entries) {
   }
 }
 
+function getMxPillarFailureInfo(entry, row) {
+  if (!entry || entry.is_aa_ref || !row) return null;
+  if (row.src === 'integrity') {
+    const fbs = Number(entry.total_fallbacks) || 0;
+    const refs = Number(entry.total_refusals) || 0;
+    const fbModels = Array.isArray(entry.fallback_models) ? entry.fallback_models.filter(Boolean) : [];
+    if (fbs > 0) return { kind: 'fallback_fail', isFail: true, n: 0, fallbacks: fbs, refusals: refs, fallback_models: fbModels };
+    if (refs > 0) return { kind: 'partial_refusal', isFail: false, n: 0, fallbacks: 0, refusals: refs, fallback_models: [] };
+    return null;
+  }
+  if (row.src !== 'pillar') return null;
+  const p = entry.pillars?.[row.key];
+  if (!p) return null;
+  const n = Number(p.n) || 0;
+  const fbs = Number(p.fallbacks) || 0;
+  const refs = Number(p.refusals) || 0;
+  const fbModels = Array.isArray(p.fallback_models) ? p.fallback_models.filter(Boolean) : [];
+  if (p.fallback_failed || p.state === 'fallback_failed' || fbs > 0) {
+    return { kind: 'fallback_fail', isFail: true, n, fallbacks: fbs, refusals: refs, fallback_models: fbModels };
+  }
+  if (n > 0 && refs >= n) {
+    return { kind: 'total_refusal_fail', isFail: true, n, fallbacks: 0, refusals: refs, fallback_models: [] };
+  }
+  if (refs > 0) {
+    return { kind: 'partial_refusal', isFail: false, n, fallbacks: 0, refusals: refs, fallback_models: [] };
+  }
+  return null;
+}
+
+function buildMxCliffnotesMap(cols) {
+  const cellNotes = new Map();
+  const modelPartialNotes = new Map();
+  const items = [];
+  const pillarRows = MATRIX_ROWS.filter(r => r.src === 'pillar');
+
+  for (const col of cols) {
+    if (!col || col.is_aa_ref) continue;
+    const eff = _mxDisplayEffort(col.tax?.effort || col.effort);
+    const colLbl = `${_mxShortLabel(col)}${eff ? ` (${eff})` : ''}`;
+    for (const row of pillarRows) {
+      const info = getMxPillarFailureInfo(col, row);
+      if (!info || !info.isFail) continue;
+      const num = items.length + 1;
+      cellNotes.set(`${col.id}::${row.key}`, num);
+      if (info.kind === 'fallback_fail') {
+        const fbTo = info.fallback_models.length ? info.fallback_models.join(', ') : 'a prior fallback model';
+        const cntStr = info.fallbacks > 0 ? `${info.fallbacks}${info.n ? '/' + info.n : ''}` : 'one or more';
+        items.push({
+          num,
+          isFail: true,
+          title: `${colLbl} — ${row.label}: FAIL (Model Fallback)`,
+          detail: `Target model (${col.model}) did not answer ${cntStr} request${info.fallbacks === 1 ? '' : 's'} and fell back to ${fbTo} (served_model mismatch). Graded FAIL (0 credit) because the benchmarked model did not answer.`,
+        });
+      } else {
+        items.push({
+          num,
+          isFail: true,
+          title: `${colLbl} — ${row.label}: FAIL (100% Refused)`,
+          detail: `Model hard-refused ${info.refusals}/${info.n} (100%) of prompts via safety/topic classifier (stop_reason=refusal / content_filter, 0 output tokens). Every reply's served_model matched ${col.model} (0 silent fallbacks to a prior model).`,
+        });
+      }
+    }
+  }
+
+  for (const col of cols) {
+    if (!col || col.is_aa_ref) continue;
+    const partialSuites = [];
+    for (const row of pillarRows) {
+      const info = getMxPillarFailureInfo(col, row);
+      if (info && info.kind === 'partial_refusal') {
+        partialSuites.push({ row, info });
+      }
+    }
+    if (!partialSuites.length && !(Number(col.total_fallbacks) > 0)) continue;
+    partialSuites.sort((a, b) => b.info.refusals - a.info.refusals);
+    const num = items.length + 1;
+    modelPartialNotes.set(col.id, num);
+    const eff = _mxDisplayEffort(col.tax?.effort || col.effort);
+    const colLbl = `${_mxShortLabel(col)}${eff ? ` (${eff})` : ''}`;
+    const totRefs = Number(col.total_refusals) || partialSuites.reduce((a, x) => a + x.info.refusals, 0);
+    const totFbs = Number(col.total_fallbacks) || 0;
+    const breakdown = partialSuites.map(x => {
+      const shortName = x.row.label.replace(/\s*\([^)]*\)\s*$/, '');
+      return `${shortName} ${x.info.refusals}${x.info.n ? '/' + x.info.n : ''}`;
+    }).join(' · ');
+    if (totFbs > 0) {
+      const fbTo = (col.fallback_models || []).length ? col.fallback_models.join(', ') : 'a prior model';
+      items.push({
+        num,
+        isFail: true,
+        title: `${colLbl} — ${totFbs} Model Fallback${totFbs === 1 ? '' : 's'} Detected (FAIL)`,
+        detail: `API returned served_model=${fbTo} instead of requested ${col.model} on ${totFbs} request${totFbs === 1 ? '' : 's'}${breakdown ? ` (plus partial refusals: ${breakdown})` : ''}. All fallback stages are marked FAIL.`,
+      });
+    } else {
+      items.push({
+        num,
+        isFail: false,
+        title: `${colLbl} — ${totRefs} Total Classifier Refusal${totRefs === 1 ? '' : 's'} (0 Model Fallbacks)`,
+        detail: `Partial safety/topic classifier refusals (stop_reason=refusal / content_filter, 0 output tokens, scored 0 credit): ${breakdown}. 100% of responses verified served_model=${col.model} (0 silent fallbacks to a prior model).`,
+      });
+    }
+  }
+
+  return { cellNotes, modelPartialNotes, items };
+}
+
+function renderCliffnotesPanel(cliff) {
+  const box = document.getElementById('mxCliffnotes');
+  if (!box) return;
+  if (!cliff || !cliff.items.length) {
+    box.innerHTML = '';
+    box.classList.add('hidden');
+    return;
+  }
+  const failCnt = cliff.items.filter(i => i.isFail).length;
+  box.classList.remove('hidden');
+  box.innerHTML = `
+    <div class="mx-cliff-head">
+      <span class="mx-cliff-title">Integrity, Policy Refusal &amp; Model-Fallback Cliffnotes</span>
+      <span style="display:flex; gap:6px; align-items:center;">
+        ${failCnt > 0 ? `<span class="pill red">${failCnt} FAIL Gate${failCnt === 1 ? '' : 's'}</span>` : ''}
+        <span class="pill amber">${cliff.items.length} Footnote${cliff.items.length === 1 ? '' : 's'}</span>
+      </span>
+    </div>
+    <div class="mx-cliff-policy">
+      <b>Enforcement Policy:</b> Every API reply's <code>served_model</code> is audited against the requested model ID. Any benchmark where the model refuses 100% of prompts or silently falls back to an older model (e.g. <code>Default Fallback</code> routing <code>5.6 → 5.5</code>) is marked <b>FAIL</b>. Individual classifier refusals (<code>stop_reason=refusal</code> / <code>content_filter</code>) receive <code>0</code> credit.
+    </div>
+    <ul class="mx-cliff-list">
+      ${cliff.items.map(it => `<li class="mx-cliff-item${it.isFail ? ' is-fail' : ''}"><span class="mx-cliff-num">[${it.num}]</span><b>${esc(it.title)}</b> — ${esc(it.detail)}</li>`).join('')}
+    </ul>`;
+}
+
 function getMxNumericValue(entry, row) {
   if (!entry) return null;
+  if (row.src === 'integrity') {
+    if (entry.is_aa_ref) return null;
+    const fbs = Number(entry.total_fallbacks) || 0;
+    const refs = Number(entry.total_refusals) || 0;
+    if (_mxScoreCount(entry) === 0 && fbs === 0 && refs === 0) return null;
+    return fbs > 0 ? (1000000 + fbs * 1000 + refs) : refs;
+  }
   if (row.src === 'top') {
     const v = entry[row.key];
     return (typeof v === 'number' && Number.isFinite(v)) ? v : null;
@@ -1441,36 +1680,94 @@ function getMxNumericValue(entry, row) {
     const v = entry.telemetry?.[row.key];
     return (typeof v === 'number' && Number.isFinite(v) && v > 0) ? v : null;
   }
+  const failInfo = getMxPillarFailureInfo(entry, row);
+  if (failInfo && failInfo.isFail) return 0;
   const p = entry.pillars?.[row.key];
   if (!p) return null;
   if (row.fmt === 'review') return null;
   return (typeof p.score_pct === 'number' && Number.isFinite(p.score_pct)) ? p.score_pct : null;
 }
 
-function formatMxCell(entry, row) {
+function formatMxCell(entry, row, cliff) {
+  if (row.fmt === 'integrity') {
+    if (entry.is_aa_ref) return { html: '—', sub: '', muted: true, isFail: false };
+    const fbs = Number(entry.total_fallbacks) || 0;
+    const refs = Number(entry.total_refusals) || 0;
+    if (_mxScoreCount(entry) === 0 && fbs === 0 && refs === 0) return { html: '—', sub: '', muted: true, isFail: false };
+    const fn = cliff?.modelPartialNotes?.get(entry.id);
+    const fnSup = fn ? `<sup class="mx-fn-ref${fbs > 0 ? ' is-fail' : ''}">[${fn}]</sup>` : '';
+    if (fbs > 0) {
+      return {
+        html: `<span class="mx-fail-pill">FAIL</span>${fnSup}`,
+        sub: `${fbs} fallback${fbs === 1 ? '' : 's'}${refs > 0 ? ` · ${refs} refused` : ''}`,
+        muted: false,
+        isFail: true,
+      };
+    }
+    if (refs > 0) {
+      return {
+        html: `<span class="mx-warn-txt">${refs} refused</span>${fnSup}`,
+        sub: '0 fallbacks',
+        muted: false,
+        isFail: false,
+      };
+    }
+    return {
+      html: `<span class="mx-ok-txt">0 refusals</span>`,
+      sub: '0 fallbacks',
+      muted: false,
+      isFail: false,
+    };
+  }
   if (row.fmt === 'review') {
     const p = entry.pillars?.[row.key];
-    if (!p) return { text: '—', sub: '', muted: true };
-    return { text: p.state === 'review' ? 'review' : 'saved', sub: p.wall_s ? fmtDur(p.wall_s) : '', muted: false };
+    if (!p) return { html: '—', sub: '', muted: true, isFail: false };
+    if (p.fallback_failed || p.state === 'fallback_failed') {
+      const fn = cliff?.cellNotes?.get(`${entry.id}::${row.key}`);
+      return {
+        html: `<span class="mx-fail-pill">FAIL</span>${fn ? `<sup class="mx-fn-ref is-fail">[${fn}]</sup>` : ''}`,
+        sub: 'model fallback',
+        muted: false,
+        isFail: true,
+      };
+    }
+    return { html: esc(p.state === 'review' ? 'review' : 'saved'), sub: p.wall_s ? fmtDur(p.wall_s) : '', muted: false, isFail: false };
+  }
+  const failInfo = getMxPillarFailureInfo(entry, row);
+  if (failInfo && failInfo.isFail) {
+    const fn = cliff?.cellNotes?.get(`${entry.id}::${row.key}`);
+    const fnSup = fn ? `<sup class="mx-fn-ref is-fail">[${fn}]</sup>` : '';
+    const sub = failInfo.kind === 'fallback_fail'
+      ? (failInfo.fallback_models.length ? `fell back → ${failInfo.fallback_models.join(', ')}` : `${failInfo.fallbacks || '?'} fallback`)
+      : `${failInfo.refusals}/${failInfo.n} refused (0.00%)`;
+    return { html: `<span class="mx-fail-pill">FAIL</span>${fnSup}`, sub, muted: false, isFail: true };
   }
   const val = getMxNumericValue(entry, row);
-  if (val === null) return { text: '—', sub: '', muted: true };
-  if (row.fmt === 'num') return { text: val.toFixed(2), sub: '', muted: false };
-  if (row.fmt === 'pct') return { text: val.toFixed(2) + '%', sub: '', muted: false };
-  if (row.fmt === 'tps') return { text: val.toFixed(1) + ' tok/s', sub: '', muted: false };
-  if (row.fmt === 'dur') return { text: fmtDur(val) || '—', sub: '', muted: false };
-  if (row.fmt === 'tok') return { text: fmtTok(val) || '—', sub: '', muted: false };
+  if (val === null) return { html: '—', sub: '', muted: true, isFail: false };
+  const pFn = (failInfo && failInfo.kind === 'partial_refusal') ? cliff?.modelPartialNotes?.get(entry.id) : null;
+  const pSup = pFn ? `<sup class="mx-fn-ref">[${pFn}]</sup>` : '';
+  const refSub = (failInfo && failInfo.kind === 'partial_refusal')
+    ? `${failInfo.refusals}${failInfo.n ? '/' + failInfo.n : ''} refused`
+    : '';
+  const joinSub = (a, b) => [a, b].filter(Boolean).join(' · ');
+  if (row.fmt === 'num') return { html: esc(val.toFixed(2)) + pSup, sub: refSub, muted: false, isFail: false };
+  if (row.fmt === 'pct') return { html: esc(val.toFixed(2) + '%') + pSup, sub: refSub, muted: false, isFail: false };
+  if (row.fmt === 'tps') return { html: esc(val.toFixed(1) + ' tok/s'), sub: '', muted: false, isFail: false };
+  if (row.fmt === 'dur') return { html: esc(fmtDur(val) || '—'), sub: '', muted: false, isFail: false };
+  if (row.fmt === 'tok') return { html: esc(fmtTok(val) || '—'), sub: '', muted: false, isFail: false };
   if (row.fmt === 'bfcl') {
     const lk = entry.pillars?.[row.key]?.dsml_leaks;
-    return { text: val.toFixed(2) + '%', sub: (typeof lk === 'number' && lk > 0) ? `${lk} leak${lk === 1 ? '' : 's'}` : '', muted: false };
+    const lkSub = (typeof lk === 'number' && lk > 0) ? `${lk} leak${lk === 1 ? '' : 's'}` : '';
+    return { html: esc(val.toFixed(2) + '%') + pSup, sub: joinSub(lkSub, refSub), muted: false, isFail: false };
   }
   if (row.fmt === 'omni') {
     const p = entry.pillars?.[row.key] || {};
     const acc = (typeof p.accuracy_pct === 'number' && Number.isFinite(p.accuracy_pct)) ? p.accuracy_pct.toFixed(1) + '%' : '';
     const hall = (typeof p.hallucination_pct === 'number' && Number.isFinite(p.hallucination_pct)) ? p.hallucination_pct.toFixed(1) + '%' : '';
-    return { text: val.toFixed(2) + '%', sub: (acc || hall) ? `${acc || '—'} acc / ${hall || '—'} hall` : '', muted: false };
+    const omSub = (acc || hall) ? `${acc || '—'} acc / ${hall || '—'} hall` : '';
+    return { html: esc(val.toFixed(2) + '%') + pSup, sub: joinSub(omSub, refSub), muted: false, isFail: false };
   }
-  return { text: String(val), sub: '', muted: false };
+  return { html: esc(String(val)) + pSup, sub: refSub, muted: false, isFail: false };
 }
 
 function onMxFocusChange(id) {
@@ -1750,6 +2047,8 @@ function renderMatrix() {
   let pendingSection = null;
   let bodyHtml = '';
   const colSpan = cols.length + 1;
+  const cliff = buildMxCliffnotesMap(cols);
+  if (STATE.leaderView === 'matrix') renderCliffnotesPanel(cliff);
 
   for (const row of MATRIX_ROWS) {
     if (row.type === 'section') {
@@ -1767,22 +2066,25 @@ function renderMatrix() {
       pendingSection = null;
     }
 
+    const failIds = new Set(cols.filter(c => getMxPillarFailureInfo(c, row)?.isFail).map(c => c.id));
     const numericPairs = cols.map((c, idx) => ({ id: c.id, v: vals[idx] })).filter(x => x.v !== null);
+    const eligiblePairs = numericPairs.filter(x => !failIds.has(x.id));
     let winIds = new Set();
     const canCompare = row.comparable !== false && numericPairs.length >= 2;
-    if (canCompare) {
+    if (canCompare && eligiblePairs.length >= 1) {
       const bestVal = row.higherIsBetter === false
-        ? Math.min(...numericPairs.map(x => x.v))
-        : Math.max(...numericPairs.map(x => x.v));
-      winIds = new Set(numericPairs.filter(x => Math.abs(x.v - bestVal) <= 0.005).map(x => x.id));
+        ? Math.min(...eligiblePairs.map(x => x.v))
+        : Math.max(...eligiblePairs.map(x => x.v));
+      winIds = new Set(eligiblePairs.filter(x => Math.abs(x.v - bestVal) <= 0.005).map(x => x.id));
     }
 
     const focusIdx = focusEntry ? cols.findIndex(c => c.id === focusEntry.id) : -1;
     const focusVal = focusIdx >= 0 ? vals[focusIdx] : null;
-    const focusWonSole = canCompare && focusVal !== null && winIds.has(focusEntry.id) && winIds.size === 1;
-    const focusTied = canCompare && focusVal !== null && winIds.has(focusEntry.id) && winIds.size > 1;
-    const focusLost = canCompare && focusVal !== null && !winIds.has(focusEntry.id);
-    if (canCompare && focusVal !== null) {
+    const focusFailed = focusEntry ? failIds.has(focusEntry.id) : false;
+    const focusWonSole = canCompare && focusVal !== null && !focusFailed && winIds.has(focusEntry.id) && winIds.size === 1;
+    const focusTied = canCompare && focusVal !== null && !focusFailed && winIds.has(focusEntry.id) && winIds.size > 1;
+    const focusLost = canCompare && focusVal !== null && (focusFailed ? eligiblePairs.length > 0 : !winIds.has(focusEntry.id));
+    if (canCompare && focusVal !== null && (!focusFailed || eligiblePairs.length > 0)) {
       sharedRows += 1;
       if (focusWonSole) wins += 1;
       else if (focusTied) ties += 1;
@@ -1805,20 +2107,21 @@ function renderMatrix() {
     cols.forEach((c, idx) => {
       const isFocus = c.id === STATE.mxFocusId;
       const isWin = canCompare && winIds.has(c.id);
-      const cell = formatMxCell(c, row);
+      const cell = formatMxCell(c, row, cliff);
       const tdCls = ['mx-val'];
       if (cell.muted) tdCls.push('mx-muted');
+      if (cell.isFail) tdCls.push('mx-cell-fail');
       if (isFocus) tdCls.push('mx-focus-col');
-      if (isWin && !focusWonSole) tdCls.push('mx-cell-win');
+      if (isWin && !focusWonSole && !cell.isFail) tdCls.push('mx-cell-win');
       let deltaHtml = '';
-      if (STATE.mxShowDelta && !isFocus && row.comparable !== false && focusVal !== null && vals[idx] !== null) {
+      if (STATE.mxShowDelta && !isFocus && row.comparable !== false && row.fmt !== 'integrity' && focusVal !== null && vals[idx] !== null) {
         const diff = vals[idx] - focusVal;
         const dCls = Math.abs(diff) <= 0.005 ? 'flat' : (diff > 0 ? 'pos' : 'neg');
         const unit = row.fmt === 'pct' || row.fmt === 'omni' || row.fmt === 'bfcl' ? ' pp' : '';
         const txt = Math.abs(diff) <= 0.005 ? '±0.0' : `${diff > 0 ? '+' : ''}${diff.toFixed(1)}${unit}`;
         deltaHtml = `<span class="mx-delta ${dCls}">(${esc(txt)})</span>`;
       }
-      bodyHtml += `<td class="${tdCls.join(' ')}">${esc(cell.text)}${deltaHtml}${cell.sub ? `<span class="mx-sub">${esc(cell.sub)}</span>` : ''}</td>`;
+      bodyHtml += `<td class="${tdCls.join(' ')}">${cell.html}${deltaHtml}${cell.sub ? `<span class="mx-sub">${esc(cell.sub)}</span>` : ''}</td>`;
     });
     bodyHtml += '</tr>';
   }
@@ -1860,14 +2163,30 @@ async function loadLeaderboard() {
 }
 
 function renderLeaderboard() {
-  const rows = filteredLeaderboardRows();
+  const entriesById = new Map(buildMatrixEntries().map(e => [e.id, e]));
+  const rows = filteredLeaderboardRows().map(r => entriesById.get(r.id) || r);
+  if (STATE.leaderView === 'compact') renderCliffnotesPanel(buildMxCliffnotesMap(rows));
   const tb = document.getElementById('leaderboardBody');
-  const p = (r, k) => r.pillars?.[k]?.score_pct;
+  const fmtCompactPillar = (r, k) => {
+    const pv = r.pillars?.[k];
+    if (!pv) return '—';
+    const n = Number(pv.n) || 0;
+    const refs = Number(pv.refusals) || 0;
+    const fbs = Number(pv.fallbacks) || 0;
+    if (pv.fallback_failed || pv.state === 'fallback_failed' || fbs > 0 || (n > 0 && refs >= n)) {
+      return '<span class="mx-fail-pill">FAIL</span>';
+    }
+    return fmtPct(pv.score_pct);
+  };
   let html = rows.map(r => {
     const bfcl = r.pillars?.bfcl_v3 || r.pillars?.bfcl_smoke;
     const bfclStr = bfcl ? `${fmtPct(bfcl.score_pct)} (${esc(bfcl.dsml_leaks ?? 0)})` : '—';
-    const omni = r.pillars?.omniscience_all;
-    const omniStr = omni ? `${fmtPct(omni.score_pct)}` : '—';
+    const omniStr = fmtCompactPillar(r, 'omniscience_all');
+    const fbs = Number(r.total_fallbacks) || 0;
+    const refs = Number(r.total_refusals) || 0;
+    const refCell = fbs > 0
+      ? `<span class="mx-fail-pill">FAIL (${fbs} fb)</span>`
+      : (refs > 0 ? `<span class="mx-warn-txt">${refs}</span>` : '<span class="mx-ok-txt">0</span>');
     return `<tr>
       <td><b>${esc(r.pack)}</b> ${r.is_frontier_baseline ? '<span class="pill amber">F</span>' : ''}<div class="muted mono" style="font-size:10px;">${esc(r.model)} · ${esc(r.rig_id)}</div></td>
       <td>${transportBadge(r.transport)}</td>
@@ -1876,13 +2195,14 @@ function renderLeaderboard() {
       <td>${fmtPct(r.continuity_v2)}</td>
       <td>${fmtPct(r.gambit_upstream)}</td>
       <td>${fmtPct(r.gambit_recon)}</td>
-      <td>${fmtPct(p(r, 'ifbench_all'))}</td>
+      <td>${fmtCompactPillar(r, 'ifbench_all')}</td>
       <td>${omniStr}</td>
-      <td>${fmtPct(p(r, 'quant_holdout'))}</td>
-      <td>${fmtPct(p(r, 'bbeh_extra_hard'))}</td>
-      <td>${fmtPct(p(r, 'livebench'))}</td>
-      <td>${fmtPct(p(r, 'gpqa_diamond'))}</td>
+      <td>${fmtCompactPillar(r, 'quant_holdout')}</td>
+      <td>${fmtCompactPillar(r, 'bbeh_extra_hard')}</td>
+      <td>${fmtCompactPillar(r, 'livebench')}</td>
+      <td>${fmtCompactPillar(r, 'gpqa_diamond')}</td>
       <td>${bfclStr}</td>
+      <td class="mono">${refCell}</td>
       <td>${fmtNum(r.solo_off_median_tps)}</td>
       <td class="mono">${fmtDur(r.telemetry?.total_wall_s) || '—'}</td>
       <td class="mono">${fmtTok(r.telemetry?.total_tokens) || '—'}</td>
@@ -1899,10 +2219,10 @@ function renderLeaderboard() {
       <td>${fmtPct(byId.omniscience_all?.score_pct)}</td>
       <td>—</td><td>—</td><td>—</td>
       <td>${fmtPct(byId.gpqa_diamond?.score_pct)}</td>
-      <td>—</td><td>—</td><td>—</td><td>—</td>
+      <td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>
     </tr>`;
   }
-  tb.innerHTML = html || `<tr><td colspan="17" style="text-align:center; padding:22px; color:var(--muted);">No scored runs yet.</td></tr>`;
+  tb.innerHTML = html || `<tr><td colspan="18" style="text-align:center; padding:22px; color:var(--muted);">No scored runs yet.</td></tr>`;
 }
 
 function renderScatter() {
