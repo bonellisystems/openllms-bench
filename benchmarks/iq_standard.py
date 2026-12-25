@@ -1035,6 +1035,8 @@ def main() -> int:
     except ImportError:
         from benchmarks.provider_router import default_auth_mode_for, is_cli_provider
     args.auth_mode = args.auth_mode or default_auth_mode_for(args.provider)
+    if args.provider == "cli-codex" and str(args.effort or "").strip().lower() in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+        args.send_effort = True
     effort_sent = bool(args.send_effort and args.effort not in ("", "default"))
     if not args.dry_run and not args.from_eval_dir and args.effort not in ("", "default") and not effort_sent:
         print(
@@ -1400,7 +1402,10 @@ def main() -> int:
 
         with contextlib.ExitStack() as run_stack:
             if target["needs_bridge"]:
-                eff_concurrency = min(args.concurrency, max(1, args.cli_concurrency))
+                if target["bridge_mode"] == "cli-codex" and not any(a == "--cli-concurrency" or a.startswith("--cli-concurrency=") for a in sys.argv[1:]):
+                    eff_concurrency = min(max(args.concurrency, 1), 12)
+                else:
+                    eff_concurrency = min(args.concurrency, max(1, args.cli_concurrency))
                 bridge_ctx = BridgeHandle(
                     target["bridge_mode"],
                     default_model=args.model,

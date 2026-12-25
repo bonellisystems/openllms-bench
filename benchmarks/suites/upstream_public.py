@@ -621,7 +621,11 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
         rep: dict[str, Any] = {}
         try:
             prompt = f"{q}\n\nReason carefully, then end with a single line: Exact Answer: <your final answer>"
-            rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(4096))
+            rep = client.chat(
+                [{"role": "user", "content": prompt}],
+                max_tokens=client.effective_max_tokens(4096),
+                timeout_s=max(900.0, client.timeout_s),
+            )
             trunc_err = _check_reply_status(rep)
             if trunc_err:
                 return {"id": str(it.get("id") or idx), "category": str(it.get("category") or ""), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
@@ -644,7 +648,12 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
         reas_tok_sum += int(row.get("reasoning_tokens") or 0)
         _emit(on_progress, "hle_diamond", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
-    rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
+    try:
+        from ..provider_router import is_local_endpoint
+    except ImportError:
+        from provider_router import is_local_endpoint  # type: ignore
+    eff_c = min(max(1, concurrency), 6) if is_local_endpoint(client.provider, client.base_url) else max(1, concurrency)
+    rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
     return summarize_rows(
         "hle_diamond", rows, time.perf_counter() - t0, meta=meta,
         expected_n=cap,

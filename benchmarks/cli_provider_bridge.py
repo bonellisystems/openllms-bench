@@ -30,6 +30,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -272,6 +273,12 @@ def _parse_codex_output(stdout: str) -> tuple[str, dict[str, int] | None, str | 
                 out = _int_or_none(u.get("output_tokens"))
                 if inp is not None and out is not None:
                     usage = {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out}
+                    cached = _int_or_none(u.get("cached_input_tokens"))
+                    if cached is not None and cached > 0:
+                        usage["prompt_tokens_details"] = {"cached_tokens": cached}
+                    reas = _int_or_none(u.get("reasoning_output_tokens"))
+                    if reas is not None and reas > 0:
+                        usage["completion_tokens_details"] = {"reasoning_tokens": reas}
         elif etype in ("error", "turn.failed"):
             err_detail = ev.get("message") or ev.get("error") or "codex turn failed"
             return "", None, redact_secrets(str(err_detail))
@@ -391,20 +398,23 @@ def build_cli_command(
         bin_path = find_cli_binary("codex", override_path=executable)
         if not bin_path:
             raise FileNotFoundError("Official 'codex' CLI binary not found on PATH.")
+        codex_workdir = os.path.join(tempfile.gettempdir(), "openllms_codex_sandbox")
+        os.makedirs(codex_workdir, exist_ok=True)
         cmd = [
             bin_path,
             "exec",
+            "--ignore-user-config",
+            "--ignore-rules",
             "--sandbox", "read-only",
             "--ephemeral",
             "--skip-git-repo-check",
             "--no-subagents",
+            "-C", codex_workdir,
             "--json",
         ]
         if effort == "minimal":
             effort = "low"
-        elif effort == "max":
-            effort = "high"
-        if effort in ("low", "medium", "high", "xhigh"):
+        if effort in ("low", "medium", "high", "xhigh", "max", "ultra"):
             cmd.extend(["-c", f"model_reasoning_effort={effort}"])
         if model:
             cmd.extend(["-m", model])

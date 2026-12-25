@@ -805,7 +805,8 @@ def main():
             if not tgt["send_template_kwargs"]:
                 args.no_template_kwargs = True
             if tgt["needs_bridge"]:
-                args.concurrency = min(args.concurrency, 2 if tgt["bridge_mode"].startswith("cli-") else 4)
+                cli_cap = 12 if tgt["bridge_mode"] == "cli-codex" else 2
+                args.concurrency = min(args.concurrency, cli_cap if tgt["bridge_mode"].startswith("cli-") else 4)
                 with BridgeHandle(
                     tgt["bridge_mode"], default_model=args.judge_model,
                     max_concurrency=args.concurrency,
@@ -852,15 +853,17 @@ def main():
                 if not tgt["send_template_kwargs"]:
                     args.no_template_kwargs = True
                 if tgt["needs_bridge"] and tgt["bridge_mode"].startswith("cli-"):
-                    args.concurrency = min(args.concurrency, 2)
+                    cli_cap = 12 if tgt["bridge_mode"] == "cli-codex" else 2
+                    args.concurrency = min(args.concurrency, cli_cap)
                 if "svg-load" in names and args.concurrency < 8:
                     parser.error("svg-load needs at least eight concurrent requests")
                 if tgt["needs_bridge"]:
                     max_panel_to = max([options(args, p).timeout for p in names] or [600])
+                    cli_cap = 12 if tgt["bridge_mode"] == "cli-codex" else 2
                     bridge_ctx = BridgeHandle(
                         tgt["bridge_mode"],
                         default_model=args.model,
-                        max_concurrency=min(args.concurrency, 2 if tgt["bridge_mode"].startswith("cli-") else args.concurrency),
+                        max_concurrency=min(args.concurrency, cli_cap if tgt["bridge_mode"].startswith("cli-") else args.concurrency),
                         timeout_s=max(args.timeout or 600, max_panel_to),
                         cli_path=args.cli_path,
                         api_key_env=args.api_key_env,

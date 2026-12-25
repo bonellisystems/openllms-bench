@@ -408,7 +408,7 @@ def _build_iq_command(
     wave = run_rec.get("wave") or "wave"
     effort = str(opts.get("effort") or "default")
     temperature = opts.get("temperature")
-    concurrency = int(opts.get("concurrency") or (2 if is_cli_provider(provider) else 16))
+    concurrency = int(opts.get("concurrency") or (6 if provider == "cli-codex" else (2 if is_cli_provider(provider) else 16)))
     api_key_env = str(opts.get("api_key_env") or rig.get("api_key_env") or "")
     token_cmd = str(opts.get("token_cmd") or rig.get("token_cmd") or "")
     cli_path = str(opts.get("cli_path") or rig.get("cli_path") or "")
@@ -445,7 +445,7 @@ def _build_iq_command(
     ]
     can_send_effort = effort not in ("", "default") and (
         provider == "local"
-        or (provider == "cli-claude" and effort in ("minimal", "low", "medium", "high", "xhigh", "max"))
+        or (provider in ("cli-claude", "cli-codex") and effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"))
         or (not is_cli_provider(provider) and effort not in ("off", "none"))
     )
     if can_send_effort:
@@ -522,7 +522,7 @@ def build_stage_command(
     wave = run_rec.get("wave") or "wave"
     effort = str(opts.get("effort") or "default")
     temperature = opts.get("temperature")
-    concurrency = int(opts.get("concurrency") or (2 if is_cli_provider(provider) else 16))
+    concurrency = int(opts.get("concurrency") or (6 if provider == "cli-codex" else (2 if is_cli_provider(provider) else 16)))
     api_key_env = str(opts.get("api_key_env") or rig.get("api_key_env") or "")
     token_cmd = str(opts.get("token_cmd") or rig.get("token_cmd") or "")
     cli_path = str(opts.get("cli_path") or rig.get("cli_path") or "")
@@ -585,7 +585,7 @@ def build_stage_command(
     if stage in GAMBIT_CATALOG:
         out_path = run_dir / f"{stage}.json"
         if is_cli_provider(provider):
-            gambit_c = min(concurrency, 2)
+            gambit_c = min(concurrency, 8 if provider == "cli-codex" else 2)
         elif stage in ("aa_lcr", "mlcr_aa") and (stage == "aa_lcr" or provider in ("local", "openai-compat")):
             gambit_c = 1
         elif GAMBIT_CATALOG[stage].get("requires_docker"):

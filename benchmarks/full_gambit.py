@@ -220,9 +220,16 @@ def main() -> int:
     with contextlib.ExitStack() as stack:
         eff_concurrency = max(1, int(args.concurrency or 1))
         if tgt["needs_bridge"]:
-            bridge_max_c = 2 if tgt["bridge_mode"].startswith("cli-") else max(4, eff_concurrency)
-            if tgt["bridge_mode"].startswith("cli-"):
+            if tgt["bridge_mode"] == "cli-codex":
+                if eff_concurrency == 2 and not any(s in stage_ids for s in ("aa_lcr", "mlcr_aa")):
+                    eff_concurrency = 6
+                eff_concurrency = min(eff_concurrency, 12)
+                bridge_max_c = max(6, eff_concurrency)
+            elif tgt["bridge_mode"].startswith("cli-"):
                 eff_concurrency = min(eff_concurrency, 2)
+                bridge_max_c = 2
+            else:
+                bridge_max_c = max(4, eff_concurrency)
             bridge_ctx = BridgeHandle(
                 tgt["bridge_mode"],
                 default_model=args.model,

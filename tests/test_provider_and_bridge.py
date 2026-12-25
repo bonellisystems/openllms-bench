@@ -303,6 +303,16 @@ class TestCLIBridge(unittest.TestCase):
         self.assertEqual(usage3, {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13})
         self.assertIsNone(err3)
 
+        codex_reas_jsonl = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "42"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 64, "output_tokens": 20, "reasoning_output_tokens": 15}}),
+        ])
+        txt4, usage4, err4 = bridge._parse_codex_output(codex_reas_jsonl)
+        self.assertEqual(txt4, "42")
+        self.assertEqual(usage4["prompt_tokens_details"], {"cached_tokens": 64})
+        self.assertEqual(usage4["completion_tokens_details"], {"reasoning_tokens": 15})
+        self.assertIsNone(err4)
+
     def test_find_cli_binary_override_and_codex_flags(self) -> None:
         import tempfile
 
@@ -310,9 +320,9 @@ class TestCLIBridge(unittest.TestCase):
             fake_exe = Path(tf.name)
         try:
             self.assertEqual(router.find_cli_binary("ignored", override_path=str(fake_exe)), str(fake_exe))
-            cmd = bridge.build_cli_command("cli-codex", "gpt-6.3-astra", effort="high", executable=str(fake_exe))
+            cmd = bridge.build_cli_command("cli-codex", "gpt-6.3-astra", effort="max", executable=str(fake_exe))
             self.assertEqual(cmd[0], str(fake_exe))
-            for flag in ("exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--no-subagents", "--json", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=high", "-"):
+            for flag in ("exec", "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--no-subagents", "--json", "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=max", "-"):
                 self.assertIn(flag, cmd)
         finally:
             fake_exe.unlink(missing_ok=True)
