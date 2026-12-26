@@ -211,10 +211,12 @@ def main() -> int:
     eff_timeout = int(args.timeout)
     if (args.effort or "").lower() not in ("", "default", "off", "none"):
         eff_timeout = max(eff_timeout, 900)
-    if any(s in stage_ids for s in ("aa_lcr", "mlcr_aa", "gdpval_docker", "aa_briefcase_lite", "atlas_finance_docker", "cyan_spaceport_3d")):
+    if any(s in stage_ids for s in ("aa_lcr", "mlcr_aa", "gdpval_docker", "aa_briefcase_lite", "atlas_finance_docker")):
         eff_timeout = max(eff_timeout, 600)
-    if any(s in stage_ids for s in ("voxel_worlds_re", "aa_3d_re", "code2video_re", "vials_vision", "mmmu_pro", "healthbench", "livecode_local")):
+    if any(s in stage_ids for s in ("code2video_re", "vials_vision", "mmmu_pro", "healthbench", "livecode_local")):
         eff_timeout = max(eff_timeout, 480)
+    if any(s in stage_ids for s in ("voxel_worlds_re", "aa_3d_re", "cyan_spaceport_3d")):
+        eff_timeout = max(eff_timeout, 1800)
 
     any_failed = False
     with contextlib.ExitStack() as stack:

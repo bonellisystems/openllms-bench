@@ -271,8 +271,44 @@ def _sample_is_correct(sample: Any) -> bool:
     return frac is not None and frac >= 1.0
 
 
+def _merge_intervals_seconds(intervals: list[tuple[float, float]]) -> float:
+    """Return total duration (s) of the disjoint union of valid (start, end) epoch intervals."""
+    valid = [
+        (float(a), float(b))
+        for a, b in intervals
+        if math.isfinite(a) and math.isfinite(b) and b > a
+    ]
+    if not valid:
+        return 0.0
+    valid.sort(key=lambda pair: pair[0])
+    merged = 0.0
+    cur_a, cur_b = valid[0]
+    for a, b in valid[1:]:
+        if a <= cur_b:
+            if b > cur_b:
+                cur_b = b
+        else:
+            merged += cur_b - cur_a
+            cur_a, cur_b = a, b
+    merged += cur_b - cur_a
+    return merged
+
+
+def _to_epoch_s(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.timestamp()
+    if isinstance(val, str):
+        try:
+            return datetime.fromisoformat(val).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
 def _inspect_log_telemetry(log: Any, expected_model: str = "") -> dict[str, Any]:
-    """Scan all samples in an inspect EvalLog for tokens, leaks, empties, refusals, fallbacks & forensics."""
+    """Scan all samples in an inspect EvalLog for tokens, leaks, empties, refusals, fallbacks, active wall & forensics."""
     try:
         from provider_router import models_match_requested
     except ImportError:
@@ -299,6 +335,7 @@ def _inspect_log_telemetry(log: Any, expected_model: str = "") -> dict[str, Any]
     cut_n = 0
     cut_ok = 0.0
     cat_stats: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
+    sample_intervals: list[tuple[float, float]] = []
 
     has_model_usage = bool(log.stats and getattr(log.stats, "model_usage", None))
     if has_model_usage:
@@ -320,6 +357,22 @@ def _inspect_log_telemetry(log: Any, expected_model: str = "") -> dict[str, Any]
 
     for sample in log.samples or []:
         n_samples += 1
+        for ev in getattr(sample, "events", None) or []:
+            if getattr(ev, "event", None) != "model" and type(ev).__name__ != "ModelEvent":
+                continue
+            ev_end = _to_epoch_s(getattr(ev, "completed", None))
+            ev_start = _to_epoch_s(getattr(ev, "timestamp", None))
+            if ev_end is None:
+                continue
+            wt = getattr(ev, "working_time", None)
+            if isinstance(wt, (int, float)) and not isinstance(wt, bool) and math.isfinite(wt) and wt > 0:
+                if ev_start is not None and ev_end >= ev_start:
+                    dur = min(float(wt), ev_end - ev_start)
+                else:
+                    dur = float(wt)
+                sample_intervals.append((ev_end - dur, ev_end))
+            elif ev_start is not None and ev_end > ev_start:
+                sample_intervals.append((ev_start, ev_end))
         has_err = bool(getattr(sample, "error", None))
         if has_err:
             sample_errors += 1
@@ -415,6 +468,8 @@ def _inspect_log_telemetry(log: Any, expected_model: str = "") -> dict[str, Any]
         "fallbacks": fallbacks,
         "fallback_models": sorted(fallback_models),
         "served_models": sorted(served_models),
+        "active_wall_s": round(_merge_intervals_seconds(sample_intervals), 2) if sample_intervals else None,
+        "active_intervals": sample_intervals,
         "forensics": forensics,
         "breakdown": breakdown,
     }
@@ -1112,6 +1167,7 @@ def main() -> int:
     forensics_by_id: dict[str, dict[str, Any]] = {}
     started_ts_list: list[datetime] = []
     finished_ts_list: list[datetime] = []
+    active_intervals_all: list[tuple[float, float]] = []
     try:
         from progress_bus import ProgressEmitter
     except ImportError:
@@ -1206,6 +1262,8 @@ def main() -> int:
         bid = spec["id"]
         acc, se, raw_metrics = _primary_metric(log, spec["preferred_metrics"])
         tel = _inspect_log_telemetry(log, expected_model=args.model)
+        if tel.get("active_intervals"):
+            active_intervals_all.extend(tel["active_intervals"])
         task_wall = wall_s
         has_own_timing = False
         row_started_at = None
@@ -1224,6 +1282,9 @@ def main() -> int:
                     has_own_timing = True
             except Exception:
                 pass
+        if isinstance(tel.get("active_wall_s"), (int, float)) and tel["active_wall_s"] > 0:
+            task_wall = round(float(tel["active_wall_s"]), 2)
+            has_own_timing = True
         agg_tps = (
             round(tel["completion_tokens"] / task_wall, 1)
             if tel["has_model_usage"] and task_wall > 0 and (not pipelined or has_own_timing)
@@ -1358,17 +1419,18 @@ def main() -> int:
             started_iso = t_min.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             finished_iso = t_max.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             # Merge overlapping intervals so idle gaps between separate runs are excluded.
-            intervals = sorted(zip(started_ts_list, finished_ts_list), key=lambda pair: pair[0])
-            merged_s = 0.0
-            cur_a, cur_b = intervals[0]
-            for a, b in intervals[1:]:
-                if a <= cur_b:
-                    if b > cur_b:
-                        cur_b = b
-                else:
-                    merged_s += max(0.0, (cur_b - cur_a).total_seconds())
-                    cur_a, cur_b = a, b
-            merged_s += max(0.0, (cur_b - cur_a).total_seconds())
+            merged_s = _merge_intervals_seconds(active_intervals_all) if active_intervals_all else 0.0
+            if merged_s <= 0:
+                intervals = sorted(zip(started_ts_list, finished_ts_list), key=lambda pair: pair[0])
+                cur_a, cur_b = intervals[0]
+                for a, b in intervals[1:]:
+                    if a <= cur_b:
+                        if b > cur_b:
+                            cur_b = b
+                    else:
+                        merged_s += max(0.0, (cur_b - cur_a).total_seconds())
+                        cur_a, cur_b = a, b
+                merged_s += max(0.0, (cur_b - cur_a).total_seconds())
             total_wall = round(merged_s, 2)
         else:
             finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1705,7 +1767,8 @@ def main() -> int:
                 if poll_thread is not None:
                     poll_thread.join(timeout=2.0)
 
-        total_wall = round(time.monotonic() - suite_t0, 2)
+        active_u = _merge_intervals_seconds(active_intervals_all) if active_intervals_all else 0.0
+        total_wall = round(active_u, 2) if active_u > 0 else round(time.monotonic() - suite_t0, 2)
         finished_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # Compute pillar-level scores and gate composite_index on FULL canonical tier completeness (never --only or altered sample counts!)

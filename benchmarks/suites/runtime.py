@@ -1015,6 +1015,7 @@ class OpenAICompatClient:
         req_budget_s = float(timeout_s or self.timeout_s)
         deadline = time.monotonic() + req_budget_s
         t0 = time.perf_counter()
+        retry_wait_s = 0.0
         resp = None
         last_exc: Exception | None = None
         for attempt in range(4):
@@ -1032,6 +1033,7 @@ class OpenAICompatClient:
                 wait_s = min(60.0, (2 ** attempt) + random.uniform(0.1, 0.9), max(0.0, deadline - time.monotonic() - 0.5))
                 if wait_s > 0:
                     time.sleep(wait_s)
+                    retry_wait_s += wait_s
                 continue
             if resp.status_code not in (429, 500, 502, 503, 504, 529) or attempt == 3:
                 break
@@ -1050,7 +1052,9 @@ class OpenAICompatClient:
             if wait_s >= rem_after:
                 break
             time.sleep(wait_s)
+            retry_wait_s += wait_s
         dt = time.perf_counter() - t0
+        active_dt = max(0.0, dt - retry_wait_s)
         if last_exc is not None or resp is None:
             raise RuntimeError(f"Request failed: {redact_secrets(str(last_exc or 'deadline exceeded'))}")
         if resp.status_code != 200:
@@ -1103,7 +1107,7 @@ class OpenAICompatClient:
             cached_tok = _u_int(usage, "cache_read_input_tokens")
         served_model = str(data.get("model") or "").strip()
         model_fallback = bool(served_model and not models_match_requested(self.model, served_model))
-        return {
+        res_dict: dict[str, Any] = {
             "content": content_str,
             "tool_calls": [tc for tc in tool_calls_raw if isinstance(tc, dict)],
             "reasoning_content": msg.get("reasoning_content") or msg.get("reasoning"),
@@ -1115,9 +1119,12 @@ class OpenAICompatClient:
             "completion_tokens": c_tok,
             "reasoning_tokens": r_tok,
             "cached_tokens": cached_tok,
-            "seconds": round(dt, 3),
+            "seconds": round(active_dt, 3),
             "leaks": detect_dsml_leak(content_str),
         }
+        if retry_wait_s > 0:
+            res_dict["retry_wait_s"] = round(retry_wait_s, 3)
+        return res_dict
 
     def run_tool_loop(
         self,
@@ -1328,7 +1335,7 @@ def judge_answer(
                 {"role": "assistant", "content": last_ans or "(invalid response)"},
                 {"role": "user", "content": "Invalid format. Reply with ONLY one word: YES or NO."},
             ]
-        res = judge_client.chat(req_msgs, temperature=0.0, max_tokens=max(64, int(judge_client.max_tokens)))
+        res = judge_client.chat(req_msgs, temperature=0.0, max_tokens=max(4096, int(judge_client.max_tokens)))
         if res.get("finish_reason") in ("length", "max_tokens"):
             raise RuntimeError("Judge response truncated at max_tokens")
         ans = str(res.get("content") or "")

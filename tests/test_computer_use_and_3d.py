@@ -808,6 +808,60 @@ class TestComputerUseAnd3D(unittest.TestCase):
             if added_path and bench_dir in sys.path:
                 sys.path.remove(bench_dir)
 
+    def test_active_wall_interval_merge_and_timeout_judge_floors(self) -> None:
+        import sys
+        from unittest import mock
+
+        bench_dir = str(Path(__file__).resolve().parent.parent / "benchmarks")
+        added_path = False
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+            added_path = True
+        try:
+            import iq_standard
+            import mac_bench
+            from benchmarks.suites.runtime import judge_answer
+
+            # Overlapping Stage-B intervals collapse; multi-hour idle gap excluded
+            total = iq_standard._merge_intervals_seconds([
+                (100.0, 200.0),
+                (150.0, 260.0),   # overlaps first -> union [100, 260] = 160s
+                (10000.0, 10040.0),  # after idle gap -> +40s
+                (500.0, 500.0),   # zero-length ignored
+                (600.0, 550.0),   # negative ignored
+            ])
+            self.assertAlmostEqual(total, 200.0, places=6)
+
+            # mac_bench.options timeout floors: off c=8 stays 120s, off c>=16 is 300s, high is 1200s
+            self.assertEqual(
+                mac_bench.options(SimpleNamespace(effort="off", max_tokens=None, timeout=None, concurrency=8), "holdout").timeout,
+                120,
+            )
+            self.assertEqual(
+                mac_bench.options(SimpleNamespace(effort="off", max_tokens=None, timeout=None, concurrency=32), "ifbench-all").timeout,
+                300,
+            )
+            self.assertGreaterEqual(
+                mac_bench.options(SimpleNamespace(effort="high", max_tokens=None, timeout=None, concurrency=8), "ifbench-all").timeout,
+                1200,
+            )
+            self.assertGreaterEqual(
+                mac_bench.options(SimpleNamespace(effort="medium", max_tokens=None, timeout=None, concurrency=8), "ifbench-all").timeout,
+                900,
+            )
+
+            # judge_answer requests >= 4096 max_tokens to avoid truncation on HLE-Diamond proofs
+            fake_judge = mock.MagicMock()
+            fake_judge.max_tokens = 2048
+            fake_judge.chat.return_value = {"content": "YES", "finish_reason": "stop"}
+            self.assertTrue(judge_answer("2+2?", "4", "4", fake_judge))
+            sent_mt = fake_judge.chat.call_args.kwargs.get("max_tokens")
+            self.assertIsNotNone(sent_mt)
+            self.assertGreaterEqual(sent_mt, 4096)
+        finally:
+            if added_path and bench_dir in sys.path:
+                sys.path.remove(bench_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1002,6 +1002,23 @@ function renderRigs() {
   document.getElementById('setupBanner').classList.toggle('show', !STATE.bannerDismissed && allPlaceholderOffline);
 }
 
+function computeStagesActiveWall(stages, pairedOnly = false) {
+  let seqWall = 0;
+  let stageBMax = 0;
+  for (const s of stages || []) {
+    const w = (typeof s.wall_s === 'number' && Number.isFinite(s.wall_s) && s.wall_s > 0) ? s.wall_s : 0;
+    if (w <= 0) continue;
+    if (pairedOnly && !(Number(s.completion_tokens) > 0)) continue;
+    const stName = String(s.stage || '');
+    if (stName.startsWith('iq_') && stName !== 'iq_humaneval') {
+      if (w > stageBMax) stageBMax = w;
+    } else {
+      seqWall += w;
+    }
+  }
+  return seqWall + stageBMax;
+}
+
 function renderRuns() {
   const box = document.getElementById('runsList');
   if (!STATE.runs.length) {
@@ -1022,7 +1039,7 @@ function renderRuns() {
       </div>`;
     }).join('');
     const tel = r.summary?.scorecard_summary?.telemetry || {};
-    const stageWallSum = stages.reduce((acc, s) => acc + ((typeof s.wall_s === 'number' && Number.isFinite(s.wall_s) && s.wall_s > 0) ? s.wall_s : 0), 0);
+    const stageWallSum = computeStagesActiveWall(stages, false);
     const stageInSum = stages.reduce((acc, s) => acc + (Number(s.prompt_tokens) || 0), 0);
     const stageOutSum = stages.reduce((acc, s) => acc + (Number(s.completion_tokens) || 0), 0);
     const stageReasSum = stages.reduce((acc, s) => acc + (Number(s.reasoning_tokens) || 0), 0);
@@ -1030,7 +1047,7 @@ function renderRuns() {
     const runIn = (typeof tel.prompt_tokens === 'number' && tel.prompt_tokens > 0) ? tel.prompt_tokens : stageInSum;
     const runOut = (typeof tel.completion_tokens === 'number' && tel.completion_tokens > 0) ? tel.completion_tokens : stageOutSum;
     const runReas = (typeof tel.reasoning_tokens === 'number' && tel.reasoning_tokens > 0) ? tel.reasoning_tokens : stageReasSum;
-    const stagePairedWall = stages.reduce((acc, s) => acc + ((typeof s.wall_s === 'number' && Number.isFinite(s.wall_s) && s.wall_s > 0 && Number(s.completion_tokens) > 0) ? s.wall_s : 0), 0);
+    const stagePairedWall = computeStagesActiveWall(stages, true);
     const stagePairedOut = stages.reduce((acc, s) => acc + ((typeof s.wall_s === 'number' && Number.isFinite(s.wall_s) && s.wall_s > 0 && Number(s.completion_tokens) > 0) ? Number(s.completion_tokens) : 0), 0);
     const runTps = (typeof tel.effective_output_tps === 'number' && Number.isFinite(tel.effective_output_tps)) ? tel.effective_output_tps : ((stagePairedWall > 0 && stagePairedOut > 0) ? (stagePairedOut / stagePairedWall) : null);
     const telParts = [];
@@ -1398,7 +1415,7 @@ function buildMatrixEntries() {
       }
       const hasAny = Object.keys(pillars).length > 0 || typeof sc.continuity_v2_composite === 'number';
       if (!hasAny) continue;
-      const stageWall = (run.stage_progress || []).reduce((a, s) => a + ((typeof s.wall_s === 'number' && s.wall_s > 0) ? s.wall_s : 0), 0);
+      const stageWall = computeStagesActiveWall(run.stage_progress || [], false);
       const stageTok = (run.stage_progress || []).reduce((a, s) => a + (Number(s.prompt_tokens) || 0) + (Number(s.completion_tokens) || 0), 0);
       const tel = sc.telemetry && (sc.telemetry.total_wall_s || sc.telemetry.total_tokens)
         ? sc.telemetry

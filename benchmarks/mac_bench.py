@@ -105,7 +105,10 @@ def options(args, panel):
     else:
         thinking_floor = 4096 if eff_low == "default" else default
     opts.max_tokens = args.max_tokens or max(thinking_floor, default)
-    min_to = 900 if is_thinking else (300 if int(getattr(args, "concurrency", 1) or 1) >= 16 else 120)
+    if is_thinking:
+        min_to = 1200 if eff_low in ("high", "xhigh", "max", "ultra") else 900
+    else:
+        min_to = 300 if int(getattr(args, "concurrency", 1) or 1) >= 16 else 120
     opts.timeout = args.timeout or (900 if panel in AGENTS else max(min_to, opts.max_tokens // 10))
     if panel in AGENTS:
         opts.concurrency = 1
