@@ -32,6 +32,7 @@ from benchmarks.provider_router import (
     PROVIDERS,
     default_auth_mode_for,
     is_cli_provider,
+    is_local_endpoint,
     redact_secrets,
     resolve_api_key,
     resolve_openai_compat_target,
@@ -215,7 +216,14 @@ def main() -> int:
         eff_timeout = max(eff_timeout, 600)
     if any(s in stage_ids for s in ("code2video_re", "vials_vision", "mmmu_pro", "healthbench", "livecode_local")):
         eff_timeout = max(eff_timeout, 480)
-    if any(s in stage_ids for s in ("voxel_worlds_re", "aa_3d_re", "cyan_spaceport_3d")):
+    if any(s in stage_ids for s in ("hle_diamond", "livecode_local")):
+        if (args.effort or "").lower() in ("high", "xhigh", "max", "ultra"):
+            eff_timeout = max(eff_timeout, 1800)
+        else:
+            eff_timeout = max(eff_timeout, 1200)
+    if (args.provider or "").lower() == "xai":
+        eff_timeout = max(eff_timeout, 900)
+    if any(s in stage_ids for s in ("voxel_worlds_re", "aa_3d_re", "cyan_spaceport_3d", "code2video_re")):
         eff_timeout = max(eff_timeout, 1800)
 
     any_failed = False
@@ -247,6 +255,17 @@ def main() -> int:
             stack.callback(bridge_ctx.stop)
         else:
             base_url, api_key = tgt["base_url"], tgt["api_key"]
+
+        if (args.provider or "").lower() == "xai":
+            if any(s in stage_ids for s in ("hle_diamond", "aa_lcr", "mmmu_pro", "vials_vision", "livecode_local")):
+                eff_concurrency = min(eff_concurrency, 3)
+            else:
+                eff_concurrency = min(eff_concurrency, 4)
+        elif is_local_endpoint(args.provider, base_url):
+            if any(s in stage_ids for s in ("code2video_re", "hle_diamond")):
+                eff_concurrency = min(eff_concurrency, 4)
+            elif "livecode_local" in stage_ids:
+                eff_concurrency = min(eff_concurrency, 6)
 
         judge_client = None
         if args.judge_model:

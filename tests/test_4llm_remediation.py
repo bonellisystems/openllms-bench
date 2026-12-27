@@ -227,7 +227,7 @@ class TestWave4BridgeCardsAndDashboard(unittest.TestCase):
             c_min = bridge.build_cli_command("cli-codex", "gpt-test", effort="minimal")
             c_max = bridge.build_cli_command("cli-codex", "gpt-test", effort="max")
         self.assertIn("model_reasoning_effort=low", c_min)
-        self.assertIn("model_reasoning_effort=high", c_max)
+        self.assertIn("model_reasoning_effort=max", c_max)
 
         with mock.patch.dict(os.environ, {"OPENLLMS_BRIDGE_TOKEN": "tok", "OPENAI_API_KEY": "oai", "ANTHROPIC_API_KEY": "ant"}, clear=False):
             env_claude = bridge._build_cli_env("cli-claude")

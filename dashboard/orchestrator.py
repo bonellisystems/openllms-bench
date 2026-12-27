@@ -594,6 +594,12 @@ def build_stage_command(
             gambit_c = 1
         elif stage == "browser_cua_re":
             gambit_c = min(max(1, concurrency), 2)
+        elif provider == "xai":
+            gambit_c = min(max(1, concurrency), 3 if stage in ("hle_diamond", "aa_lcr", "mmmu_pro", "vials_vision", "livecode_local") else 4)
+        elif provider in ("local", "openai-compat") and stage in ("code2video_re", "hle_diamond"):
+            gambit_c = min(max(1, concurrency), 4)
+        elif provider in ("local", "openai-compat") and stage == "livecode_local":
+            gambit_c = min(max(1, concurrency), 6)
         else:
             gambit_c = min(max(1, concurrency), 16)
         has_temp = temperature is not None and temperature != ""
@@ -1871,23 +1877,26 @@ class Orchestrator:
                         is_gate_ok, gate_msg = _is_completed_gate_receipt(stage, art_doc)
                         if is_gate_ok:
                             stage_artifacts[stage] = art_path
+                            done_metrics = self._extract_stage_artifact_metrics(stage, art_doc)
                             cur_row = next((s for s in (self.store.get_run(run_id) or {}).get("stage_progress", []) if s["stage"] == stage), {})
                             comp_g = int(cur_row.get("completed") or 0)
                             tot_g = int(cur_row.get("total") or default_total)
-                            errs_g = max(1, int(cur_row.get("errors") or 0))
+                            score_g = done_metrics.get("score_pct") if done_metrics.get("score_pct") is not None else cur_row.get("score_pct")
+                            tps_g = done_metrics.get("tps") if done_metrics.get("tps") is not None else cur_row.get("tps")
+                            leaks_g = int(done_metrics.get("leaks") if done_metrics.get("leaks") is not None else (cur_row.get("leaks") or 0))
                             self.store.upsert_stage(
-                                run_id, stage, status="failed",
+                                run_id, stage, status="done",
                                 completed=comp_g, total=tot_g,
-                                score_pct=cur_row.get("score_pct"),
-                                tps=cur_row.get("tps"),
-                                leaks=int(cur_row.get("leaks") or 0),
-                                errors=errs_g,
+                                score_pct=score_g,
+                                tps=tps_g,
+                                leaks=leaks_g,
+                                errors=0,
                                 artifact_path=art_path,
                                 message=gate_msg,
                             )
                             self._broadcast(
                                 "stage_done",
-                                {"stage": stage, "status": "failed", "artifact": Path(art_path).name, "completed": comp_g, "total": tot_g, "message": gate_msg},
+                                {"stage": stage, "status": "done", "artifact": Path(art_path).name, "completed": comp_g, "total": tot_g, "score_pct": score_g, "message": gate_msg},
                                 run_id=run_id, stage=stage,
                             )
                             continue

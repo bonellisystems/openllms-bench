@@ -327,6 +327,53 @@ class TestCLIBridge(unittest.TestCase):
         finally:
             fake_exe.unlink(missing_ok=True)
 
+    def test_extract_cli_error_detail_and_rate_limit_status(self) -> None:
+        jsonl_out = (
+            '{"type":"thread.started"}\n'
+            '{"type":"turn.failed","error":{"message":"You have hit your usage limit for today."}}\n'
+        )
+        boilerplate_err = (
+            "WARNING: This thread is configured to ask a human for approval.\n"
+            "`codex exec` runs non-interactively and immediately rejects approval requests.\n"
+            "trailing detail line"
+        )
+        self.assertEqual(
+            bridge._extract_cli_error_detail("cli-codex", jsonl_out, boilerplate_err),
+            "You have hit your usage limit for today.",
+        )
+        cleaned = bridge._extract_cli_error_detail("cli-codex", "", boilerplate_err)
+        self.assertEqual(cleaned, "trailing detail line")
+
+        tail_src = ("x" * 500) + "FINAL_TAIL_MARKER"
+        self.assertTrue(bridge._extract_cli_error_detail("cli-codex", "", tail_src).endswith("FINAL_TAIL_MARKER"))
+
+        srv = bridge._BridgeState(mode="cli-codex", token="t", default_model="gpt-6.3-astra", timeout_s=10)
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.stdout = __import__("io").StringIO(jsonl_out)
+        fake_proc.stderr = __import__("io").StringIO(boilerplate_err)
+        fake_proc.wait.return_value = 1
+        fake_proc.poll.return_value = 1
+        with mock.patch.object(bridge, "build_cli_command", return_value=["codex", "exec"]), \
+             mock.patch("subprocess.Popen", return_value=fake_proc):
+            code, payload = srv.handle_cli({"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(code, 429)
+        self.assertEqual(payload["error"]["type"], "rate_limit_error")
+        self.assertIn("usage limit", payload["error"]["message"].lower())
+
+        fake_proc2 = mock.MagicMock()
+        fake_proc2.stdin = mock.MagicMock()
+        fake_proc2.stdout = __import__("io").StringIO("")
+        fake_proc2.stderr = __import__("io").StringIO(boilerplate_err)
+        fake_proc2.wait.return_value = 1
+        fake_proc2.poll.return_value = 1
+        with mock.patch.object(bridge, "build_cli_command", return_value=["codex", "exec"]), \
+             mock.patch("subprocess.Popen", return_value=fake_proc2):
+            code2, payload2 = srv.handle_cli({"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(code2, 502)
+        self.assertEqual(payload2["error"]["type"], "cli_error")
+        self.assertIn("trailing detail line", payload2["error"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

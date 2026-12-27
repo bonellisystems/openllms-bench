@@ -236,6 +236,41 @@ def _parse_gemini_output(stdout: str) -> tuple[str, dict[str, int] | None, str |
     return raw, None, None
 
 
+def _extract_cli_error_detail(mode: str, stdout_txt: str, stderr_txt: str) -> str:
+    if mode == "cli-codex" and stdout_txt:
+        for line in reversed(stdout_txt.splitlines()):
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") in ("error", "turn.failed"):
+                err_val = ev.get("message")
+                if not err_val:
+                    raw_err = ev.get("error")
+                    if isinstance(raw_err, dict):
+                        err_val = raw_err.get("message") or json.dumps(raw_err)
+                    else:
+                        err_val = raw_err
+                if err_val:
+                    return redact_secrets(str(err_val).strip())[:400]
+    filtered_lines = [
+        ln for ln in (stderr_txt or "").splitlines()
+        if "configured to ask a human for approval" not in ln.lower()
+        and "runs non-interactively and immediately rejects approval requests" not in ln.lower()
+    ]
+    cleaned_err = "\n".join(filtered_lines).strip()
+    if cleaned_err:
+        return redact_secrets(cleaned_err[-400:])
+    if (stdout_txt or "").strip():
+        return redact_secrets(stdout_txt.strip()[-400:])
+    return redact_secrets((stderr_txt or "").strip()[-400:])
+
+
 def _parse_codex_output(stdout: str) -> tuple[str, dict[str, int] | None, str | None]:
     raw = (stdout or "").strip()
     if not raw:
@@ -733,7 +768,10 @@ class _BridgeState:
 
         stdout_txt, stderr_txt = out_box[0], err_box[0]
         if rc != 0:
-            detail = redact_secrets((stderr_txt or stdout_txt or "").strip()[:400])
+            detail = _extract_cli_error_detail(self.mode, stdout_txt, stderr_txt)
+            low = detail.lower()
+            if any(tok in low for tok in ("usage limit", "rate limit", "quota exceeded")):
+                return 429, {"error": {"message": f"CLI exited {rc}: {detail}", "type": "rate_limit_error"}}
             return 502, {"error": {"message": f"CLI exited {rc}: {detail}", "type": "cli_error"}}
 
         if self.mode == "cli-claude":

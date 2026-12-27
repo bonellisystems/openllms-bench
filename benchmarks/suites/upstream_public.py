@@ -624,7 +624,7 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
             rep = client.chat(
                 [{"role": "user", "content": prompt}],
                 max_tokens=client.effective_max_tokens(4096),
-                timeout_s=max(900.0, client.timeout_s),
+                timeout_s=max(1200.0, client.timeout_s),
             )
             trunc_err = _check_reply_status(rep)
             if trunc_err:
@@ -652,7 +652,12 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
         from ..provider_router import is_local_endpoint
     except ImportError:
         from provider_router import is_local_endpoint  # type: ignore
-    eff_c = min(max(1, concurrency), 6) if is_local_endpoint(client.provider, client.base_url) else max(1, concurrency)
+    if is_local_endpoint(client.provider, client.base_url):
+        eff_c = min(max(1, concurrency), 4)
+    elif (client.provider or "").lower() == "xai":
+        eff_c = min(max(1, concurrency), 3)
+    else:
+        eff_c = max(1, concurrency)
     rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
     return summarize_rows(
         "hle_diamond", rows, time.perf_counter() - t0, meta=meta,
@@ -1092,7 +1097,17 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
         reas_tok_sum += int(row.get("reasoning_tokens") or 0)
         _emit(on_progress, "livecode_local", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
-    rows = run_parallel(items, _work, concurrency=concurrency, on_item_done=_done)
+    try:
+        from ..provider_router import is_local_endpoint
+    except ImportError:
+        from provider_router import is_local_endpoint  # type: ignore
+    if is_local_endpoint(client.provider, client.base_url):
+        eff_c = min(max(1, concurrency), 6)
+    elif (client.provider or "").lower() == "xai":
+        eff_c = min(max(1, concurrency), 4)
+    else:
+        eff_c = max(1, concurrency)
+    rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
     by_diff_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for r in rows:
         d = str(r.get("difficulty") or "unknown")

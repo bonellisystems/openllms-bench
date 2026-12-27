@@ -322,6 +322,107 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 self.assertEqual(client.get("/api/runs/run-vis-test/visuals/..%2Fetc/passwd.html").status_code, 400)
                 self.assertEqual(client.get("/api/runs/run-vis-test/visuals/voxel_worlds_re/notes.txt").status_code, 400)
 
+    def test_timeout_concurrency_caps_tool_audit_gate_and_ui_labels(self) -> None:
+        import types
+        from benchmarks import full_gambit as fg
+        from benchmarks import mac_bench as mb
+        from dashboard.orchestrator import Orchestrator
+
+        # mac_bench caps: xai >=900s & c<=4; cli-codex svg/ifbench-all high+ >=1800s
+        a_xai = types.SimpleNamespace(
+            effort="medium", provider="xai", url="", api_key_env="XAI_API_KEY",
+            model="grok-4.7", concurrency=10, max_tokens=None, timeout=None,
+        )
+        o_xai = mb.options(a_xai, "screen")
+        self.assertGreaterEqual(o_xai.timeout, 900)
+        self.assertLessEqual(o_xai.concurrency, 4)
+
+        a_codex = types.SimpleNamespace(
+            effort="high", provider="cli-codex", url="", api_key_env="",
+            model="gpt-6.3-astra", concurrency=6, max_tokens=None, timeout=None,
+        )
+        self.assertGreaterEqual(mb.options(a_codex, "svg").timeout, 1800)
+        self.assertGreaterEqual(mb.options(a_codex, "ifbench-all").timeout, 1800)
+
+        # full_gambit.py captures expected timeout & concurrency caps
+        seen_client_kw: dict[str, object] = {}
+        seen_run_c: list[int] = []
+
+        class _StubClient:
+            def __init__(self, *args, **kwargs):
+                seen_client_kw.clear()
+                seen_client_kw.update(kwargs)
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def _make_stub_runner(sid_out: str):
+            def _r(client, **kw):
+                seen_run_c.append(kw["concurrency"])
+                return {"summary": {"state": "scored", "n": 1, "passed": 1, "errors": 0, "leaks": 0, "score_pct": 100.0, "tps": 10.0}}
+            return _r
+
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "out.json"
+            for argv, exp_to, exp_c in [
+                (["full_gambit.py", "--suite", "code2video_re", "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--concurrency", "16", "--out", str(out_p)], 1800, 4),
+                (["full_gambit.py", "--suite", "hle_diamond", "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--effort", "low", "--concurrency", "16", "--out", str(out_p)], 1200, 4),
+                (["full_gambit.py", "--suite", "hle_diamond", "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--effort", "high", "--concurrency", "16", "--out", str(out_p)], 1800, 4),
+                (["full_gambit.py", "--suite", "hle_diamond", "--model", "grok-4.7", "--provider", "xai", "--concurrency", "10", "--out", str(out_p)], 1200, 3),
+                (["full_gambit.py", "--suite", "livecode_local", "--model", "grok-4.7", "--provider", "xai", "--concurrency", "10", "--out", str(out_p)], 1200, 3),
+            ]:
+                seen_run_c.clear()
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.dict(os.environ, {"HF_TOKEN": "hf_test", "XAI_API_KEY": "xai-test"}, clear=False), \
+                     mock.patch.object(fg, "OpenAICompatClient", _StubClient), \
+                     mock.patch.object(fg, "get_stage_runner", return_value=_make_stub_runner("s")):
+                    rc = fg.main()
+                self.assertEqual(rc, 0, argv)
+                self.assertEqual(seen_client_kw["timeout_s"], float(exp_to), argv)
+                self.assertEqual(seen_run_c[-1], exp_c, argv)
+
+        # Orchestrator marks completed tool_audit 5/6 gate receipt as done with score_pct=83.33
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            run_dir = tmp / "runs" / "r-ta"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            ta_path = run_dir / "tool_audit.json"
+            ta_path.write_text(json.dumps({
+                "summary": {"passed": 5, "total": 6},
+                "tests": {"C_forced_schema": {"named": {"pass": False, "http": 200}}},
+            }), encoding="utf-8")
+            import threading
+            from dashboard.orchestrator import DashboardStore, RigRegistry
+            reg = RigRegistry(tmp / "rigs.json")
+            st = DashboardStore(tmp / "state.db")
+            try:
+                orch = Orchestrator(reg, st, runs_root=tmp / "runs")
+                st.create_run({
+                    "id": "r-ta", "rig_id": "mac-studio", "provider": "local", "auth_mode": "none",
+                    "transport": "http-v1", "model": "m", "pack": "p", "wave": "w1", "preset": "",
+                    "stages": ["tool_audit"], "status": "queued", "is_frontier_baseline": False,
+                    "options": {}, "summary": {}, "run_dir": str(run_dir),
+                })
+                rig = reg.get_rig("mac-studio")
+                with mock.patch.object(orch, "_run_subprocess_cmd", return_value=(1, str(ta_path), "exit 1")):
+                    orch._run_worker("r-ta", rig, threading.Event())
+                done_run = st.get_run("r-ta")
+                self.assertEqual(done_run["status"], "done")
+                ta_sp = done_run["stage_progress"][0]
+                self.assertEqual(ta_sp["status"], "done")
+                self.assertEqual(ta_sp["score_pct"], 83.33)
+                self.assertEqual(ta_sp["message"], "5/6 passed (gate failed)")
+            finally:
+                if hasattr(st, "close"):
+                    st.close()
+                elif hasattr(st, "_conn"):
+                    st._conn.close()
+
+        # UI contains _mxStatusLabel and partial badge logic
+        html = (ROOT / "dashboard" / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("function _mxStatusLabel(", html)
+        self.assertIn("partial (${doneCount}/${totalCount})", html)
+        self.assertIn("${entry.stages_done}/${entry.stages_total} partial", html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -878,7 +878,7 @@ class TestRound1AndRound2Regressions(unittest.TestCase):
         self.assertIn("function fmtDur(", html)
         self.assertIn("function fmtTok(", html)
         self.assertIn("function renderStageMeta(", html)
-        self.assertIn('colspan="17"', html)
+        self.assertIn('colspan="18"', html)
 
 
 class TestRound4AndTelemetryRegressions(unittest.TestCase):

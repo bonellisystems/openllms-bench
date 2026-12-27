@@ -109,6 +109,11 @@ def options(args, panel):
         min_to = 1200 if eff_low in ("high", "xhigh", "max", "ultra") else 900
     else:
         min_to = 300 if int(getattr(args, "concurrency", 1) or 1) >= 16 else 120
+    if prov == "xai":
+        min_to = max(min_to, 900)
+        opts.concurrency = min(max(1, int(opts.concurrency or 1)), 4)
+    if prov == "cli-codex" and key in ("svg", "svg-load", "ifbench-all") and eff_low in ("high", "xhigh", "max", "ultra"):
+        min_to = max(min_to, 1800)
     opts.timeout = args.timeout or (900 if panel in AGENTS else max(min_to, opts.max_tokens // 10))
     if panel in AGENTS:
         opts.concurrency = 1

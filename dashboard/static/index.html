@@ -1056,6 +1056,11 @@ function renderRuns() {
     if (typeof runTps === 'number' && Number.isFinite(runTps)) telParts.push(`${runTps.toFixed(1)} tok/s`);
     const telHtml = telParts.length ? `<div class="rig-meta mono" style="margin-top:4px; color:#93c5fd;">${esc(telParts.join(' · '))}</div>` : '';
     const canCancel = r.status === 'queued' || r.status === 'running' || r.status === 'scoring';
+    const doneCount = stages.filter(s => s.status === 'done').length;
+    const totalCount = stages.length || (r.stages || []).length || 0;
+    const runBadge = (r.status === 'failed' && doneCount > 0)
+      ? `<span class="pill amber">partial (${doneCount}/${totalCount})</span>`
+      : statusBadge(r.status);
     const logContent = STATE.openLogs[r.id] || '';
     return `<div class="run-card">
       <div class="run-header">
@@ -1064,7 +1069,7 @@ function renderRuns() {
           <span class="muted mono">${esc(r.model)}</span>
           <span class="pill">${esc(r.rig_id)}</span>
           ${transportBadge(r.transport)}
-          ${statusBadge(r.status)}
+          ${runBadge}
           ${r.is_frontier_baseline ? '<span class="pill amber">FRONTIER BASELINE</span>' : ''}
         </div>
         <div style="display:flex; gap:6px;">
@@ -1313,11 +1318,23 @@ function _mxRunCmp(a, b) {
   if (dr !== 0) return dr;
   return String(b.finished_at || '').localeCompare(String(a.finished_at || ''));
 }
+function _mxStatusLabel(entry) {
+  if (!entry || entry.is_aa_ref) return '';
+  const st = entry.status || 'done';
+  if (st === 'done') return '';
+  if (st === 'running' || st === 'queued' || st === 'scoring') return st;
+  if (st === 'failed' && _mxScoreCount(entry) > 0) {
+    if (entry.stages_total > 0 && entry.stages_done > 0) return `${entry.stages_done}/${entry.stages_total} partial`;
+    return 'partial';
+  }
+  return st;
+}
 function _mxRunOptionLabel(e, siblingCount) {
   const parts = [`${_mxScoreCount(e)}p`];
   if (e.is_aa_ref) parts.splice(0, parts.length, 'published ref');
   else {
-    parts.push(e.status || 'done');
+    const lbl = _mxStatusLabel(e);
+    if (lbl) parts.push(lbl);
     if (siblingCount > 1) parts.push(String(e.id || '').slice(4, 10));
   }
   return `${e.tax.effort} — ${parts.join(' · ')}`;
@@ -1366,8 +1383,15 @@ function buildMatrixEntries() {
       ...(rawSc.fallback_models || []),
       ...Object.values(mergedPillars).flatMap(p => Array.isArray(p?.fallback_models) ? p.fallback_models : []),
     ].filter(Boolean)));
+    const sp = fullRun?.stage_progress || [];
+    const stages_done = sp.filter(s => s.status === 'done').length;
+    const stages_total = sp.length || (fullRun?.stages || []).length || 0;
+    const stages_failed = sp.filter(s => s.status === 'failed').length;
     return {
       ...r,
+      stages_done,
+      stages_total,
+      stages_failed,
       is_partial: r.status !== 'done',
       is_aa_ref: false,
       pillars: mergedPillars,
@@ -1426,6 +1450,10 @@ function buildMatrixEntries() {
         ...(sc.fallback_models || []),
         ...Object.values(pillars).flatMap(p => Array.isArray(p?.fallback_models) ? p.fallback_models : []),
       ].filter(Boolean)));
+      const sp = run.stage_progress || [];
+      const stages_done = sp.filter(s => s.status === 'done').length;
+      const stages_total = sp.length || (run.stages || []).length || 0;
+      const stages_failed = sp.filter(s => s.status === 'failed').length;
       baseRows.push({
         id: run.id,
         rig_id: run.rig_id,
@@ -1436,6 +1464,9 @@ function buildMatrixEntries() {
         wave: run.wave || '',
         effort: run.options?.effort || 'default',
         status: run.status,
+        stages_done,
+        stages_total,
+        stages_failed,
         is_frontier_baseline: !!run.is_frontier_baseline,
         is_partial: run.status !== 'done',
         is_aa_ref: false,
@@ -1942,7 +1973,8 @@ function renderMxBrowseDrawer(catalog) {
       const itemsHtml = runs.map(r => {
         const isFocus = r.id === STATE.mxFocusId;
         const checked = isFocus || STATE.mxSelectedIds.includes(r.id);
-        const meta = r.is_aa_ref ? 'ref' : `${_mxScoreCount(r)}p${r.is_partial ? ' · ' + r.status : ''}`;
+        const lbl = _mxStatusLabel(r);
+        const meta = r.is_aa_ref ? 'ref' : `${_mxScoreCount(r)}p${lbl ? ' · ' + lbl : ''}`;
         return `<label class="mx-browse-item" title="${esc(r.pack || r.model)} · ${esc(r.id)}">
           <input type="checkbox" data-action="mx-browse-toggle" data-run-id="${esc(r.id)}"${checked ? ' checked' : ''}${isFocus ? ' disabled' : ''}>
           <span>${esc(r.tax.effort)}${isFocus ? ' <span class="pill green" style="padding:0 4px; font-size:9px;">TARGET</span>' : ''}</span>
@@ -2006,7 +2038,7 @@ function renderMatrix() {
       for (const e of vMap.get(v)) items.push(e);
     }
     return `<optgroup label="${esc(f)}">` + items.map(e => {
-      const meta = [_mxScoreCount(e) + 'p', e.status !== 'done' ? e.status : ''].filter(Boolean).join(' · ');
+      const meta = [_mxScoreCount(e) + 'p', _mxStatusLabel(e)].filter(Boolean).join(' · ');
       return `<option value="${esc(e.id)}"${e.id === prevFocus ? ' selected' : ''}>${esc(e.tax.pathLabel)} — ${esc(meta)}</option>`;
     }).join('') + '</optgroup>';
   }).join('');
@@ -2049,7 +2081,7 @@ function renderMatrix() {
     metaBits.push(c.is_aa_ref ? 'Published Ref' : `${_mxScoreCount(c)}p`);
     const tag = isFocus ? '<span class="mx-badge-focus">BENCHMARK TARGET</span>'
       : (c.is_aa_ref ? '<span class="mx-badge-aa">REF</span>'
-      : (c.is_partial ? `<span class="mx-badge-partial">${esc(c.status)}</span>` : ''));
+      : (c.is_partial ? `<span class="mx-badge-partial">${esc(_mxStatusLabel(c) || c.status)}</span>` : ''));
     const thTitle = c.is_aa_ref
       ? 'Read-only Artificial Analysis reference'
       : `${c.pack || c.model} · ${c.id} — click to set as Focus Model`;

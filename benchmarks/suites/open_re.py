@@ -3590,7 +3590,12 @@ def run_code2video_re(client: OpenAICompatClient, *, fast: bool = False, concurr
             reasoning_tokens=reas_tok_sum if saw_reas else None,
         )
 
-    rows = run_parallel(selected, _work, concurrency=concurrency, on_item_done=_done)
+    try:
+        from ..provider_router import is_local_endpoint
+    except ImportError:
+        from provider_router import is_local_endpoint  # type: ignore
+    eff_c = min(max(1, concurrency), 4) if is_local_endpoint(client.provider, client.base_url) else max(1, concurrency)
+    rows = run_parallel(selected, _work, concurrency=eff_c, on_item_done=_done)
     return summarize_rows("code2video_re", rows, time.perf_counter() - t0, meta=meta, expected_n=len(selected))
 
 
