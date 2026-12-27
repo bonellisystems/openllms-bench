@@ -374,6 +374,63 @@ class TestCLIBridge(unittest.TestCase):
         self.assertEqual(payload2["error"]["type"], "cli_error")
         self.assertIn("trailing detail line", payload2["error"]["message"])
 
+    def test_peak_slo_lookup_resolver_and_validate_rig(self) -> None:
+        import tempfile
+        from dashboard.config import validate_rig
+
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "rigs.json"
+            rp.write_text(json.dumps({
+                "schema": "openllms-rigs/1.0",
+                "rigs": [
+                    {"id": "sp", "base_url": "http://127.0.0.1:18888/v1", "peak_slo_concurrency": 48},
+                    {"id": "ms", "base_url": "http://127.0.0.1:18080/v1", "peak_slo_concurrency": 32},
+                ],
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("OPENLLMS_PEAK_SLO_CONCURRENCY", None)
+                self.assertEqual(router.lookup_local_rig_peak_slo("http://127.0.0.1:18888", rigs_path=rp), 48)
+                self.assertEqual(router.lookup_local_rig_peak_slo("http://127.0.0.1:18080/v1", rigs_path=rp), 32)
+                self.assertIsNone(router.lookup_local_rig_peak_slo("http://127.0.0.1:19999/v1", rigs_path=rp))
+                with mock.patch.dict(os.environ, {"OPENLLMS_PEAK_SLO_CONCURRENCY": "24"}, clear=False):
+                    self.assertEqual(router.lookup_local_rig_peak_slo("http://127.0.0.1:19999/v1", rigs_path=rp), 24)
+            with mock.patch.dict(os.environ, {"OPENLLMS_RIGS_PATH": str(rp)}, clear=False):
+                os.environ.pop("OPENLLMS_PEAK_SLO_CONCURRENCY", None)
+                sp_u = "http://127.0.0.1:18888/v1"
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "iq", 16), 48)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mac_bench", 8), 48)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "hle_diamond", 4), 24)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "code2video_re", 4), 12)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "vials_vision", 1), 8)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "aa_lcr", 1), 4)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mlcr_aa", 1), 8)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "healthbench", 8), 24)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "browser_cua_re", 2), 4)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "cyan_spaceport_3d", 8), 1)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", "http://127.0.0.1:19999/v1", "iq", 16), 16)
+                ms_u = "http://127.0.0.1:18080/v1"
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "vials_vision", 1), 6)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "aa_lcr", 1), 3)
+
+        ok_rig = validate_rig({
+            "id": "test-local", "label": "T", "kind": "local_rig",
+            "provider": "local", "auth_mode": "none",
+            "base_url": "http://127.0.0.1:18080/v1", "peak_slo_concurrency": 32,
+        })
+        self.assertEqual(ok_rig.get("peak_slo_concurrency"), 32)
+        plain_rig = validate_rig({
+            "id": "test-plain", "label": "P", "kind": "local_rig",
+            "provider": "local", "auth_mode": "none",
+            "base_url": "http://127.0.0.1:18080/v1",
+        })
+        self.assertNotIn("peak_slo_concurrency", plain_rig)
+        with self.assertRaises(ValueError):
+            validate_rig({
+                "id": "test-bad", "label": "B", "kind": "local_rig",
+                "provider": "local", "auth_mode": "none",
+                "base_url": "http://127.0.0.1:18080/v1", "peak_slo_concurrency": 0,
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

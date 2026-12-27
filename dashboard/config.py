@@ -195,7 +195,19 @@ def validate_rig(rig: dict[str, Any], known_ids: set[str] | None = None) -> dict
     if max_conc < 1:
         raise ValueError("max_concurrent_runs must be >= 1")
 
-    return {
+    peak_raw = rig.get("peak_slo_concurrency")
+    peak_slo_val: int | None = None
+    if peak_raw not in (None, ""):
+        if isinstance(peak_raw, bool):
+            raise ValueError("peak_slo_concurrency must be an integer >= 1")
+        try:
+            peak_slo_val = int(peak_raw)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("peak_slo_concurrency must be an integer >= 1") from exc
+        if peak_slo_val < 1:
+            raise ValueError("peak_slo_concurrency must be >= 1")
+
+    out: dict[str, Any] = {
         "id": rid,
         "label": str(rig.get("label") or rid),
         "kind": kind,
@@ -210,6 +222,9 @@ def validate_rig(rig: dict[str, Any], known_ids: set[str] | None = None) -> dict
         "max_concurrent_runs": max_conc,
         "notes": str(rig.get("notes") or "").strip(),
     }
+    if peak_slo_val is not None:
+        out["peak_slo_concurrency"] = peak_slo_val
+    return out
 
 
 def _validate_cluster_graph(rigs: list[dict[str, Any]]) -> None:

@@ -261,6 +261,21 @@ def _eval_math_500_row(item: dict[str, Any], pred_text: str) -> bool:
     return math_answers_match(ans, "" if raw_tgt is None else str(raw_tgt))
 
 
+def _local_peak_slo_c(client: Any, stage: str, concurrency: int, default_local_cap: int) -> int | None:
+    try:
+        from ..provider_router import is_local_endpoint, lookup_local_rig_peak_slo, resolve_local_peak_slo_concurrency
+    except ImportError:
+        from provider_router import is_local_endpoint, lookup_local_rig_peak_slo, resolve_local_peak_slo_concurrency  # type: ignore
+    c_prov = getattr(client, "provider", "")
+    c_url = getattr(client, "base_url", "")
+    if not is_local_endpoint(c_prov, c_url):
+        return None
+    slo = lookup_local_rig_peak_slo(c_url)
+    if slo:
+        return resolve_local_peak_slo_concurrency(c_prov, c_url, stage, concurrency, peak_slo=slo)
+    return min(max(1, concurrency), default_local_cap)
+
+
 def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Path, concurrency: int = 1, on_progress=None, **_: Any) -> dict[str, Any]:
     meta = GAMBIT_CATALOG["math_500"]
     path = download_cached(MATH500_URL, cache_dir / "gambit", filename="math_500_test.jsonl")
@@ -526,8 +541,9 @@ def run_aa_lcr(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pat
         reas_tok_sum += int(row.get("reasoning_tokens") or 0)
         _emit(on_progress, "aa_lcr", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
-    # Keep 100K long-context requests serialized so single >64K big slots are never contended.
-    rows = run_parallel(items, _work, concurrency=1, on_item_done=_done)
+    # Keep 100K long-context requests serialized unless local rig configures Peak SLO concurrency.
+    eff_lcr = _local_peak_slo_c(client, "aa_lcr", concurrency, 1)
+    rows = run_parallel(items, _work, concurrency=eff_lcr if eff_lcr is not None else 1, on_item_done=_done)
     return summarize_rows(
         "aa_lcr", rows, time.perf_counter() - t0, meta=meta,
         expected_n=cap,
@@ -648,13 +664,10 @@ def run_hle_diamond(client: OpenAICompatClient, *, fast: bool = False, cache_dir
         reas_tok_sum += int(row.get("reasoning_tokens") or 0)
         _emit(on_progress, "hle_diamond", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
-    try:
-        from ..provider_router import is_local_endpoint
-    except ImportError:
-        from provider_router import is_local_endpoint  # type: ignore
-    if is_local_endpoint(client.provider, client.base_url):
-        eff_c = min(max(1, concurrency), 4)
-    elif (client.provider or "").lower() == "xai":
+    local_c = _local_peak_slo_c(client, "hle_diamond", concurrency, 4)
+    if local_c is not None:
+        eff_c = local_c
+    elif (getattr(client, "provider", "") or "").lower() == "xai":
         eff_c = min(max(1, concurrency), 3)
     else:
         eff_c = max(1, concurrency)
@@ -749,8 +762,11 @@ def run_mmmu_pro(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
         reas_tok_sum += int(row.get("reasoning_tokens") or 0)
         _emit(on_progress, "mmmu_pro", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
-    # Local vision servers typically admit one full-size image request at a time.
-    eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
+    # Local vision servers serialize unless Peak SLO concurrency is explicitly configured on the rig.
+    if getattr(client, "provider", "") in ("local", "openai-compat"):
+        eff_c = _local_peak_slo_c(client, "mmmu_pro", concurrency, 1) or 1
+    else:
+        eff_c = min(max(1, concurrency), 4)
     rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
     return summarize_rows("mmmu_pro", rows, time.perf_counter() - t0, meta=meta, expected_n=cap, extra={"shard_counts": shard_counts})
 
@@ -917,7 +933,10 @@ def run_vials_vision(client: OpenAICompatClient, *, fast: bool = False, cache_di
         reas_tok_sum += int(row.get("reasoning_tokens") or 0)
         _emit(on_progress, "vials_vision", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
-    eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
+    if getattr(client, "provider", "") in ("local", "openai-compat"):
+        eff_c = _local_peak_slo_c(client, "vials_vision", concurrency, 1) or 1
+    else:
+        eff_c = min(max(1, concurrency), 4)
     rows = run_parallel(items, _work, concurrency=eff_c, on_item_done=_done)
     used_judge_count = sum(1 for r in rows if r.get("used_judge"))
     any_judged = used_judge_count > 0
@@ -1097,13 +1116,10 @@ def run_livecode_local(client: OpenAICompatClient, *, fast: bool = False, cache_
         reas_tok_sum += int(row.get("reasoning_tokens") or 0)
         _emit(on_progress, "livecode_local", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
-    try:
-        from ..provider_router import is_local_endpoint
-    except ImportError:
-        from provider_router import is_local_endpoint  # type: ignore
-    if is_local_endpoint(client.provider, client.base_url):
-        eff_c = min(max(1, concurrency), 6)
-    elif (client.provider or "").lower() == "xai":
+    local_c = _local_peak_slo_c(client, "livecode_local", concurrency, 6)
+    if local_c is not None:
+        eff_c = local_c
+    elif (getattr(client, "provider", "") or "").lower() == "xai":
         eff_c = min(max(1, concurrency), 4)
     else:
         eff_c = max(1, concurrency)
@@ -1253,7 +1269,9 @@ def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir
                 ev["tps"] = round(out_tok_sum / w_s, 1)
             on_progress(ev)
 
-    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 8), on_item_done=_done)
+    hb_local_c = _local_peak_slo_c(client, "healthbench", concurrency, 8)
+    eff_hb = min(hb_local_c, 24) if hb_local_c is not None else min(max(1, concurrency), 8)
+    rows = run_parallel(items, _work, concurrency=eff_hb, on_item_done=_done)
     return summarize_rows(
         "healthbench", rows, time.perf_counter() - t0, meta=meta,
         expected_n=cap, grading_mode="llm_judge", judge_model=judge_client.model,
@@ -1373,8 +1391,11 @@ def run_mlcr_aa(client: OpenAICompatClient, *, fast: bool = False, cache_dir: Pa
         reas_tok_sum += int(row.get("reasoning_tokens") or 0)
         _emit(on_progress, "mlcr_aa", done, total, passed, errors, leaks, wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum)
 
-    # Serialize on local single-big-slot servers; allow modest concurrency on cloud APIs.
-    eff_c = 1 if client.provider in ("local", "openai-compat") else min(max(1, concurrency), 4)
+    # Serialize on local single-big-slot servers unless Peak SLO concurrency is configured on the rig.
+    if getattr(client, "provider", "") in ("local", "openai-compat"):
+        eff_c = _local_peak_slo_c(client, "mlcr_aa", concurrency, 1) or 1
+    else:
+        eff_c = min(max(1, concurrency), 4)
     rows = run_parallel(picked, _work, concurrency=eff_c, on_item_done=_done)
     tier_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for r in rows:

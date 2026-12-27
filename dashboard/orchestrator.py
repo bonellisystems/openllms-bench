@@ -409,6 +409,11 @@ def _build_iq_command(
     effort = str(opts.get("effort") or "default")
     temperature = opts.get("temperature")
     concurrency = int(opts.get("concurrency") or (6 if provider == "cli-codex" else (2 if is_cli_provider(provider) else 16)))
+    if provider in ("local", "openai-compat") and rig.get("peak_slo_concurrency"):
+        from benchmarks.provider_router import resolve_local_peak_slo_concurrency
+        concurrency = resolve_local_peak_slo_concurrency(
+            provider, url, "iq", concurrency, peak_slo=int(rig["peak_slo_concurrency"]),
+        )
     api_key_env = str(opts.get("api_key_env") or rig.get("api_key_env") or "")
     token_cmd = str(opts.get("token_cmd") or rig.get("token_cmd") or "")
     cli_path = str(opts.get("cli_path") or rig.get("cli_path") or "")
@@ -536,6 +541,11 @@ def build_stage_command(
             suite_name = _DOCKER_MAC_STAGES[stage]["mac_suite"]
             json_name = _DOCKER_MAC_STAGES[stage]["mac_json"]
             concurrency = 1
+        elif provider in ("local", "openai-compat") and rig.get("peak_slo_concurrency"):
+            from benchmarks.provider_router import resolve_local_peak_slo_concurrency
+            concurrency = resolve_local_peak_slo_concurrency(
+                provider, url, "mac_bench", concurrency, peak_slo=int(rig["peak_slo_concurrency"]),
+            )
         elif stage == "benchcad" and opts.get("_benchcad_all"):
             suite_name, json_name = "benchcad-all", "benchcad-all.json"
         else:
@@ -586,6 +596,11 @@ def build_stage_command(
         out_path = run_dir / f"{stage}.json"
         if is_cli_provider(provider):
             gambit_c = min(concurrency, 8 if provider == "cli-codex" else 2)
+        elif provider in ("local", "openai-compat") and rig.get("peak_slo_concurrency"):
+            from benchmarks.provider_router import resolve_local_peak_slo_concurrency
+            gambit_c = resolve_local_peak_slo_concurrency(
+                provider, url, stage, concurrency, peak_slo=int(rig["peak_slo_concurrency"]),
+            )
         elif stage in ("aa_lcr", "mlcr_aa") and (stage == "aa_lcr" or provider in ("local", "openai-compat")):
             gambit_c = 1
         elif GAMBIT_CATALOG[stage].get("requires_docker"):

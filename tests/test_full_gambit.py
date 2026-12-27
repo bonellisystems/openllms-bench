@@ -423,6 +423,40 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
         self.assertIn("partial (${doneCount}/${totalCount})", html)
         self.assertIn("${entry.stages_done}/${entry.stages_total} partial", html)
 
+    def test_full_gambit_applies_peak_slo_env_override_and_1800s_timeout(self) -> None:
+        from benchmarks import full_gambit as fg
+
+        seen_kw: dict[str, object] = {}
+        seen_c: dict[str, int] = {}
+
+        class _StubClient:
+            def __init__(self, *args, **kwargs):
+                seen_kw.clear()
+                seen_kw.update(kwargs)
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def _stub_runner(sid_name: str):
+            def _r(client, **kw):
+                seen_c[sid_name] = kw["concurrency"]
+                return {"summary": {"state": "scored", "n": 1, "passed": 1, "errors": 0, "leaks": 0, "score_pct": 100.0, "tps": 10.0}}
+            return _r
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            for sid, exp_c in [("math_500", 48), ("hle_diamond", 24), ("code2video_re", 12), ("vials_vision", 8), ("aa_lcr", 4)]:
+                argv = ["full_gambit.py", "--suite", sid, "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--concurrency", "1", "--out", str(out_dir / f"{sid}.json")]
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.dict(os.environ, {"OPENLLMS_PEAK_SLO_CONCURRENCY": "48", "HF_TOKEN": "hf_test"}, clear=False), \
+                     mock.patch.object(fg, "OpenAICompatClient", _StubClient), \
+                     mock.patch.object(fg, "get_stage_runner", return_value=_stub_runner(sid)):
+                    rc = fg.main()
+                self.assertEqual(rc, 0, sid)
+                self.assertEqual(seen_c[sid], exp_c, sid)
+                if sid != "math_500":
+                    self.assertGreaterEqual(seen_kw["timeout_s"], 1800.0, sid)
+                self.assertGreaterEqual(seen_kw["max_connections"], 64, sid)
+
 
 if __name__ == "__main__":
     unittest.main()

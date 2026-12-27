@@ -946,7 +946,7 @@ def run_aa_3d_re(
             wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum,
         )
 
-    rows = run_parallel(selected, _work, concurrency=min(max(1, concurrency), 2), on_item_done=_done)
+    rows = run_parallel(selected, _work, concurrency=min(max(1, concurrency), 12), on_item_done=_done)
     return summarize_rows(
         "aa_3d_re", rows, time.perf_counter() - t0, meta=meta, expected_n=len(selected),
         grading_mode="llm_judge" if use_judge else "deterministic",

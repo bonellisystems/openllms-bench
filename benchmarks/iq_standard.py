@@ -1459,6 +1459,15 @@ def main() -> int:
         )
         transport_used = target["transport"]
         eff_concurrency = args.concurrency
+        if args.provider == "local" and not target["needs_bridge"]:
+            try:
+                from provider_router import lookup_local_rig_peak_slo, resolve_local_peak_slo_concurrency
+            except ImportError:
+                from benchmarks.provider_router import lookup_local_rig_peak_slo, resolve_local_peak_slo_concurrency
+            slo_cap = lookup_local_rig_peak_slo(target["base_url"])
+            if slo_cap:
+                eff_concurrency = resolve_local_peak_slo_concurrency("local", target["base_url"], "iq", eff_concurrency, peak_slo=slo_cap)
+                print(f"Peak SLO concurrency active: c={eff_concurrency} (rig cap={slo_cap})", flush=True)
         use_stream = not args.no_stream
         eff_stream_idle_timeout = min(args.stream_idle_timeout, args.timeout) if (use_stream and args.stream_idle_timeout > 0) else None
 

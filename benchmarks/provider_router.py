@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from pathlib import Path
 from typing import Any
 
 PROVIDERS: tuple[str, ...] = (
@@ -202,6 +203,93 @@ def mlx_reasoning_budget_for_effort(effort: str) -> int | None:
     if eff in ("xhigh", "max"):
         return -1
     return None
+
+
+def lookup_local_rig_peak_slo(base_url: str, *, rigs_path: Path | None = None) -> int | None:
+    """Return configured peak_slo_concurrency for a local rig matching base_url, or env override."""
+    env_raw = os.environ.get("OPENLLMS_PEAK_SLO_CONCURRENCY", "").strip()
+    if env_raw:
+        try:
+            env_val = int(env_raw)
+            if env_val > 0:
+                return env_val
+        except ValueError:
+            pass
+    if not (base_url or "").strip():
+        return None
+    if rigs_path is not None:
+        p = Path(rigs_path)
+    elif os.environ.get("OPENLLMS_RIGS_PATH", "").strip():
+        p = Path(os.environ["OPENLLMS_RIGS_PATH"].strip())
+    else:
+        p = Path(__file__).resolve().parent.parent / "dashboard" / "local_rigs.json"
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        rigs = doc.get("rigs") if isinstance(doc, dict) else []
+        if not isinstance(rigs, list):
+            return None
+        target_norm = normalize_v1_url(base_url).lower()
+        best: int | None = None
+        for r in rigs:
+            if not isinstance(r, dict):
+                continue
+            r_url = str(r.get("base_url") or "").strip()
+            if not r_url:
+                continue
+            if normalize_v1_url(r_url).lower() != target_norm:
+                continue
+            raw_cap = r.get("peak_slo_concurrency")
+            if isinstance(raw_cap, bool) or raw_cap in (None, ""):
+                continue
+            cap_val = int(raw_cap)
+            if cap_val > 0 and (best is None or cap_val > best):
+                best = cap_val
+        return best
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def resolve_local_peak_slo_concurrency(
+    provider: str,
+    base_url: str,
+    stage: str,
+    requested_concurrency: int,
+    *,
+    peak_slo: int | None = None,
+) -> int:
+    """Resolve slot-aware Peak SLO concurrency for high-capacity local rigs without hurting cloud/default caps."""
+    req = max(1, int(requested_concurrency or 1))
+    if not is_local_endpoint(provider, base_url):
+        return req
+    slo = peak_slo if peak_slo is not None else lookup_local_rig_peak_slo(base_url)
+    if not slo or slo <= 0:
+        return req
+    st = (stage or "").strip().lower()
+    if st in ("cyan_spaceport_3d",) or st.endswith("_docker") or st == "aa_briefcase_lite":
+        return 1
+    if st in (
+        "iq", "mac_bench", "screen", "holdout", "ifbench-all", "omniscience-all",
+        "benchcad", "svg", "math_500", "global_mmlu_lite",
+        "analyst_agent_re", "automation_bench_re", "calendar_bench_re",
+    ):
+        return min(max(req, slo), 64)
+    if st in ("healthbench", "personality_bench_re"):
+        return min(max(req, min(slo, 24)), 24)
+    if st in ("hle_diamond", "livecode_local"):
+        return min(max(req, max(8, slo // 2)), 24)
+    if st in ("code2video_re", "voxel_worlds_re", "aa_3d_re"):
+        return min(max(req, 12), 12)
+    if st in ("mmmu_pro", "vials_vision", "screenspot_pro"):
+        return min(max(req, min(8, max(4, (slo + 5) // 6))), 8)
+    if st == "aa_lcr":
+        return min(max(req, min(4, max(2, (slo + 11) // 12))), 4)
+    if st == "mlcr_aa":
+        return min(max(req, min(8, max(4, (slo + 5) // 6))), 8)
+    if st == "browser_cua_re":
+        return min(max(req, 4), 4)
+    return min(max(req, slo), 64)
 
 
 def is_local_endpoint(provider: str, url: str = "") -> bool:

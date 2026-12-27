@@ -107,6 +107,8 @@ def options(args, panel):
     opts.max_tokens = args.max_tokens or max(thinking_floor, default)
     if is_thinking:
         min_to = 1200 if eff_low in ("high", "xhigh", "max", "ultra") else 900
+        if int(getattr(args, "concurrency", 1) or 1) >= 24:
+            min_to = max(min_to, 1800)
     else:
         min_to = 300 if int(getattr(args, "concurrency", 1) or 1) >= 16 else 120
     if prov == "xai":
@@ -888,6 +890,14 @@ def main():
                     parser.error("svg-load needs at least eight concurrent requests")
                 args.url = args.url or "http://127.0.0.1:8080/v1"
                 args.url, args.model = connect(args.url, args.model, api_key_env=args.api_key_env, auth_mode=args.auth_mode)
+                try:
+                    from provider_router import lookup_local_rig_peak_slo, resolve_local_peak_slo_concurrency
+                except ImportError:
+                    from benchmarks.provider_router import lookup_local_rig_peak_slo, resolve_local_peak_slo_concurrency
+                slo_cap = lookup_local_rig_peak_slo(args.url)
+                if slo_cap:
+                    args.concurrency = resolve_local_peak_slo_concurrency("local", args.url, "mac_bench", args.concurrency, peak_slo=slo_cap)
+                    print(f"Peak SLO concurrency active: c={args.concurrency} (rig cap={slo_cap})")
             args.out.mkdir(parents=True, exist_ok=False)
             print(f"Serving {args.model} | transport={args.transport} | {platform.system()} {platform.machine()} client")
         for rep in range(getattr(args, "repeat", 1)):

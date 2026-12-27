@@ -33,7 +33,9 @@ from benchmarks.provider_router import (
     default_auth_mode_for,
     is_cli_provider,
     is_local_endpoint,
+    lookup_local_rig_peak_slo,
     redact_secrets,
+    resolve_local_peak_slo_concurrency,
     resolve_api_key,
     resolve_openai_compat_target,
 )
@@ -256,16 +258,35 @@ def main() -> int:
         else:
             base_url, api_key = tgt["base_url"], tgt["api_key"]
 
-        if (args.provider or "").lower() == "xai":
-            if any(s in stage_ids for s in ("hle_diamond", "aa_lcr", "mmmu_pro", "vials_vision", "livecode_local")):
-                eff_concurrency = min(eff_concurrency, 3)
-            else:
-                eff_concurrency = min(eff_concurrency, 4)
-        elif is_local_endpoint(args.provider, base_url):
-            if any(s in stage_ids for s in ("code2video_re", "hle_diamond")):
-                eff_concurrency = min(eff_concurrency, 4)
-            elif "livecode_local" in stage_ids:
-                eff_concurrency = min(eff_concurrency, 6)
+        local_peak_slo = lookup_local_rig_peak_slo(base_url) if is_local_endpoint(args.provider, base_url) else None
+        if local_peak_slo:
+            stage_concurrencies = {
+                sid: resolve_local_peak_slo_concurrency(args.provider, base_url, sid, eff_concurrency, peak_slo=local_peak_slo)
+                for sid in stage_ids
+            }
+            max_stage_c = max(stage_concurrencies.values())
+            if any(
+                s in stage_ids
+                for s in (
+                    "hle_diamond", "livecode_local", "code2video_re", "aa_3d_re",
+                    "voxel_worlds_re", "vials_vision", "mmmu_pro", "screenspot_pro",
+                    "aa_lcr", "mlcr_aa",
+                )
+            ):
+                eff_timeout = max(eff_timeout, 1800)
+        else:
+            if (args.provider or "").lower() == "xai":
+                if any(s in stage_ids for s in ("hle_diamond", "aa_lcr", "mmmu_pro", "vials_vision", "livecode_local")):
+                    eff_concurrency = min(eff_concurrency, 3)
+                else:
+                    eff_concurrency = min(eff_concurrency, 4)
+            elif is_local_endpoint(args.provider, base_url):
+                if any(s in stage_ids for s in ("code2video_re", "hle_diamond")):
+                    eff_concurrency = min(eff_concurrency, 4)
+                elif "livecode_local" in stage_ids:
+                    eff_concurrency = min(eff_concurrency, 6)
+            stage_concurrencies = {sid: eff_concurrency for sid in stage_ids}
+            max_stage_c = eff_concurrency
 
         judge_client = None
         if args.judge_model:
@@ -282,7 +303,7 @@ def main() -> int:
                 j_bridge = BridgeHandle(
                     j_tgt["bridge_mode"],
                     default_model=args.judge_model,
-                    max_concurrency=2 if j_tgt["bridge_mode"].startswith("cli-") else max(4, eff_concurrency),
+                    max_concurrency=2 if j_tgt["bridge_mode"].startswith("cli-") else max(4, max_stage_c),
                     timeout_s=int(j_timeout),
                     api_key_env=args.judge_api_key_env,
                     upstream_url=args.judge_url if j_tgt["bridge_mode"] in ("anthropic", "google-vertex") and args.judge_url else "",
@@ -300,7 +321,7 @@ def main() -> int:
                     effort="default",
                     timeout_s=j_timeout,
                     max_tokens=2048,
-                    max_connections=max(16, eff_concurrency),
+                    max_connections=max(64, max_stage_c),
                     no_template_kwargs=not j_tgt["send_template_kwargs"],
                 )
             )
@@ -316,7 +337,7 @@ def main() -> int:
                 temperature=eff_temp,
                 max_tokens=int(args.max_tokens) if args.max_tokens is not None else 2048,
                 explicit_max_tokens=(args.max_tokens is not None),
-                max_connections=max(16, eff_concurrency),
+                max_connections=max(64, max_stage_c),
                 no_template_kwargs=args.no_template_kwargs or (not tgt["send_template_kwargs"]),
             )
         )
@@ -354,7 +375,7 @@ def main() -> int:
                     fast=args.fast,
                     cache_dir=cache_dir,
                     judge_client=judge_client,
-                    concurrency=eff_concurrency,
+                    concurrency=stage_concurrencies[sid],
                     visuals_dir=vis_dir,
                     on_progress=_cb,
                 )
@@ -368,7 +389,7 @@ def main() -> int:
                     "max_tokens": args.max_tokens,
                     "explicit_max_tokens": args.max_tokens is not None,
                     "fast": bool(args.fast),
-                    "concurrency": eff_concurrency,
+                    "concurrency": stage_concurrencies[sid],
                     "timeout_s": eff_timeout,
                     "judge_provider": (args.judge_provider or ("openai-compat" if args.judge_url else "local")) if args.judge_model else "",
                     "judge_model": args.judge_model,
