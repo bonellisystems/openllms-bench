@@ -457,6 +457,41 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                     self.assertGreaterEqual(seen_kw["timeout_s"], 1800.0, sid)
                 self.assertGreaterEqual(seen_kw["max_connections"], 64, sid)
 
+            # High/max effort Peak SLO 3D/code2video gets 2700s timeout floor
+            argv_c2v = ["full_gambit.py", "--suite", "code2video_re", "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--effort", "max", "--concurrency", "1", "--out", str(out_dir / "c2v_max.json")]
+            with mock.patch.object(sys, "argv", argv_c2v), \
+                 mock.patch.dict(os.environ, {"OPENLLMS_PEAK_SLO_CONCURRENCY": "48"}, clear=False), \
+                 mock.patch.object(fg, "OpenAICompatClient", _StubClient), \
+                 mock.patch.object(fg, "get_stage_runner", return_value=_stub_runner("code2video_re_max")):
+                rc = fg.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_c["code2video_re_max"], 12)
+            self.assertGreaterEqual(seen_kw["timeout_s"], 2700.0)
+
+        # Regression: build_stage_command for mac_bench stages with peak_slo_concurrency must set --suite and --concurrency
+        rig_slo = {
+            "id": "spark-4x", "provider": "local", "auth_mode": "none",
+            "base_url": "http://127.0.0.1:8888/v1", "peak_slo_concurrency": 48,
+        }
+        run_rec = {
+            "id": "r-slo", "provider": "local", "auth_mode": "none", "model": "m",
+            "pack": "p", "wave": "w", "options": {"effort": "high", "concurrency": 16},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            for st_key, exp_suite in [
+                ("quant_screen", "screen"),
+                ("quant_holdout", "holdout"),
+                ("ifbench_all", "ifbench-all"),
+                ("omniscience_all", "omniscience-all"),
+                ("benchcad", "benchcad"),
+                ("svg_visual", "svg"),
+            ]:
+                cmd, out_p = build_stage_command(st_key, run_rec, rig_slo, Path(td), Path(td) / f"{st_key}.jsonl")
+                self.assertIn("--suite", cmd)
+                self.assertEqual(cmd[cmd.index("--suite") + 1], exp_suite)
+                self.assertEqual(cmd[cmd.index("--concurrency") + 1], "48")
+                self.assertTrue(out_p.endswith(f"{exp_suite}.json"))
+
 
 if __name__ == "__main__":
     unittest.main()

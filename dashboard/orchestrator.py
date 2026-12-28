@@ -541,11 +541,6 @@ def build_stage_command(
             suite_name = _DOCKER_MAC_STAGES[stage]["mac_suite"]
             json_name = _DOCKER_MAC_STAGES[stage]["mac_json"]
             concurrency = 1
-        elif provider in ("local", "openai-compat") and rig.get("peak_slo_concurrency"):
-            from benchmarks.provider_router import resolve_local_peak_slo_concurrency
-            concurrency = resolve_local_peak_slo_concurrency(
-                provider, url, "mac_bench", concurrency, peak_slo=int(rig["peak_slo_concurrency"]),
-            )
         elif stage == "benchcad" and opts.get("_benchcad_all"):
             suite_name, json_name = "benchcad-all", "benchcad-all.json"
         else:
@@ -559,6 +554,11 @@ def build_stage_command(
                 "svg_visual": ("svg", "svg.json"),
             }
             suite_name, json_name = suite_map[stage]
+        if stage not in _DOCKER_MAC_STAGES and provider in ("local", "openai-compat") and rig.get("peak_slo_concurrency"):
+            from benchmarks.provider_router import resolve_local_peak_slo_concurrency
+            concurrency = resolve_local_peak_slo_concurrency(
+                provider, url, "mac_bench", concurrency, peak_slo=int(rig["peak_slo_concurrency"]),
+            )
         out_dir = run_dir / f"mac_{stage}"
         has_temp = temperature is not None and temperature != ""
         temp_label = str(temperature) if has_temp else "default"

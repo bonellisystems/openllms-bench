@@ -274,6 +274,10 @@ def main() -> int:
                 )
             ):
                 eff_timeout = max(eff_timeout, 1800)
+            if (args.effort or "").lower() in ("high", "xhigh", "max", "ultra") and any(
+                s in stage_ids for s in ("voxel_worlds_re", "aa_3d_re", "code2video_re")
+            ):
+                eff_timeout = max(eff_timeout, 2700)
         else:
             if (args.provider or "").lower() == "xai":
                 if any(s in stage_ids for s in ("hle_diamond", "aa_lcr", "mmmu_pro", "vials_vision", "livecode_local")):
