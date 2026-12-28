@@ -1270,7 +1270,7 @@ def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir
             on_progress(ev)
 
     hb_local_c = _local_peak_slo_c(client, "healthbench", concurrency, 8)
-    eff_hb = min(hb_local_c, 24) if hb_local_c is not None else min(max(1, concurrency), 8)
+    eff_hb = min(hb_local_c, 32) if hb_local_c is not None else min(max(1, concurrency), 8)
     rows = run_parallel(items, _work, concurrency=eff_hb, on_item_done=_done)
     return summarize_rows(
         "healthbench", rows, time.perf_counter() - t0, meta=meta,

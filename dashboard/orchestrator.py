@@ -51,6 +51,62 @@ _CLOUD_SECRET_ENV_VARS = (
 )
 _HF_SECRET_ENV_VARS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 
+_SOLO_SPEED_AND_AUDIT_STAGES = frozenset({"c1_5w", "concurrency_slo", "tool_audit", "standard_prefill"})
+_STAGE_RESOURCE_CLASSES: dict[str, frozenset[str]] = {
+    "vials_vision": frozenset({"vision"}),
+    "mmmu_pro": frozenset({"vision"}),
+    "screenspot_pro": frozenset({"vision"}),
+    "browser_cua_re": frozenset({"vision", "browser"}),
+    "aa_lcr": frozenset({"long_ctx"}),
+    "mlcr_aa": frozenset({"long_ctx"}),
+    "voxel_worlds_re": frozenset({"browser"}),
+    "aa_3d_re": frozenset({"browser"}),
+    "cyan_spaceport_3d": frozenset({"browser"}),
+}
+_PHASE2_PRIORITY: dict[str, int] = {
+    "vials_vision": 1,
+    "hle_diamond": 2,
+    "ifbench_all": 3,
+    "mmmu_pro": 4,
+    "quant_holdout": 5,
+    "livecode_local": 6,
+    "aa_lcr": 7,
+    "screenspot_pro": 8,
+    "mlcr_aa": 9,
+    "browser_cua_re": 10,
+    "omniscience_all": 11,
+    "aa_3d_re": 12,
+    "voxel_worlds_re": 13,
+    "code2video_re": 14,
+    "math_500": 15,
+    "healthbench": 16,
+    "personality_bench_re": 17,
+    "analyst_agent_re": 18,
+    "automation_bench_re": 19,
+    "calendar_bench_re": 20,
+    "quant_screen": 21,
+    "global_mmlu_lite": 22,
+    "svg_visual": 23,
+    "benchcad": 24,
+    "cyan_spaceport_3d": 25,
+}
+
+
+def _merge_intervals_wall_s(intervals: list[tuple[float, float]]) -> float:
+    clean = sorted((float(a), float(b)) for a, b in intervals if b > a)
+    if not clean:
+        return 0.0
+    cur_s, cur_e = clean[0]
+    total = 0.0
+    for s, e in clean[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    return total + (cur_e - cur_s)
+
 
 def _has_non_finite(obj: Any) -> bool:
     if isinstance(obj, float):
@@ -515,6 +571,8 @@ def build_stage_command(
     rig: dict[str, Any],
     run_dir: Path,
     progress_file: Path,
+    *,
+    peak_slo_override: int | None = None,
 ) -> tuple[list[str], str]:
     """Construct the exact CLI command and expected JSON artifact path for a stage."""
     opts = run_rec.get("options") or {}
@@ -554,10 +612,11 @@ def build_stage_command(
                 "svg_visual": ("svg", "svg.json"),
             }
             suite_name, json_name = suite_map[stage]
-        if stage not in _DOCKER_MAC_STAGES and provider in ("local", "openai-compat") and rig.get("peak_slo_concurrency"):
+        eff_peak_slo = int(peak_slo_override) if peak_slo_override else (int(rig["peak_slo_concurrency"]) if rig.get("peak_slo_concurrency") else 0)
+        if stage not in _DOCKER_MAC_STAGES and provider in ("local", "openai-compat") and eff_peak_slo > 0:
             from benchmarks.provider_router import resolve_local_peak_slo_concurrency
             concurrency = resolve_local_peak_slo_concurrency(
-                provider, url, "mac_bench", concurrency, peak_slo=int(rig["peak_slo_concurrency"]),
+                provider, url, "mac_bench", concurrency, peak_slo=eff_peak_slo,
             )
         out_dir = run_dir / f"mac_{stage}"
         has_temp = temperature is not None and temperature != ""
@@ -594,12 +653,13 @@ def build_stage_command(
 
     if stage in GAMBIT_CATALOG:
         out_path = run_dir / f"{stage}.json"
+        eff_peak_slo = int(peak_slo_override) if peak_slo_override else (int(rig["peak_slo_concurrency"]) if rig.get("peak_slo_concurrency") else 0)
         if is_cli_provider(provider):
             gambit_c = min(concurrency, 8 if provider == "cli-codex" else 2)
-        elif provider in ("local", "openai-compat") and rig.get("peak_slo_concurrency"):
+        elif provider in ("local", "openai-compat") and eff_peak_slo > 0:
             from benchmarks.provider_router import resolve_local_peak_slo_concurrency
             gambit_c = resolve_local_peak_slo_concurrency(
-                provider, url, stage, concurrency, peak_slo=int(rig["peak_slo_concurrency"]),
+                provider, url, stage, concurrency, peak_slo=eff_peak_slo,
             )
         elif stage in ("aa_lcr", "mlcr_aa") and (stage == "aa_lcr" or provider in ("local", "openai-compat")):
             gambit_c = 1
@@ -797,7 +857,12 @@ def _read_json_safe(path: str | Path) -> dict[str, Any] | None:
         return None
 
 
-def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, str]) -> dict[str, Any]:
+def summarize_run_artifacts(
+    run_rec: dict[str, Any],
+    stage_artifacts: dict[str, str],
+    *,
+    active_wall_s: float | None = None,
+) -> dict[str, Any]:
     """Aggregate all completed artifacts (including coalesced & individual iq_* stages) into Frontier IQ v3."""
     iq_docs: list[dict[str, Any]] = []
     seen_iq_paths: set[str] = set()
@@ -856,6 +921,8 @@ def summarize_run_artifacts(run_rec: dict[str, Any], stage_artifacts: dict[str, 
         gambit_docs=gambit_docs,
         receipt_paths={k: v for k, v in stage_artifacts.items() if v},
     )
+    if active_wall_s is not None and math.isfinite(active_wall_s) and active_wall_s >= 0:
+        sc.setdefault("summary", {}).setdefault("telemetry", {})["active_wall_s"] = round(float(active_wall_s), 2)
     run_dir = Path(run_rec["run_dir"])
     if run_dir.is_dir():
         (run_dir / "frontier_scorecard.json").write_text(
@@ -972,7 +1039,7 @@ class Orchestrator:
         self._shutting_down = False
         self._started = False
         self._cancel_events: dict[str, threading.Event] = {}
-        self._active_procs: dict[str, subprocess.Popen[str]] = {}
+        self._active_procs: dict[str, set[subprocess.Popen[str]]] = {}
         self._workers: dict[str, threading.Thread] = {}
         self._subscribers: list[Callable[[dict[str, Any]], None]] = []
 
@@ -1009,7 +1076,7 @@ class Orchestrator:
         with self._dispatch_lock, self._state_lock:
             self._shutting_down = True
             evs = list(self._cancel_events.values())
-            procs = list(self._active_procs.values())
+            procs = [p for pset in self._active_procs.values() for p in pset]
             workers = list(self._workers.values())
         for ev in evs:
             ev.set()
@@ -1284,10 +1351,10 @@ class Orchestrator:
         if rec["status"] in ("running", "scoring"):
             with self._state_lock:
                 ev = self._cancel_events.get(run_id)
-                proc = self._active_procs.get(run_id)
+                procs = list(self._active_procs.get(run_id) or ())
             if ev is not None:
                 ev.set()
-            if proc is not None:
+            for proc in procs:
                 _terminate_proc(proc)
             return self.store.get_run(run_id)
         return rec
@@ -1301,6 +1368,7 @@ class Orchestrator:
         override_env_name: str = "",
         override_auth_mode: str = "",
         keep_env_names: tuple[str, ...] | list[str] = (),
+        extra_env: dict[str, str] | None = None,
     ) -> dict[str, str]:
         child_env = os.environ.copy()
         is_override = bool(override_provider)
@@ -1352,6 +1420,9 @@ class Orchestrator:
         for hf_var in _HF_SECRET_ENV_VARS:
             if hf_var not in keep_set:
                 child_env.pop(hf_var, None)
+        if extra_env:
+            for k, v in extra_env.items():
+                child_env[str(k)] = str(v)
         return child_env
 
     def _run_subprocess_cmd(
@@ -1370,6 +1441,7 @@ class Orchestrator:
         override_env_name: str = "",
         override_auth_mode: str = "",
         keep_env_names: tuple[str, ...] | list[str] = (),
+        extra_env: dict[str, str] | None = None,
     ) -> tuple[int, str, str]:
         proc: subprocess.Popen[str] | None = None
         offset = progress_file.stat().st_size if progress_file.is_file() else 0
@@ -1391,6 +1463,7 @@ class Orchestrator:
                     override_env_name=override_env_name,
                     override_auth_mode=override_auth_mode,
                     keep_env_names=keep_env_names,
+                    extra_env=extra_env,
                 ),
             }
             if os.name != "nt":
@@ -1398,7 +1471,7 @@ class Orchestrator:
             proc = subprocess.Popen(cmd, **popen_kwargs)
             try:
                 with self._state_lock:
-                    self._active_procs[rec["id"]] = proc
+                    self._active_procs.setdefault(rec["id"], set()).add(proc)
                 self.store.update_run(rec["id"], pid=proc.pid)
                 while proc.poll() is None:
                     if cancel_ev.is_set():
@@ -1418,7 +1491,11 @@ class Orchestrator:
                 if proc.poll() is None:
                     _terminate_proc(proc)
                 with self._state_lock:
-                    self._active_procs.pop(rec["id"], None)
+                    pset = self._active_procs.get(rec["id"])
+                    if pset is not None:
+                        pset.discard(proc)
+                        if not pset:
+                            self._active_procs.pop(rec["id"], None)
                 if cancel_ev.is_set() or STAGES.get(stage_label, {}).get("requires_docker"):
                     rid_lbl = str(rec.get("id") or "").strip()
                     if rid_lbl and re.fullmatch(r"[A-Za-z0-9._-]+", rid_lbl):
@@ -1445,10 +1522,14 @@ class Orchestrator:
         progress_file: Path,
         cancel_ev: threading.Event,
         on_event: Callable[[dict[str, Any]], None],
+        *,
+        peak_slo_override: int | None = None,
     ) -> tuple[int, str, str]:
         stage_pf = run_dir / f"progress_{stage}.jsonl"
         opts = rec.get("options") or {}
-        cmd, artifact_path = build_stage_command(stage, rec, rig, run_dir, stage_pf)
+        cmd, artifact_path = build_stage_command(
+            stage, rec, rig, run_dir, stage_pf, peak_slo_override=peak_slo_override,
+        )
         keep_list: list[str] = []
         cand_model = str(rec.get("model") or "")
         if stage in GAMBIT_CATALOG and _should_attach_gambit_judge(stage, opts, candidate_model=cand_model):
@@ -1457,6 +1538,7 @@ class Orchestrator:
         if STAGES.get(stage, {}).get("requires_hf_token"):
             keep_list.extend(_HF_SECRET_ENV_VARS)
         keep_vars: tuple[str, ...] = tuple(dict.fromkeys(k for k in keep_list if k))
+        sub_extra_env = {"OPENLLMS_PEAK_SLO_CONCURRENCY": str(int(peak_slo_override))} if peak_slo_override else None
         rc, art_path, err_msg = self._run_subprocess_cmd(
             cmd,
             artifact_path,
@@ -1468,6 +1550,7 @@ class Orchestrator:
             on_event,
             stage_label=stage,
             keep_env_names=keep_vars,
+            extra_env=sub_extra_env,
         )
         if rc == 0 and stage == "omniscience_all" and _should_attach_gambit_judge("omniscience_all", opts, candidate_model=cand_model):
             j_model = str(opts.get("judge_model") or "").strip()
@@ -1671,6 +1754,8 @@ class Orchestrator:
     def _run_worker(self, run_id: str, rig: dict[str, Any], cancel_ev: threading.Event) -> None:
         stage_artifacts: dict[str, str] = {}
         failed_stages: list[tuple[str, str]] = []
+        stage_intervals: list[tuple[float, float]] = []
+        results_lock = threading.Lock()
         final_status = "done"
         final_error = ""
         try:
@@ -1684,164 +1769,161 @@ class Orchestrator:
             executor = self._stage_executor or self._run_subprocess_stage
             self._broadcast("run_started", {"rig_id": rig["id"], "model": rec["model"]}, run_id=run_id)
 
-            iq_stages_in_run = [s for s in rec["stages"] if s in _IQ_INDIVIDUAL]
-            iq_coalesced_done = False
+            def _run_iq_coalesced(iq_stages_in_run: list[str]) -> None:
+                group_key = "iq_v2" if set(_ALL_IQ_KEYS).issubset(set(iq_stages_in_run)) else "iq_subset"
+                for st in iq_stages_in_run:
+                    self.store.upsert_stage(run_id, st, status="running", total=self._stage_expected_total(st, opts), message=f"Running in coalesced {group_key}")
+                group_pf = run_dir / f"progress_{group_key}.jsonl"
+                cmd, art_path = _build_iq_command(group_key, iq_stages_in_run, rec, rig, run_dir, group_pf)
 
-            for stage in rec["stages"]:
-                if cancel_ev.is_set():
-                    final_status = "cancelled"
-                    final_error = "Cancelled by user"
-                    break
-
-                # Coalesce 2+ individual iq_* stages into ONE pipelined iq_standard.py call.
-                if self._stage_executor is None and stage in _IQ_INDIVIDUAL and len(iq_stages_in_run) >= 2:
-                    if iq_coalesced_done:
-                        continue
-                    iq_coalesced_done = True
-                    group_key = "iq_v2" if set(_ALL_IQ_KEYS).issubset(set(iq_stages_in_run)) else "iq_subset"
-                    for st in iq_stages_in_run:
-                        self.store.upsert_stage(run_id, st, status="running", total=self._stage_expected_total(st, opts), message=f"Running in coalesced {group_key}")
-                    group_pf = run_dir / f"progress_{group_key}.jsonl"
-                    cmd, art_path = _build_iq_command(group_key, iq_stages_in_run, rec, rig, run_dir, group_pf)
-
-                    def _on_iq_ev(ev: dict[str, Any], _gk: str = group_key, _iqs: list[str] = list(iq_stages_in_run)) -> None:
-                        clean_ev = _sanitize_progress_event(ev)
-                        pillar = str(clean_ev.get("pillar") or "")
-                        mapped = _IQ_PILLAR_TO_STAGE.get(pillar)
-                        target_st = mapped if (mapped and mapped in _iqs) else _gk
+                def _on_iq_ev(ev: dict[str, Any], _gk: str = group_key, _iqs: list[str] = list(iq_stages_in_run)) -> None:
+                    clean_ev = _sanitize_progress_event(ev)
+                    pillar = str(clean_ev.get("pillar") or "")
+                    mapped = _IQ_PILLAR_TO_STAGE.get(pillar)
+                    target_st = mapped if (mapped and mapped in _iqs) else _gk
+                    try:
+                        comp = int(clean_ev.get("completed") or 0)
+                        tot = int(clean_ev.get("total") or 0)
+                        leaks_v = int(clean_ev.get("leaks") or 0)
+                        errs_v = int(clean_ev.get("errors") or 0)
+                    except (ValueError, TypeError):
+                        comp = tot = leaks_v = errs_v = 0
+                    if mapped and mapped in _iqs:
+                        sp_v = clean_ev.get("score_pct")
+                        tps_v = clean_ev.get("tps")
+                        ws_v = clean_ev.get("wall_s")
+                        sp_f = float(sp_v) if isinstance(sp_v, (int, float)) and not isinstance(sp_v, bool) and math.isfinite(sp_v) else None
+                        tps_f = float(tps_v) if isinstance(tps_v, (int, float)) and not isinstance(tps_v, bool) and math.isfinite(tps_v) else None
+                        ws_f = float(ws_v) if isinstance(ws_v, (int, float)) and not isinstance(ws_v, bool) and math.isfinite(ws_v) and ws_v >= 0 else None
                         try:
-                            comp = int(clean_ev.get("completed") or 0)
-                            tot = int(clean_ev.get("total") or 0)
-                            leaks_v = int(clean_ev.get("leaks") or 0)
-                            errs_v = int(clean_ev.get("errors") or 0)
+                            in_t_v = int(clean_ev.get("prompt_tokens") or 0)
+                            out_t_v = int(clean_ev.get("completion_tokens") or 0)
+                            reas_t_v = int(clean_ev.get("reasoning_tokens") or 0)
                         except (ValueError, TypeError):
-                            comp = tot = leaks_v = errs_v = 0
-                        if mapped and mapped in _iqs:
-                            sp_v = clean_ev.get("score_pct")
-                            tps_v = clean_ev.get("tps")
-                            ws_v = clean_ev.get("wall_s")
-                            sp_f = float(sp_v) if isinstance(sp_v, (int, float)) and not isinstance(sp_v, bool) and math.isfinite(sp_v) else None
-                            tps_f = float(tps_v) if isinstance(tps_v, (int, float)) and not isinstance(tps_v, bool) and math.isfinite(tps_v) else None
-                            ws_f = float(ws_v) if isinstance(ws_v, (int, float)) and not isinstance(ws_v, bool) and math.isfinite(ws_v) and ws_v >= 0 else None
-                            try:
-                                in_t_v = int(clean_ev.get("prompt_tokens") or 0)
-                                out_t_v = int(clean_ev.get("completion_tokens") or 0)
-                                reas_t_v = int(clean_ev.get("reasoning_tokens") or 0)
-                            except (ValueError, TypeError):
-                                in_t_v = out_t_v = reas_t_v = 0
-                            eff_tot = self._stage_expected_total(target_st, opts) or tot
-                            self.store.upsert_stage(
-                                run_id, target_st, status="running", pillar=pillar,
-                                completed=comp, total=eff_tot,
-                                score_pct=sp_f,
-                                tps=tps_f,
-                                wall_s=ws_f,
-                                prompt_tokens=in_t_v,
-                                completion_tokens=out_t_v,
-                                reasoning_tokens=reas_t_v,
-                                leaks=0, errors=0, message=str(clean_ev.get("message") or ""),
-                            )
-                            self._broadcast("stage_progress", {**clean_ev, "stage": target_st, "total": eff_tot}, run_id=run_id, stage=target_st)
+                            in_t_v = out_t_v = reas_t_v = 0
+                        eff_tot = self._stage_expected_total(target_st, opts) or tot
+                        self.store.upsert_stage(
+                            run_id, target_st, status="running", pillar=pillar,
+                            completed=comp, total=eff_tot,
+                            score_pct=sp_f,
+                            tps=tps_f,
+                            wall_s=ws_f,
+                            prompt_tokens=in_t_v,
+                            completion_tokens=out_t_v,
+                            reasoning_tokens=reas_t_v,
+                            leaks=0, errors=0, message=str(clean_ev.get("message") or ""),
+                        )
+                        self._broadcast("stage_progress", {**clean_ev, "stage": target_st, "total": eff_tot}, run_id=run_id, stage=target_st)
 
+                t0_iq = time.monotonic()
+                try:
                     rc, art_path, err = self._run_subprocess_cmd(
                         cmd, art_path, rec, rig, run_dir / f"{group_key}.log", group_pf, cancel_ev, _on_iq_ev, stage_label=group_key
                     )
-                    if cancel_ev.is_set():
-                        for st in iq_stages_in_run:
-                            self.store.upsert_stage(run_id, st, status="cancelled", message="Cancelled")
-                        final_status = "cancelled"
-                        final_error = "Cancelled by user"
-                        break
-                    art_doc = _read_json_safe(art_path)
-                    if not art_doc:
-                        err_text = redact_secrets(err) if rc != 0 else f"Missing or empty artifact JSON: {art_path}"
-                        for st in iq_stages_in_run:
-                            self.store.upsert_stage(run_id, st, status="failed", score_pct=None, clear_score=True, errors=1, message=err_text, artifact_path=art_path)
-                            self._broadcast(
-                                "stage_done",
-                                {"stage": st, "status": "failed", "score_pct": None, "artifact": Path(art_path).name, "message": err_text},
-                                run_id=run_id, stage=st,
-                            )
-                        failed_stages.append((group_key, err_text))
-                        continue
-                    stage_artifacts[group_key] = art_path
-                    benches = art_doc.get("benchmarks") if isinstance(art_doc.get("benchmarks"), list) else []
-                    rows_by_stage: dict[str, list[dict[str, Any]]] = {st: [] for st in iq_stages_in_run}
-                    for b in benches:
-                        if isinstance(b, dict):
-                            mapped_st = _IQ_PILLAR_TO_STAGE.get(str(b.get("id") or ""))
-                            if mapped_st and mapped_st in rows_by_stage:
-                                rows_by_stage[mapped_st].append(b)
-                    iq_any_failed = False
+                finally:
+                    t1_iq = time.monotonic()
+                    with results_lock:
+                        stage_intervals.append((t0_iq, t1_iq))
+                if cancel_ev.is_set():
                     for st in iq_stages_in_run:
-                        tot_st = self._stage_expected_total(st, opts)
-                        srows = rows_by_stage.get(st) or []
-                        if srows:
-                            comp_st = sum(int(b.get("n_scored") or 0) for b in srows)
-                            tot_meas = sum(int(b.get("n_target") or 0) for b in srows)
-                            if tot_meas > 0:
-                                tot_st = tot_meas
-                            sc_pairs = [
-                                (float(b["score_pct"]), max(1, int(b.get("n_scored") or b.get("n_target") or 1)))
-                                for b in srows
-                                if isinstance(b.get("score_pct"), (int, float)) and not isinstance(b.get("score_pct"), bool) and math.isfinite(b["score_pct"])
-                            ]
-                            sp_st = round(sum(s * w for s, w in sc_pairs) / sum(w for _, w in sc_pairs), 2) if sc_pairs else None
-                            tps_vals = [
-                                float(b["agg_completion_tps"])
-                                for b in srows
-                                if isinstance(b.get("agg_completion_tps"), (int, float)) and not isinstance(b.get("agg_completion_tps"), bool) and math.isfinite(b["agg_completion_tps"])
-                            ]
-                            tps_st = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else None
-                            wall_vals = [
-                                float(b["wall_s"] if b.get("wall_s") is not None else b["wall_clock_s"])
-                                for b in srows
-                                if isinstance(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"), (int, float))
-                                and not isinstance(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"), bool)
-                                and math.isfinite(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"))
-                                and (b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s")) >= 0
-                            ]
-                            wall_st = round(max(wall_vals), 2) if wall_vals else None
-                            in_st = sum(int(b.get("prompt_tokens") or 0) for b in srows)
-                            out_st = sum(int(b.get("completion_tokens") or 0) for b in srows)
-                            reas_st = sum(int(b.get("reasoning_tokens") or 0) for b in srows)
-                            leaks_st = sum(int(b.get("dsml_leaks") or 0) for b in srows)
-                            errs_st = sum(int(b.get("sample_errors") or 0) for b in srows)
-                            st_ok = (
-                                all(str(b.get("status") or "") in ("success", "done", "complete") for b in srows)
-                                and errs_st == 0
-                                and comp_st >= tot_st
-                            )
-                            st_status = "done" if st_ok else "failed"
-                            st_msg = "Completed" if st_ok else f"Incomplete ({comp_st}/{tot_st}, errors={errs_st})"
-                        else:
-                            comp_st, sp_st, tps_st, wall_st, in_st, out_st, reas_st, leaks_st, errs_st, st_status = 0, None, None, None, 0, 0, 0, 0, 1, "failed"
-                            st_msg = redact_secrets(err) if err else f"Missing benchmark row for {st}"
-                        self.store.upsert_stage(
-                            run_id, st, status=st_status, completed=comp_st, total=tot_st,
-                            score_pct=sp_st, clear_score=True, tps=tps_st, wall_s=wall_st,
-                            prompt_tokens=in_st, completion_tokens=out_st, reasoning_tokens=reas_st,
-                            leaks=leaks_st, errors=errs_st,
-                            artifact_path=art_path, message=st_msg,
-                        )
+                        self.store.upsert_stage(run_id, st, status="cancelled", message="Cancelled")
+                    return
+                art_doc = _read_json_safe(art_path)
+                if not art_doc:
+                    err_text = redact_secrets(err) if rc != 0 else f"Missing or empty artifact JSON: {art_path}"
+                    for st in iq_stages_in_run:
+                        self.store.upsert_stage(run_id, st, status="failed", score_pct=None, clear_score=True, errors=1, message=err_text, artifact_path=art_path)
                         self._broadcast(
                             "stage_done",
-                            {
-                                "stage": st, "status": st_status, "artifact": Path(art_path).name,
-                                "total": tot_st, "completed": comp_st, "score_pct": sp_st,
-                                "tps": tps_st, "wall_s": wall_st,
-                                "prompt_tokens": in_st, "completion_tokens": out_st, "reasoning_tokens": reas_st,
-                                "message": st_msg,
-                            },
+                            {"stage": st, "status": "failed", "score_pct": None, "artifact": Path(art_path).name, "message": err_text},
                             run_id=run_id, stage=st,
                         )
-                        if st_status != "done":
-                            iq_any_failed = True
+                    with results_lock:
+                        failed_stages.append((group_key, err_text))
+                    return
+                with results_lock:
+                    stage_artifacts[group_key] = art_path
+                benches = art_doc.get("benchmarks") if isinstance(art_doc.get("benchmarks"), list) else []
+                rows_by_stage: dict[str, list[dict[str, Any]]] = {st: [] for st in iq_stages_in_run}
+                for b in benches:
+                    if isinstance(b, dict):
+                        mapped_st = _IQ_PILLAR_TO_STAGE.get(str(b.get("id") or ""))
+                        if mapped_st and mapped_st in rows_by_stage:
+                            rows_by_stage[mapped_st].append(b)
+                iq_any_failed = False
+                for st in iq_stages_in_run:
+                    tot_st = self._stage_expected_total(st, opts)
+                    srows = rows_by_stage.get(st) or []
+                    if srows:
+                        comp_st = sum(int(b.get("n_scored") or 0) for b in srows)
+                        tot_meas = sum(int(b.get("n_target") or 0) for b in srows)
+                        if tot_meas > 0:
+                            tot_st = tot_meas
+                        sc_pairs = [
+                            (float(b["score_pct"]), max(1, int(b.get("n_scored") or b.get("n_target") or 1)))
+                            for b in srows
+                            if isinstance(b.get("score_pct"), (int, float)) and not isinstance(b.get("score_pct"), bool) and math.isfinite(b["score_pct"])
+                        ]
+                        sp_st = round(sum(s * w for s, w in sc_pairs) / sum(w for _, w in sc_pairs), 2) if sc_pairs else None
+                        tps_vals = [
+                            float(b["agg_completion_tps"])
+                            for b in srows
+                            if isinstance(b.get("agg_completion_tps"), (int, float)) and not isinstance(b.get("agg_completion_tps"), bool) and math.isfinite(b["agg_completion_tps"])
+                        ]
+                        tps_st = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else None
+                        wall_vals = [
+                            float(b["wall_s"] if b.get("wall_s") is not None else b["wall_clock_s"])
+                            for b in srows
+                            if isinstance(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"), (int, float))
+                            and not isinstance(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"), bool)
+                            and math.isfinite(b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s"))
+                            and (b.get("wall_s") if b.get("wall_s") is not None else b.get("wall_clock_s")) >= 0
+                        ]
+                        wall_st = round(max(wall_vals), 2) if wall_vals else None
+                        in_st = sum(int(b.get("prompt_tokens") or 0) for b in srows)
+                        out_st = sum(int(b.get("completion_tokens") or 0) for b in srows)
+                        reas_st = sum(int(b.get("reasoning_tokens") or 0) for b in srows)
+                        leaks_st = sum(int(b.get("dsml_leaks") or 0) for b in srows)
+                        errs_st = sum(int(b.get("sample_errors") or 0) for b in srows)
+                        st_ok = (
+                            all(str(b.get("status") or "") in ("success", "done", "complete") for b in srows)
+                            and errs_st == 0
+                            and comp_st >= tot_st
+                        )
+                        st_status = "done" if st_ok else "failed"
+                        st_msg = "Completed" if st_ok else f"Incomplete ({comp_st}/{tot_st}, errors={errs_st})"
+                    else:
+                        comp_st, sp_st, tps_st, wall_st, in_st, out_st, reas_st, leaks_st, errs_st, st_status = 0, None, None, None, 0, 0, 0, 0, 1, "failed"
+                        st_msg = redact_secrets(err) if err else f"Missing benchmark row for {st}"
+                    self.store.upsert_stage(
+                        run_id, st, status=st_status, completed=comp_st, total=tot_st,
+                        score_pct=sp_st, clear_score=True, tps=tps_st, wall_s=wall_st,
+                        prompt_tokens=in_st, completion_tokens=out_st, reasoning_tokens=reas_st,
+                        leaks=leaks_st, errors=errs_st,
+                        artifact_path=art_path, message=st_msg,
+                    )
+                    self._broadcast(
+                        "stage_done",
+                        {
+                            "stage": st, "status": st_status, "artifact": Path(art_path).name,
+                            "total": tot_st, "completed": comp_st, "score_pct": sp_st,
+                            "tps": tps_st, "wall_s": wall_st,
+                            "prompt_tokens": in_st, "completion_tokens": out_st, "reasoning_tokens": reas_st,
+                            "message": st_msg,
+                        },
+                        run_id=run_id, stage=st,
+                    )
+                    if st_status != "done":
+                        iq_any_failed = True
+                        with results_lock:
                             failed_stages.append((st, f"{st}: {st_msg}"))
-                    if rc != 0 and not iq_any_failed:
+                if rc != 0 and not iq_any_failed:
+                    with results_lock:
                         failed_stages.append((group_key, redact_secrets(err)))
-                    continue
 
+            def _execute_stage(stage: str, *, peak_slo_override: int | None = None) -> None:
+                if cancel_ev.is_set():
+                    return
                 default_total = self._stage_expected_total(stage, opts)
                 self.store.upsert_stage(run_id, stage, status="running", total=default_total, message="Starting")
                 self._broadcast("stage_progress", {"stage": stage, "status": "running", "completed": 0, "total": default_total}, run_id=run_id, stage=stage)
@@ -1880,18 +1962,29 @@ class Orchestrator:
                     )
                     self._broadcast("stage_progress", clean_ev, run_id=run_id, stage=st)
 
-                rc, art_path, err = executor(stage, rec, rig, run_dir, progress_file, cancel_ev, _on_ev)
+                t0_st = time.monotonic()
+                try:
+                    if self._stage_executor is None:
+                        rc, art_path, err = self._run_subprocess_stage(
+                            stage, rec, rig, run_dir, progress_file, cancel_ev, _on_ev,
+                            peak_slo_override=peak_slo_override,
+                        )
+                    else:
+                        rc, art_path, err = executor(stage, rec, rig, run_dir, progress_file, cancel_ev, _on_ev)
+                finally:
+                    t1_st = time.monotonic()
+                    with results_lock:
+                        stage_intervals.append((t0_st, t1_st))
                 if cancel_ev.is_set():
                     self.store.upsert_stage(run_id, stage, status="cancelled", message="Cancelled")
-                    final_status = "cancelled"
-                    final_error = "Cancelled by user"
-                    break
+                    return
                 if rc != 0:
                     if rc == 1 and self._stage_executor is None:
                         art_doc = _read_json_safe(art_path)
                         is_gate_ok, gate_msg = _is_completed_gate_receipt(stage, art_doc)
                         if is_gate_ok:
-                            stage_artifacts[stage] = art_path
+                            with results_lock:
+                                stage_artifacts[stage] = art_path
                             done_metrics = self._extract_stage_artifact_metrics(stage, art_doc)
                             cur_row = next((s for s in (self.store.get_run(run_id) or {}).get("stage_progress", []) if s["stage"] == stage), {})
                             comp_g = int(cur_row.get("completed") or 0)
@@ -1914,7 +2007,7 @@ class Orchestrator:
                                 {"stage": stage, "status": "done", "artifact": Path(art_path).name, "completed": comp_g, "total": tot_g, "score_pct": score_g, "message": gate_msg},
                                 run_id=run_id, stage=stage,
                             )
-                            continue
+                            return
                     err_text = redact_secrets(err)
                     self.store.upsert_stage(run_id, stage, status="failed", score_pct=None, clear_score=True, errors=1, message=err_text, artifact_path=art_path)
                     self._broadcast(
@@ -1922,8 +2015,9 @@ class Orchestrator:
                         {"stage": stage, "status": "failed", "score_pct": None, "artifact": Path(art_path).name if art_path else "", "message": err_text},
                         run_id=run_id, stage=stage,
                     )
-                    failed_stages.append((stage, err_text))
-                    continue
+                    with results_lock:
+                        failed_stages.append((stage, err_text))
+                    return
                 if self._stage_executor is None:
                     done_doc = _read_json_safe(art_path)
                     if not done_doc:
@@ -1934,8 +2028,9 @@ class Orchestrator:
                             {"stage": stage, "status": "failed", "score_pct": None, "artifact": Path(art_path).name if art_path else "", "message": err_text},
                             run_id=run_id, stage=stage,
                         )
-                        failed_stages.append((stage, err_text))
-                        continue
+                        with results_lock:
+                            failed_stages.append((stage, err_text))
+                        return
                     done_metrics = self._extract_stage_artifact_metrics(stage, done_doc)
                     # Reject invalid/partial receipts exiting 0 so incomplete runs never masquerade as done.
                     d_summ = done_doc.get("summary") if isinstance(done_doc.get("summary"), dict) else None
@@ -2000,11 +2095,13 @@ class Orchestrator:
                             {**done_metrics, "stage": stage, "status": "failed", "artifact": Path(art_path).name if art_path else "", "score_pct": None, "message": err_text},
                             run_id=run_id, stage=stage,
                         )
-                        failed_stages.append((stage, err_text))
-                        continue
+                        with results_lock:
+                            failed_stages.append((stage, err_text))
+                        return
                 else:
                     done_metrics = {}
-                stage_artifacts[stage] = art_path
+                with results_lock:
+                    stage_artifacts[stage] = art_path
                 cur_row = next((s for s in (self.store.get_run(run_id) or {}).get("stage_progress", []) if s["stage"] == stage), {})
                 tot = int(cur_row.get("total") or default_total)
                 self.store.upsert_stage(
@@ -2026,6 +2123,110 @@ class Orchestrator:
                     run_id=run_id, stage=stage,
                 )
 
+            rig_peak_slo = int(rig.get("peak_slo_concurrency") or 0) if rec["provider"] in ("local", "openai-compat") else 0
+            stage_parallel = 3 if rig_peak_slo >= 64 else (2 if rig_peak_slo >= 32 else 1)
+            stage_peak_slo = 48 if rig_peak_slo >= 64 else (24 if rig_peak_slo >= 32 else None)
+
+            iq_stages_in_run = [s for s in rec["stages"] if s in _IQ_INDIVIDUAL]
+            iq_coalesced_done = False
+
+            if stage_parallel <= 1:
+                for stage in rec["stages"]:
+                    if cancel_ev.is_set():
+                        break
+                    if self._stage_executor is None and stage in _IQ_INDIVIDUAL and len(iq_stages_in_run) >= 2:
+                        if iq_coalesced_done:
+                            continue
+                        iq_coalesced_done = True
+                        _run_iq_coalesced(iq_stages_in_run)
+                        if cancel_ev.is_set():
+                            break
+                        continue
+                    _execute_stage(stage)
+                    if cancel_ev.is_set():
+                        break
+            else:
+                phase3_solo = [
+                    s for s in rec["stages"]
+                    if s not in _IQ_INDIVIDUAL
+                    and (s in _SOLO_SPEED_AND_AUDIT_STAGES or STAGES.get(s, {}).get("requires_docker"))
+                ]
+                phase3_set = set(phase3_solo)
+                phase2_pool = [s for s in rec["stages"] if s not in _IQ_INDIVIDUAL and s not in phase3_set]
+
+                # Phase 1 (Solo): IQ block at full rig Peak SLO
+                if iq_stages_in_run and not cancel_ev.is_set():
+                    if self._stage_executor is None and len(iq_stages_in_run) >= 2:
+                        _run_iq_coalesced(iq_stages_in_run)
+                    else:
+                        for st in iq_stages_in_run:
+                            if cancel_ev.is_set():
+                                break
+                            _execute_stage(st, peak_slo_override=None)
+
+                # Phase 2 (Dynamic Ready-Queue Pipelined Pool): non-IQ, non-speed/audit, non-Docker stages
+                if phase2_pool and not cancel_ev.is_set():
+                    if len(phase2_pool) == 1:
+                        _execute_stage(phase2_pool[0], peak_slo_override=None)
+                    else:
+                        pending = sorted(phase2_pool, key=lambda s: (_PHASE2_PRIORITY.get(s, 100), phase2_pool.index(s)))
+                        sched_cond = threading.Condition()
+                        active_classes_map: dict[str, frozenset[str]] = {}
+
+                        def _phase2_worker() -> None:
+                            while not cancel_ev.is_set():
+                                picked: str | None = None
+                                with sched_cond:
+                                    while not cancel_ev.is_set():
+                                        if not pending:
+                                            return
+                                        used_classes: set[str] = set()
+                                        for cls_set in active_classes_map.values():
+                                            used_classes.update(cls_set)
+                                        idx_pick = next(
+                                            (
+                                                i for i, cand in enumerate(pending)
+                                                if not (_STAGE_RESOURCE_CLASSES.get(cand, frozenset()) & used_classes)
+                                            ),
+                                            None,
+                                        )
+                                        if idx_pick is not None:
+                                            picked = pending.pop(idx_pick)
+                                            active_classes_map[picked] = _STAGE_RESOURCE_CLASSES.get(picked, frozenset())
+                                            break
+                                        if not active_classes_map:
+                                            picked = pending.pop(0)
+                                            active_classes_map[picked] = _STAGE_RESOURCE_CLASSES.get(picked, frozenset())
+                                            break
+                                        sched_cond.wait(timeout=0.5)
+                                if picked is None:
+                                    return
+                                try:
+                                    _execute_stage(picked, peak_slo_override=stage_peak_slo)
+                                except Exception as exc:
+                                    err_text = redact_secrets(f"{type(exc).__name__}: {exc}")
+                                    self.store.upsert_stage(run_id, picked, status="failed", score_pct=None, clear_score=True, errors=1, message=err_text)
+                                    self._broadcast("stage_done", {"stage": picked, "status": "failed", "score_pct": None, "message": err_text}, run_id=run_id, stage=picked)
+                                    with results_lock:
+                                        failed_stages.append((picked, err_text))
+                                finally:
+                                    with sched_cond:
+                                        active_classes_map.pop(picked, None)
+                                        sched_cond.notify_all()
+
+                        n_workers = min(stage_parallel, len(pending))
+                        pool_threads = [threading.Thread(target=_phase2_worker, daemon=True) for _ in range(n_workers)]
+                        for t in pool_threads:
+                            t.start()
+                        for t in pool_threads:
+                            t.join()
+
+                # Phase 3 (Strictly Solo): speed, compliance, and Docker stages on an idle cluster
+                for st in phase3_solo:
+                    if cancel_ev.is_set():
+                        break
+                    _execute_stage(st, peak_slo_override=None)
+
             if cancel_ev.is_set():
                 final_status = "cancelled"
                 final_error = "Cancelled by user"
@@ -2046,7 +2247,9 @@ class Orchestrator:
             rec_now = self.store.get_run(run_id)
             if rec_now and stage_artifacts and final_status != "cancelled":
                 self.store.update_run(run_id, status="scoring")
-                summary = summarize_run_artifacts(rec_now, stage_artifacts)
+                with results_lock:
+                    merged_wall = _merge_intervals_wall_s(list(stage_intervals)) if stage_intervals else None
+                summary = summarize_run_artifacts(rec_now, stage_artifacts, active_wall_s=merged_wall)
                 if cancel_ev.is_set():
                     final_status = "cancelled"
                     final_error = "Cancelled during scoring"

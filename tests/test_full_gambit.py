@@ -444,7 +444,7 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)
-            for sid, exp_c in [("math_500", 48), ("hle_diamond", 24), ("code2video_re", 12), ("vials_vision", 8), ("aa_lcr", 4)]:
+            for sid, exp_c in [("math_500", 48), ("hle_diamond", 30), ("code2video_re", 12), ("vials_vision", 18), ("aa_lcr", 6)]:
                 argv = ["full_gambit.py", "--suite", sid, "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--concurrency", "1", "--out", str(out_dir / f"{sid}.json")]
                 with mock.patch.object(sys, "argv", argv), \
                      mock.patch.dict(os.environ, {"OPENLLMS_PEAK_SLO_CONCURRENCY": "48", "HF_TOKEN": "hf_test"}, clear=False), \
@@ -457,16 +457,17 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                     self.assertGreaterEqual(seen_kw["timeout_s"], 1800.0, sid)
                 self.assertGreaterEqual(seen_kw["max_connections"], 64, sid)
 
-            # High/max effort Peak SLO 3D/code2video gets 2700s timeout floor
-            argv_c2v = ["full_gambit.py", "--suite", "code2video_re", "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--effort", "max", "--concurrency", "1", "--out", str(out_dir / "c2v_max.json")]
-            with mock.patch.object(sys, "argv", argv_c2v), \
-                 mock.patch.dict(os.environ, {"OPENLLMS_PEAK_SLO_CONCURRENCY": "48"}, clear=False), \
-                 mock.patch.object(fg, "OpenAICompatClient", _StubClient), \
-                 mock.patch.object(fg, "get_stage_runner", return_value=_stub_runner("code2video_re_max")):
-                rc = fg.main()
-            self.assertEqual(rc, 0)
-            self.assertEqual(seen_c["code2video_re_max"], 12)
-            self.assertGreaterEqual(seen_kw["timeout_s"], 2700.0)
+            # High/max effort Peak SLO 3D/code2video/hle_diamond gets 2700s timeout floor
+            for sid_hi, exp_c_hi in [("code2video_re", 12), ("hle_diamond", 30)]:
+                argv_hi = ["full_gambit.py", "--suite", sid_hi, "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--effort", "high" if sid_hi == "hle_diamond" else "max", "--concurrency", "1", "--out", str(out_dir / f"{sid_hi}_hi.json")]
+                with mock.patch.object(sys, "argv", argv_hi), \
+                     mock.patch.dict(os.environ, {"OPENLLMS_PEAK_SLO_CONCURRENCY": "48", "HF_TOKEN": "hf_test"}, clear=False), \
+                     mock.patch.object(fg, "OpenAICompatClient", _StubClient), \
+                     mock.patch.object(fg, "get_stage_runner", return_value=_stub_runner(f"{sid_hi}_hi")):
+                    rc = fg.main()
+                self.assertEqual(rc, 0, sid_hi)
+                self.assertEqual(seen_c[f"{sid_hi}_hi"], exp_c_hi, sid_hi)
+                self.assertGreaterEqual(seen_kw["timeout_s"], 2700.0, sid_hi)
 
         # Regression: build_stage_command for mac_bench stages with peak_slo_concurrency must set --suite and --concurrency
         rig_slo = {

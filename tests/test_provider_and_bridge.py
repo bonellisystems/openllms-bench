@@ -383,12 +383,14 @@ class TestCLIBridge(unittest.TestCase):
             rp.write_text(json.dumps({
                 "schema": "openllms-rigs/1.0",
                 "rigs": [
+                    {"id": "sp64", "base_url": "http://127.0.0.1:18864/v1", "peak_slo_concurrency": 64},
                     {"id": "sp", "base_url": "http://127.0.0.1:18888/v1", "peak_slo_concurrency": 48},
                     {"id": "ms", "base_url": "http://127.0.0.1:18080/v1", "peak_slo_concurrency": 32},
                 ],
             }), encoding="utf-8")
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("OPENLLMS_PEAK_SLO_CONCURRENCY", None)
+                self.assertEqual(router.lookup_local_rig_peak_slo("http://127.0.0.1:18864/v1", rigs_path=rp), 64)
                 self.assertEqual(router.lookup_local_rig_peak_slo("http://127.0.0.1:18888", rigs_path=rp), 48)
                 self.assertEqual(router.lookup_local_rig_peak_slo("http://127.0.0.1:18080/v1", rigs_path=rp), 32)
                 self.assertIsNone(router.lookup_local_rig_peak_slo("http://127.0.0.1:19999/v1", rigs_path=rp))
@@ -396,21 +398,34 @@ class TestCLIBridge(unittest.TestCase):
                     self.assertEqual(router.lookup_local_rig_peak_slo("http://127.0.0.1:19999/v1", rigs_path=rp), 24)
             with mock.patch.dict(os.environ, {"OPENLLMS_RIGS_PATH": str(rp)}, clear=False):
                 os.environ.pop("OPENLLMS_PEAK_SLO_CONCURRENCY", None)
+                sp64_u = "http://127.0.0.1:18864/v1"
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "iq", 16), 64)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "hle_diamond", 4), 40)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "livecode_local", 4), 40)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "vials_vision", 1), 24)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "aa_lcr", 1), 8)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "mlcr_aa", 1), 10)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "healthbench", 8), 32)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "browser_cua_re", 2), 6)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "code2video_re", 4), 12)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "cyan_spaceport_3d", 8), 1)
                 sp_u = "http://127.0.0.1:18888/v1"
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "iq", 16), 48)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mac_bench", 8), 48)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "hle_diamond", 4), 24)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "hle_diamond", 4), 30)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "code2video_re", 4), 12)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "vials_vision", 1), 8)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "aa_lcr", 1), 4)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mlcr_aa", 1), 8)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "healthbench", 8), 24)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "browser_cua_re", 2), 4)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "vials_vision", 1), 18)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "aa_lcr", 1), 6)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mlcr_aa", 1), 7)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "healthbench", 8), 32)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "browser_cua_re", 2), 6)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "cyan_spaceport_3d", 8), 1)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", "http://127.0.0.1:19999/v1", "iq", 16), 16)
                 ms_u = "http://127.0.0.1:18080/v1"
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "vials_vision", 1), 6)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "aa_lcr", 1), 3)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "vials_vision", 1), 8)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "aa_lcr", 1), 4)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "mlcr_aa", 1), 5)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "hle_diamond", 4), 20)
 
         ok_rig = validate_rig({
             "id": "test-local", "label": "T", "kind": "local_rig",

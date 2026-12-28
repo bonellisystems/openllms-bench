@@ -68,7 +68,7 @@ _THREE_ALLOWED_CDN_HOSTS = frozenset({
     "cdnjs.cloudflare.com",
     "esm.sh",
 })
-_RENDER_3D_SEM = threading.Semaphore(2)
+_RENDER_3D_SEM = threading.Semaphore(4)
 _CHROME_3D_ARGS = [
     "--use-gl=angle",
     "--enable-webgl",

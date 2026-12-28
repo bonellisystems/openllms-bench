@@ -276,19 +276,19 @@ def resolve_local_peak_slo_concurrency(
     ):
         return min(max(req, slo), 64)
     if st in ("healthbench", "personality_bench_re"):
-        return min(max(req, min(slo, 24)), 24)
+        return min(max(req, min(slo, 32)), 32)
     if st in ("hle_diamond", "livecode_local"):
-        return min(max(req, max(8, slo // 2)), 24)
+        return min(max(req, min(40, max(8, (slo * 5) // 8))), 40)
     if st in ("code2video_re", "voxel_worlds_re", "aa_3d_re"):
         return min(max(req, 12), 12)
     if st in ("mmmu_pro", "vials_vision", "screenspot_pro"):
-        return min(max(req, min(8, max(4, (slo + 5) // 6))), 8)
+        return min(max(req, min(24, max(4, slo // 4 if slo <= 32 else (slo * 3) // 8))), 24)
     if st == "aa_lcr":
-        return min(max(req, min(4, max(2, (slo + 11) // 12))), 4)
+        return min(max(req, min(8, max(2, slo // 8))), 8)
     if st == "mlcr_aa":
-        return min(max(req, min(8, max(4, (slo + 5) // 6))), 8)
+        return min(max(req, min(10, max(4, (slo * 5) // 32))), 10)
     if st == "browser_cua_re":
-        return min(max(req, 4), 4)
+        return min(max(req, 6), 6)
     return min(max(req, slo), 64)
 
 

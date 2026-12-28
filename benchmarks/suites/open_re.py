@@ -1160,7 +1160,7 @@ def run_analyst_agent_re(client: OpenAICompatClient, *, fast: bool = False, conc
             reasoning_tokens=reas_tok_sum if saw_reas else None,
         )
 
-    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 48), on_item_done=_done)
+    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 64), on_item_done=_done)
     return summarize_rows("analyst_agent_re", rows, time.perf_counter() - t0, meta=meta, expected_n=len(items))
 
 # =============================================================================
@@ -1943,7 +1943,7 @@ def run_automation_bench_re(client: OpenAICompatClient, *, fast: bool = False, c
             reasoning_tokens=reas_tok_sum if saw_reas else None,
         )
 
-    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 48), on_item_done=_done)
+    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 64), on_item_done=_done)
     gv_count = sum(1 for r in rows if r.get("guardrail_violations"))
     return summarize_rows("automation_bench_re", rows, time.perf_counter() - t0, meta=meta, expected_n=len(items), extra={"guardrail_violations": gv_count})
 
@@ -2759,7 +2759,7 @@ def run_calendar_bench_re(client: OpenAICompatClient, *, fast: bool = False, con
             reasoning_tokens=reas_tok_sum if saw_reas else None,
         )
 
-    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 48), on_item_done=_done)
+    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 64), on_item_done=_done)
     return summarize_rows("calendar_bench_re", rows, time.perf_counter() - t0, meta=meta, expected_n=len(items))
 
 # 4. Code2Video-AA RE (12 animated HTML5 1280x720 explainer compositions)
@@ -4035,7 +4035,7 @@ def run_personality_bench_re(client: OpenAICompatClient, *, fast: bool = False, 
                 ev["tps"] = round(out_tok_sum / w_s, 1)
             on_progress(ev)
 
-    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 24), on_item_done=_done)
+    rows = run_parallel(items, _work, concurrency=min(max(1, concurrency), 32), on_item_done=_done)
     return summarize_rows("personality_bench_re", rows, time.perf_counter() - t0, meta=meta, expected_n=len(items), grading_mode="llm_judge", judge_model=judge_client.model, extra={"used_judge": True, "diagnostic_trait": True})
 
 # =============================================================================

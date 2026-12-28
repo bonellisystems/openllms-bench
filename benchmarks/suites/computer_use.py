@@ -64,7 +64,7 @@ _CUA_VP_W = 1280
 _CUA_VP_H = 720
 _CUA_MAX_TURNS = 14
 _CUA_TASK_TIMEOUT_S = 180.0
-_PW_CUA_SEM = threading.Semaphore(2)
+_PW_CUA_SEM = threading.Semaphore(6)
 _CHROME_ARGS = [
     "--disable-gpu-sandbox",
     "--ignore-gpu-blocklist",
@@ -1046,8 +1046,6 @@ def _run_cua_episode(
 ) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright
 
-    t0 = time.perf_counter()
-    deadline = t0 + _CUA_TASK_TIMEOUT_S
     in_tok = out_tok = reas_tok = cached_tok = leaks = turns = 0
     saw_in = saw_out = saw_reas = saw_cached = False
     final_shot: bytes | None = None
@@ -1056,6 +1054,8 @@ def _run_cua_episode(
     reason = ""
 
     with _PW_CUA_SEM, sync_playwright() as pw:
+        t0 = time.perf_counter()
+        deadline = t0 + _CUA_TASK_TIMEOUT_S
         browser = pw.chromium.launch(headless=True, args=_CHROME_ARGS)
         try:
             ctx = browser.new_context(viewport={"width": _CUA_VP_W, "height": _CUA_VP_H})
@@ -1254,7 +1254,7 @@ def run_browser_cua_re(
             wall_s=time.perf_counter() - t0, prompt_tokens=in_tok_sum, completion_tokens=out_tok_sum, reasoning_tokens=reas_tok_sum,
         )
 
-    rows = run_parallel(selected, _work, concurrency=min(max(1, concurrency), 4), on_item_done=_done)
+    rows = run_parallel(selected, _work, concurrency=min(max(1, concurrency), 6), on_item_done=_done)
     return summarize_rows("browser_cua_re", rows, time.perf_counter() - t0, meta=meta, expected_n=len(selected))
 
 

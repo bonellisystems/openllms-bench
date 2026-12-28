@@ -107,7 +107,9 @@ def options(args, panel):
     opts.max_tokens = args.max_tokens or max(thinking_floor, default)
     if is_thinking:
         min_to = 1200 if eff_low in ("high", "xhigh", "max", "ultra") else 900
-        if int(getattr(args, "concurrency", 1) or 1) >= 24:
+        if int(getattr(args, "concurrency", 1) or 1) >= 32 and eff_low in ("high", "xhigh", "max", "ultra"):
+            min_to = max(min_to, 2400)
+        elif int(getattr(args, "concurrency", 1) or 1) >= 24:
             min_to = max(min_to, 1800)
     else:
         min_to = 300 if int(getattr(args, "concurrency", 1) or 1) >= 16 else 120

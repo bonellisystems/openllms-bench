@@ -298,6 +298,87 @@ class TestDashboardAndOrchestrator(unittest.TestCase):
             self.assertIn("--label", pf_cmd)
             self.assertEqual(pf_cmd[pf_cmd.index("--label") + 1], "Q8-w9")
 
+    def test_peak_slo_stage_pipelining_respects_resource_classes_and_solo_speed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            obs_lock = threading.Lock()
+            active_now: set[str] = set()
+            snapshots: list[tuple[str, float, float, set[str]]] = []
+            max_phase2_concurrent = 0
+            phase2_set = {"math_500", "global_mmlu_lite", "vials_vision", "mmmu_pro", "aa_lcr", "mlcr_aa"}
+            solo_set = {"c1_5w", "tool_audit"}
+
+            def fake_exec(stage, rec, rig, run_dir, progress_file, cancel_ev, on_event):
+                nonlocal max_phase2_concurrent
+                t_s = time.monotonic()
+                with obs_lock:
+                    active_now.add(stage)
+                    snap = set(active_now)
+                    if stage in phase2_set:
+                        max_phase2_concurrent = max(max_phase2_concurrent, len(snap & phase2_set))
+                time.sleep(0.12)
+                t_e = time.monotonic()
+                with obs_lock:
+                    snapshots.append((stage, t_s, t_e, snap))
+                    active_now.discard(stage)
+                art = run_dir / f"{stage}.json"
+                art.write_text(json.dumps({
+                    "schema": "openllms-gambit/1.0",
+                    "suite": stage,
+                    "summary": {"state": "scored", "n": 1, "passed": 1, "errors": 0, "leaks": 0, "score_pct": 100.0},
+                }), encoding="utf-8")
+                return 0, str(art), ""
+
+            with DashboardServerHandle(
+                rigs_path=tmp / "rigs.json",
+                db_path=tmp / "state.db",
+                runs_root=tmp / "runs",
+                stage_executor=fake_exec,
+            ) as base_url, httpx.Client(base_url=base_url, trust_env=False, timeout=10.0) as client:
+                r_upd = client.post("/api/rigs", json={
+                    "id": "spark-4x",
+                    "label": "Spark 4x Test",
+                    "kind": "local_cluster",
+                    "provider": "local",
+                    "auth_mode": "none",
+                    "base_url": "http://127.0.0.1:18888/v1",
+                    "members": ["spark-1", "spark-2", "spark-3", "spark-4"],
+                    "peak_slo_concurrency": 64,
+                    "default_model": "m-test",
+                })
+                self.assertEqual(r_upd.status_code, 200)
+                stages = ["math_500", "global_mmlu_lite", "vials_vision", "mmmu_pro", "aa_lcr", "mlcr_aa", "c1_5w", "tool_audit"]
+                r_run = client.post("/api/runs", json={
+                    "rig_id": "spark-4x", "model": "m-test", "pack": "Native", "stages": stages,
+                    "options": {"judge_provider": "anthropic", "judge_model": "claude-haiku-4-5-20251001"},
+                })
+                self.assertEqual(r_run.status_code, 200, r_run.text)
+                run_id = r_run.json()["run"]["id"]
+
+                deadline = time.time() + 10.0
+                run_doc = None
+                while time.time() < deadline:
+                    run_doc = client.get(f"/api/runs/{run_id}").json()["run"]
+                    if run_doc["status"] in ("done", "failed", "cancelled"):
+                        break
+                    time.sleep(0.05)
+
+                self.assertIsNotNone(run_doc)
+                self.assertEqual(run_doc["status"], "done")
+                self.assertEqual(len([s for s in run_doc["stage_progress"] if s["status"] == "done"]), 8)
+                self.assertGreaterEqual(max_phase2_concurrent, 2)
+                for st, _ts, _te, snap in snapshots:
+                    self.assertFalse({"vials_vision", "mmmu_pro"}.issubset(snap), snap)
+                    self.assertFalse({"aa_lcr", "mlcr_aa"}.issubset(snap), snap)
+                    if st in solo_set:
+                        self.assertEqual(snap, {st}, f"{st} overlapped with {snap}")
+                max_p2_end = max(te for st, _ts, te, _snap in snapshots if st in phase2_set)
+                min_solo_start = min(ts for st, ts, _te, _snap in snapshots if st in solo_set)
+                self.assertGreaterEqual(min_solo_start, max_p2_end)
+                tel = run_doc["summary"]["scorecard_summary"]["telemetry"]
+                self.assertIsNotNone(tel.get("active_wall_s"))
+                self.assertGreater(tel["active_wall_s"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
