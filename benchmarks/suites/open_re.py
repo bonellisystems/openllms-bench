@@ -3956,7 +3956,7 @@ def run_personality_bench_re(client: OpenAICompatClient, *, fast: bool = False, 
         t_item = time.perf_counter()
         rep: dict[str, Any] = {}
         try:
-            rep = client.chat([{"role": "user", "content": it["prompt"]}], max_tokens=client.effective_max_tokens(1536))
+            rep = client.chat([{"role": "user", "content": it["prompt"]}], max_tokens=client.effective_max_tokens(1536, local_cap=15360))
             fin = rep.get("finish_reason")
             if fin == "content_filter":
                 return {

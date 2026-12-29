@@ -2130,7 +2130,7 @@ class Orchestrator:
 
             rig_peak_slo = int(rig.get("peak_slo_concurrency") or 0) if rec["provider"] in ("local", "openai-compat") else 0
             stage_parallel = 2 if rig_peak_slo >= 32 else 1
-            stage_peak_slo = min(30, rig_peak_slo // 2) if stage_parallel > 1 else None
+            stage_peak_slo = min(32, rig_peak_slo // 2) if stage_parallel > 1 else None
 
             iq_stages_in_run = [s for s in rec["stages"] if s in _IQ_INDIVIDUAL]
             iq_coalesced_done = False

@@ -938,16 +938,22 @@ class OpenAICompatClient:
         ctx = self._cached_max_model_len
         return bool(ctx is not None and ctx >= 131072)
 
-    def effective_max_tokens(self, floor: int) -> int:
+    def effective_max_tokens(self, floor: int, *, local_cap: int | None = None) -> int:
         if self.explicit_max_tokens:
             return self.max_tokens
         base = max(self.max_tokens, int(floor))
-        is_small_local = is_local_endpoint(self.provider, self.base_url) and not self._is_high_context_local()
+        is_local = is_local_endpoint(self.provider, self.base_url)
+        is_small_local = is_local and not self._is_high_context_local()
         if (self.effort or "").lower() not in ("", "default", "off", "none"):
             if is_small_local:
-                return min(24576, max(base + 8192, 12288))
-            return min(64000, max(base + 16384, 16384))
-        return min(32768, base) if is_small_local else min(64000, base)
+                val = min(24576, max(base + 8192, 12288))
+            else:
+                val = min(64000, max(base + 16384, 16384))
+        else:
+            val = min(32768, base) if is_small_local else min(64000, base)
+        if is_local and local_cap is not None and local_cap > 0:
+            val = min(val, int(local_cap))
+        return val
 
     def close(self) -> None:
         self._client.close()

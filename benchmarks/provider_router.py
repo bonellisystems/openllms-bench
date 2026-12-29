@@ -269,24 +269,26 @@ def resolve_local_peak_slo_concurrency(
     st = (stage or "").strip().lower()
     if st in ("cyan_spaceport_3d",) or st.endswith("_docker") or st == "aa_briefcase_lite":
         return 1
+    if st in ("math_500", "global_mmlu_lite"):
+        return min(max(slo * 2, 32), 64) if slo >= 24 else min(slo, 32)
     if st in (
         "iq", "mac_bench", "screen", "holdout", "ifbench-all", "omniscience-all",
-        "benchcad", "svg", "math_500", "global_mmlu_lite",
+        "benchcad", "svg",
         "analyst_agent_re", "automation_bench_re", "calendar_bench_re",
     ):
         return min(slo, 64)
     if st in ("healthbench", "personality_bench_re"):
         return min(slo, 32)
     if st in ("hle_diamond", "livecode_local"):
-        return min(slo, min(40, max(8, (slo * 5) // 8)))
+        return min(slo, 40)
     if st in ("code2video_re", "voxel_worlds_re", "aa_3d_re"):
         return min(slo, 12)
     if st in ("mmmu_pro", "vials_vision", "screenspot_pro"):
-        return min(slo, min(24, max(4, slo // 3)))
+        return min(slo, 24) if slo >= 32 else min(slo, 8)
     if st == "aa_lcr":
-        return min(slo, min(8, max(2, slo // 8)))
+        return min(slo, 8) if slo >= 28 else min(slo, max(2, slo // 4))
     if st == "mlcr_aa":
-        return min(slo, min(10, max(4, (slo * 5) // 32)))
+        return min(slo, 10) if slo >= 28 else min(slo, max(4, slo // 3))
     if st == "browser_cua_re":
         return min(slo, 6)
     return min(slo, 64)

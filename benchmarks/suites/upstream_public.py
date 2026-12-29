@@ -293,7 +293,7 @@ def run_math_500(client: OpenAICompatClient, *, fast: bool = False, cache_dir: P
         rep: dict[str, Any] = {}
         try:
             prompt = f"Solve the following math problem. Put your final answer inside \\boxed{{...}}.\n\n{it['problem']}"
-            rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024))
+            rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(1024, local_cap=15360))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
                 return {"id": str(it.get("unique_id") or idx), "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
@@ -385,7 +385,7 @@ def run_global_mmlu_lite(client: OpenAICompatClient, *, fast: bool = False, cach
                 f"A. {it['option_a']}\nB. {it['option_b']}\nC. {it['option_c']}\nD. {it['option_d']}\n"
                 "Answer with a single letter A, B, C, or D."
             )
-            rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(512))
+            rep = client.chat([{"role": "user", "content": prompt}], max_tokens=client.effective_max_tokens(512, local_cap=15360))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
                 return {"id": rid, "lang": lang, "status": trunc_err[0], "reason": trunc_err[1], "finish_reason": rep.get("finish_reason"), **row_telemetry(rep, elapsed_s=time.perf_counter() - t_item)}
@@ -1224,7 +1224,7 @@ def run_healthbench(client: OpenAICompatClient, *, fast: bool = False, cache_dir
                 for m in it["prompt"]
                 if isinstance(m, dict) and str(m.get("content") or "").strip()
             ]
-            rep = client.chat(msgs, max_tokens=client.effective_max_tokens(2048))
+            rep = client.chat(msgs, max_tokens=client.effective_max_tokens(2048, local_cap=15360))
             trunc_err = _check_reply_status(rep)
             if trunc_err:
                 return {

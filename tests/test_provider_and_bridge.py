@@ -402,7 +402,7 @@ class TestCLIBridge(unittest.TestCase):
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "iq", 16), 64)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "hle_diamond", 4), 40)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "livecode_local", 4), 40)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "vials_vision", 1), 21)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "vials_vision", 1), 24)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "aa_lcr", 1), 8)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "mlcr_aa", 1), 10)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp64_u, "healthbench", 8), 32)
@@ -412,23 +412,42 @@ class TestCLIBridge(unittest.TestCase):
                 sp_u = "http://127.0.0.1:18888/v1"
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "iq", 16), 48)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mac_bench", 8), 48)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mac_bench", 64, peak_slo=30), 30)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "hle_diamond", 4), 30)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "hle_diamond", 64, peak_slo=30), 18)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mac_bench", 64, peak_slo=32), 32)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "hle_diamond", 4), 40)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "hle_diamond", 64, peak_slo=32), 32)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "code2video_re", 4), 12)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "vials_vision", 1), 16)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "vials_vision", 64, peak_slo=30), 10)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "aa_lcr", 1), 6)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mlcr_aa", 1), 7)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "vials_vision", 1), 24)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "vials_vision", 64, peak_slo=32), 24)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "vials_vision", 64, peak_slo=16), 8)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "math_500", 16, peak_slo=32), 64)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "aa_lcr", 1), 8)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "mlcr_aa", 1), 10)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "healthbench", 8), 32)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "browser_cua_re", 2), 6)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", sp_u, "cyan_spaceport_3d", 8), 1)
                 self.assertEqual(router.resolve_local_peak_slo_concurrency("local", "http://127.0.0.1:19999/v1", "iq", 16), 16)
                 ms_u = "http://127.0.0.1:18080/v1"
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "vials_vision", 1), 10)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "aa_lcr", 1), 4)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "mlcr_aa", 1), 5)
-                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "hle_diamond", 4), 20)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "vials_vision", 1), 24)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "aa_lcr", 1), 8)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "mlcr_aa", 1), 10)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "hle_diamond", 4), 32)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "hle_diamond", 32, peak_slo=16), 16)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "aa_lcr", 4, peak_slo=16), 4)
+                self.assertEqual(router.resolve_local_peak_slo_concurrency("local", ms_u, "mlcr_aa", 4, peak_slo=16), 5)
+
+        from benchmarks.suites.runtime import OpenAICompatClient
+        c_loc = OpenAICompatClient("http://127.0.0.1:18864/v1", "m", provider="local", effort="max")
+        c_loc._cached_max_model_len = 1048576
+        try:
+            self.assertEqual(c_loc.effective_max_tokens(1024, local_cap=15360), 15360)
+            self.assertEqual(c_loc.effective_max_tokens(4096), 20480)
+        finally:
+            c_loc.close()
+        c_cld = OpenAICompatClient("https://api.openai.com/v1", "gpt-6.3", provider="openai", effort="max")
+        try:
+            self.assertEqual(c_cld.effective_max_tokens(1024, local_cap=15360), 18432)
+        finally:
+            c_cld.close()
 
         ok_rig = validate_rig({
             "id": "test-local", "label": "T", "kind": "local_rig",
