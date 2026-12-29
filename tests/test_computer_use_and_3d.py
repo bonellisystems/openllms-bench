@@ -609,9 +609,10 @@ class TestComputerUseAnd3D(unittest.TestCase):
         import quant_compare
 
         self.assertIsNone(mlx_reasoning_budget_for_effort("off"))
-        self.assertIsNone(mlx_reasoning_budget_for_effort("low"))
-        self.assertEqual(mlx_reasoning_budget_for_effort("medium"), 4096)
-        self.assertEqual(mlx_reasoning_budget_for_effort("high"), 16384)
+        self.assertIsNone(mlx_reasoning_budget_for_effort("none"))
+        self.assertEqual(mlx_reasoning_budget_for_effort("low"), -1)
+        self.assertEqual(mlx_reasoning_budget_for_effort("medium"), -1)
+        self.assertEqual(mlx_reasoning_budget_for_effort("high"), -1)
         self.assertEqual(mlx_reasoning_budget_for_effort("max"), -1)
 
         def _make_stub(owned_by: str):
@@ -674,14 +675,14 @@ class TestComputerUseAnd3D(unittest.TestCase):
                 provider="local", model="m-local", url=u_ds, effort="high",
                 max_tokens=2048, temperature=None, top_p=1.0, no_template_kwargs=False,
             ))
-            self.assertEqual(opts_hi.get("reasoning_budget_tokens"), 16384)
+            self.assertEqual(opts_hi.get("reasoning_budget_tokens"), -1)
             self.assertEqual(opts_max.get("reasoning_budget_tokens"), -1)
             self.assertNotIn("reasoning_budget_tokens", opts_ds)
 
             c_mlx_hi.chat([{"role": "user", "content": "hi"}])
             c_mlx_max.chat([{"role": "user", "content": "hi"}])
             c_ds_hi.chat([{"role": "user", "content": "hi"}])
-            self.assertEqual(cap_mlx[0].get("reasoning_budget_tokens"), 16384)
+            self.assertEqual(cap_mlx[0].get("reasoning_budget_tokens"), -1)
             self.assertEqual(cap_mlx[1].get("reasoning_budget_tokens"), -1)
             self.assertNotIn("reasoning_budget_tokens", cap_ds[0])
         finally:

@@ -194,13 +194,13 @@ def probe_server_owned_by(base_url: str, model: str, api_key: str = "local", tim
 
 
 def mlx_reasoning_budget_for_effort(effort: str) -> int | None:
-    """Map reasoning_effort to mlx-serve's independent reasoning_budget_tokens field."""
+    """Send explicit unlimited (-1) reasoning_budget_tokens to mlx-serve for any thinking effort.
+
+    Matches Pico v2 / DeepSeek-1214 (uncapped thinking per effort word) and avoids mlx-serve's
+    finite-budget grammar fallback (fallback_thinking_off) and any server-side default cap.
+    """
     eff = str(effort or "").strip().lower()
-    if eff == "medium":
-        return 4096
-    if eff == "high":
-        return 16384
-    if eff in ("xhigh", "max"):
+    if eff in ("low", "medium", "high", "xhigh", "max", "ultra"):
         return -1
     return None
 
