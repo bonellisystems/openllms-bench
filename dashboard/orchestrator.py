@@ -59,9 +59,10 @@ _STAGE_RESOURCE_CLASSES: dict[str, frozenset[str]] = {
     "browser_cua_re": frozenset({"vision", "browser"}),
     "aa_lcr": frozenset({"long_ctx"}),
     "mlcr_aa": frozenset({"long_ctx"}),
-    "voxel_worlds_re": frozenset({"browser"}),
-    "aa_3d_re": frozenset({"browser"}),
-    "cyan_spaceport_3d": frozenset({"browser"}),
+    "code2video_re": frozenset({"long_ctx"}),
+    "voxel_worlds_re": frozenset({"browser", "long_ctx"}),
+    "aa_3d_re": frozenset({"browser", "long_ctx"}),
+    "cyan_spaceport_3d": frozenset({"browser", "long_ctx"}),
 }
 _PHASE2_PRIORITY: dict[str, int] = {
     "vials_vision": 1,
@@ -614,6 +615,8 @@ def build_stage_command(
             suite_name, json_name = suite_map[stage]
         eff_peak_slo = int(peak_slo_override) if peak_slo_override else (int(rig["peak_slo_concurrency"]) if rig.get("peak_slo_concurrency") else 0)
         if stage not in _DOCKER_MAC_STAGES and provider in ("local", "openai-compat") and eff_peak_slo > 0:
+            if peak_slo_override:
+                concurrency = min(concurrency, eff_peak_slo)
             from benchmarks.provider_router import resolve_local_peak_slo_concurrency
             concurrency = resolve_local_peak_slo_concurrency(
                 provider, url, "mac_bench", concurrency, peak_slo=eff_peak_slo,
@@ -657,6 +660,8 @@ def build_stage_command(
         if is_cli_provider(provider):
             gambit_c = min(concurrency, 8 if provider == "cli-codex" else 2)
         elif provider in ("local", "openai-compat") and eff_peak_slo > 0:
+            if peak_slo_override:
+                concurrency = min(concurrency, eff_peak_slo)
             from benchmarks.provider_router import resolve_local_peak_slo_concurrency
             gambit_c = resolve_local_peak_slo_concurrency(
                 provider, url, stage, concurrency, peak_slo=eff_peak_slo,
@@ -2124,8 +2129,8 @@ class Orchestrator:
                 )
 
             rig_peak_slo = int(rig.get("peak_slo_concurrency") or 0) if rec["provider"] in ("local", "openai-compat") else 0
-            stage_parallel = 3 if rig_peak_slo >= 64 else (2 if rig_peak_slo >= 32 else 1)
-            stage_peak_slo = 48 if rig_peak_slo >= 64 else (24 if rig_peak_slo >= 32 else None)
+            stage_parallel = 2 if rig_peak_slo >= 32 else 1
+            stage_peak_slo = min(30, rig_peak_slo // 2) if stage_parallel > 1 else None
 
             iq_stages_in_run = [s for s in rec["stages"] if s in _IQ_INDIVIDUAL]
             iq_coalesced_done = False

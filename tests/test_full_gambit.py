@@ -444,7 +444,7 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)
-            for sid, exp_c in [("math_500", 48), ("hle_diamond", 30), ("code2video_re", 12), ("vials_vision", 18), ("aa_lcr", 6)]:
+            for sid, exp_c in [("math_500", 48), ("hle_diamond", 30), ("code2video_re", 12), ("vials_vision", 16), ("aa_lcr", 6)]:
                 argv = ["full_gambit.py", "--suite", sid, "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--concurrency", "1", "--out", str(out_dir / f"{sid}.json")]
                 with mock.patch.object(sys, "argv", argv), \
                      mock.patch.dict(os.environ, {"OPENLLMS_PEAK_SLO_CONCURRENCY": "48", "HF_TOKEN": "hf_test"}, clear=False), \
@@ -457,8 +457,8 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                     self.assertGreaterEqual(seen_kw["timeout_s"], 1800.0, sid)
                 self.assertGreaterEqual(seen_kw["max_connections"], 64, sid)
 
-            # High/max effort Peak SLO 3D/code2video/hle_diamond gets 2700s timeout floor
-            for sid_hi, exp_c_hi in [("code2video_re", 12), ("hle_diamond", 30)]:
+            # High/max effort Peak SLO 3D/code2video/hle_diamond/vials_vision gets 2700s timeout floor
+            for sid_hi, exp_c_hi in [("code2video_re", 12), ("hle_diamond", 30), ("vials_vision", 16)]:
                 argv_hi = ["full_gambit.py", "--suite", sid_hi, "--model", "m", "--provider", "local", "--url", "http://127.0.0.1:8080/v1", "--effort", "high" if sid_hi == "hle_diamond" else "max", "--concurrency", "1", "--out", str(out_dir / f"{sid_hi}_hi.json")]
                 with mock.patch.object(sys, "argv", argv_hi), \
                      mock.patch.dict(os.environ, {"OPENLLMS_PEAK_SLO_CONCURRENCY": "48", "HF_TOKEN": "hf_test"}, clear=False), \
@@ -492,6 +492,15 @@ class TestFullGambitRuntimeAndSuites(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index("--suite") + 1], exp_suite)
                 self.assertEqual(cmd[cmd.index("--concurrency") + 1], "48")
                 self.assertTrue(out_p.endswith(f"{exp_suite}.json"))
+            # Regression: peak_slo_override=30 clamps options.concurrency=64 down to 30
+            rig_slo64 = {**rig_slo, "peak_slo_concurrency": 64}
+            run_rec_c64 = {**run_rec, "options": {"effort": "max", "concurrency": 64}}
+            cmd_ov, _ = build_stage_command("ifbench_all", run_rec_c64, rig_slo64, Path(td), Path(td) / "ifb.jsonl", peak_slo_override=30)
+            self.assertEqual(cmd_ov[cmd_ov.index("--concurrency") + 1], "30")
+            cmd_hv, _ = build_stage_command("hle_diamond", run_rec_c64, rig_slo64, Path(td), Path(td) / "hle.jsonl", peak_slo_override=30)
+            self.assertEqual(cmd_hv[cmd_hv.index("--concurrency") + 1], "18")
+            cmd_vv, _ = build_stage_command("vials_vision", run_rec_c64, rig_slo64, Path(td), Path(td) / "vv.jsonl", peak_slo_override=30)
+            self.assertEqual(cmd_vv[cmd_vv.index("--concurrency") + 1], "10")
 
 
 if __name__ == "__main__":

@@ -274,22 +274,22 @@ def resolve_local_peak_slo_concurrency(
         "benchcad", "svg", "math_500", "global_mmlu_lite",
         "analyst_agent_re", "automation_bench_re", "calendar_bench_re",
     ):
-        return min(max(req, slo), 64)
+        return min(slo, 64)
     if st in ("healthbench", "personality_bench_re"):
-        return min(max(req, min(slo, 32)), 32)
+        return min(slo, 32)
     if st in ("hle_diamond", "livecode_local"):
-        return min(max(req, min(40, max(8, (slo * 5) // 8))), 40)
+        return min(slo, min(40, max(8, (slo * 5) // 8)))
     if st in ("code2video_re", "voxel_worlds_re", "aa_3d_re"):
-        return min(max(req, 12), 12)
+        return min(slo, 12)
     if st in ("mmmu_pro", "vials_vision", "screenspot_pro"):
-        return min(max(req, min(24, max(4, slo // 4 if slo <= 32 else (slo * 3) // 8))), 24)
+        return min(slo, min(24, max(4, slo // 3)))
     if st == "aa_lcr":
-        return min(max(req, min(8, max(2, slo // 8))), 8)
+        return min(slo, min(8, max(2, slo // 8)))
     if st == "mlcr_aa":
-        return min(max(req, min(10, max(4, (slo * 5) // 32))), 10)
+        return min(slo, min(10, max(4, (slo * 5) // 32)))
     if st == "browser_cua_re":
-        return min(max(req, 6), 6)
-    return min(max(req, slo), 64)
+        return min(slo, 6)
+    return min(slo, 64)
 
 
 def is_local_endpoint(provider: str, url: str = "") -> bool:
