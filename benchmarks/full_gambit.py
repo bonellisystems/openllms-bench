@@ -274,6 +274,8 @@ def main() -> int:
                 )
             ):
                 eff_timeout = max(eff_timeout, 1800)
+            if (args.effort or "").lower() not in ("", "default", "off", "none") and "hle_diamond" in stage_ids:
+                eff_timeout = max(eff_timeout, 4500)
             if (args.effort or "").lower() in ("high", "xhigh", "max", "ultra") and any(
                 s in stage_ids for s in ("voxel_worlds_re", "aa_3d_re", "code2video_re", "hle_diamond", "livecode_local", "vials_vision", "mmmu_pro")
             ):
