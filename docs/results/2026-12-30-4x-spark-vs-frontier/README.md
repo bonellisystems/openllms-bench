@@ -1,4 +1,4 @@
-# 4× NVIDIA DGX Spark vs. Frontier LLMs — Public Benchmark Results (2026-12-30 03:14 UTC)
+# 4× NVIDIA DGX Spark vs. Frontier LLMs — Public Benchmark Results (2026-12-30 08:17 UTC)
 
 Reproducible evaluation produced by [`openllms-bench`](https://github.com/bonellisystems/openllms-bench) and published live at **[openllms.bonellisystems.com](https://openllms.bonellisystems.com/)**.
 
