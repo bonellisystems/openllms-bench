@@ -6,6 +6,7 @@
 <title>OpenLLMs Command Center — Live Progress & Fleet Orchestrator</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #070b14;
     --panel: #0e1526;
     --panel-2: #131c33;
@@ -20,7 +21,12 @@
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: #263659 #090e1c; }
+  *::-webkit-scrollbar { width: 9px; height: 9px; }
+  *::-webkit-scrollbar-track { background: #090e1c; border-radius: 999px; }
+  *::-webkit-scrollbar-thumb { background: #263659; border-radius: 999px; border: 2px solid #090e1c; }
+  *::-webkit-scrollbar-thumb:hover { background: #3b5387; }
+  *::-webkit-scrollbar-corner { background: #090e1c; }
   body {
     margin: 0;
     background: radial-gradient(circle at 15% 0%, #0f1b38 0%, var(--bg) 52%);
@@ -33,18 +39,21 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 14px 22px;
-    background: rgba(14, 21, 38, 0.92);
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 12px 24px;
+    background: rgba(11, 17, 32, 0.94);
     border-bottom: 1px solid var(--border);
     position: sticky;
     top: 0;
     z-index: 20;
-    backdrop-filter: blur(8px);
+    backdrop-filter: blur(10px);
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .brand h1 { margin: 0; font-size: 16px; letter-spacing: 0.2px; }
-  .brand span { color: var(--muted); font-size: 12px; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--muted); }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .brand > div { min-width: 0; }
+  .brand h1 { margin: 0; font-size: 16px; letter-spacing: 0.2px; line-height: 1.25; }
+  .brand > div > span { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; line-height: 1.3; }
+  .dot { width: 9px; height: 9px; flex: 0 0 9px; border-radius: 50%; display: inline-block; background: var(--muted); }
   .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
   .dot.warn { background: var(--amber); }
   .dot.bad { background: var(--red); }
@@ -94,7 +103,7 @@
     color: var(--muted);
   }
   nav.tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
-  main { padding: 18px 22px 48px; max-width: 1520px; margin: 0 auto; }
+  main { padding: 16px 24px 48px; max-width: 1680px; margin: 0 auto; }
   .tab-pane { display: none; }
   .tab-pane.active { display: block; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.9px; color: var(--muted); margin: 18px 0 10px; }
@@ -187,14 +196,51 @@
   .empty { padding: 24px; text-align: center; color: var(--muted); background: var(--panel); border: 1px dashed var(--border); border-radius: 10px; }
   /* --- Head-to-Head Comparison Matrix --- */
   .mx-controls {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-    padding: 12px 14px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 10px;
+    background: linear-gradient(180deg, rgba(16, 25, 47, 0.94), rgba(11, 17, 33, 0.97));
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    box-shadow: 0 10px 30px rgba(2, 6, 18, 0.45);
+    border-radius: 14px;
+    padding: 14px 16px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 11px;
   }
-  .mx-ctrl-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
-  .mx-ctrl-field { min-width: 210px; flex: 1 1 210px; max-width: 340px; }
-  .mx-ctrl-field select { padding: 6px 8px; }
-  .mx-toggles { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .mx-toggles label.check-item { margin: 0; padding: 5px 9px; text-transform: none; letter-spacing: 0; font-size: 11px; color: var(--text); }
+  .mx-ctrl-row { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+  .mx-ctrl-field { min-width: 240px; flex: 1 1 280px; max-width: 400px; }
+  .mx-ctrl-field label { display: flex; align-items: center; gap: 6px; font-weight: 700; color: #94a9d4; margin-bottom: 5px; }
+  .mx-ctrl-field select {
+    padding: 8px 11px; border-radius: 9px; background: #091022;
+    border: 1px solid rgba(56, 189, 248, 0.35); color: #f0f7ff; font-weight: 600; font-size: 12.5px;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .mx-ctrl-field select:focus { outline: none; border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16); }
+  .mx-ctrl-field.mx-target-field select {
+    border-color: rgba(16, 185, 129, 0.55);
+    background: linear-gradient(90deg, rgba(16, 185, 129, 0.10), #091022 45%);
+  }
+  .mx-seg {
+    display: inline-flex; align-items: center; gap: 3px; flex-wrap: wrap;
+    background: #080d1b; border: 1px solid var(--border); border-radius: 10px; padding: 3px;
+  }
+  .mx-seg button {
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    padding: 6px 11px; border-radius: 7px; font-size: 11.5px; font-weight: 600;
+  }
+  .mx-seg button:hover { color: var(--text); background: rgba(56, 189, 248, 0.10); border-color: transparent; }
+  .mx-seg button.primary {
+    background: linear-gradient(90deg, #0284c7, #4f46e5); color: #fff;
+    box-shadow: 0 2px 10px rgba(2, 132, 199, 0.32);
+  }
+  .mx-toggles {
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+    padding: 8px 10px; border-radius: 10px; background: rgba(8, 13, 27, 0.72);
+    border: 1px solid rgba(32, 45, 77, 0.85);
+  }
+  .mx-toggles label.check-item {
+    margin: 0; padding: 5px 10px; text-transform: none; letter-spacing: 0;
+    font-size: 11.5px; color: #cbd8f3; border-radius: 999px; background: #0d162b;
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .mx-toggles label.check-item:hover { border-color: rgba(56, 189, 248, 0.5); background: #13203d; }
+  .mx-divider { height: 1px; background: rgba(32, 45, 77, 0.75); margin: 0; }
+  .mx-compare-grid { display: flex; flex-direction: column; gap: 8px; }
   .mx-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .mx-chip {
     display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
@@ -309,32 +355,43 @@
   .mx-col-title { display: block; line-height: 1.25; }
   .mx-col-meta { display: block; font-size: 10px; font-weight: 400; color: var(--muted); font-family: var(--mono); margin-top: 3px; }
   .mx-picker-bar {
-    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-    background: #090f1e; border: 1px solid var(--border); border-radius: 9px;
-    padding: 8px 10px;
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+    background: #080e1d; border: 1px solid rgba(56, 189, 248, 0.22); border-radius: 11px;
+    padding: 8px 11px;
+  }
+  .mx-picker-lbl {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px;
+    color: #7dd3fc; margin-right: 4px; white-space: nowrap;
   }
   .mx-picker-bar select {
-    width: auto; min-width: 112px; max-width: 245px; padding: 5px 8px;
-    font-size: 12px; font-weight: 600; background: #0c1428;
+    width: auto; min-width: 118px; max-width: 255px; padding: 6px 10px;
+    border-radius: 8px; font-size: 12px; font-weight: 600; background: #0e172e;
+    border: 1px solid #263659;
   }
-  .mx-picker-bar #mxPickFamily { min-width: 142px; color: #e0f2fe; }
-  .mx-picker-bar #mxPickVersion { min-width: 104px; }
-  .mx-picker-bar #mxPickEffort { min-width: 156px; }
+  .mx-picker-bar select:focus { outline: none; border-color: #38bdf8; }
+  .mx-picker-bar #mxPickFamily { min-width: 146px; color: #e0f2fe; }
+  .mx-picker-bar #mxPickVersion { min-width: 110px; }
+  .mx-picker-bar #mxPickEffort { min-width: 162px; }
   .mx-slash {
-    color: #51648a; font-family: var(--mono); font-weight: 700; font-size: 14px;
-    padding: 0 2px; user-select: none;
+    color: #465b86; font-family: var(--mono); font-weight: 700; font-size: 14px;
+    padding: 0 1px; user-select: none;
   }
   .mx-pick-hint { font-size: 11px; color: var(--muted); margin-left: auto; }
   .mx-active-strip { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 28px; }
   .mx-active-pill {
     display: inline-flex; align-items: center; gap: 5px;
-    padding: 3px 4px 3px 10px; border-radius: 999px;
-    border: 1px solid rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.12);
-    color: #e0f2fe; font-size: 11px; font-weight: 600;
+    padding: 4px 5px 4px 11px; border-radius: 999px;
+    border: 1px solid rgba(129, 140, 248, 0.45); background: rgba(99, 102, 241, 0.12);
+    color: #e0e7ff; font-size: 11.5px; font-weight: 600;
+    transition: border-color .15s, background .15s, transform .1s;
+  }
+  .mx-active-pill:hover { border-color: #38bdf8; }
+  .mx-active-pill.is-local {
+    border-color: rgba(56, 189, 248, 0.52); background: rgba(56, 189, 248, 0.13); color: #e0f2fe;
   }
   .mx-active-pill.is-focus {
-    padding-right: 10px; background: rgba(16, 185, 129, 0.18);
-    border-color: #10b981; color: #a7f3d0; box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.3);
+    padding-right: 11px; background: rgba(16, 185, 129, 0.20);
+    border-color: #10b981; color: #a7f3d0; box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.35);
   }
   .mx-active-pill.is-aa {
     background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); color: #fde68a;
@@ -488,11 +545,21 @@
     <div id="matrixViewWrap">
       <div class="mx-controls">
         <div class="mx-ctrl-row">
-          <div class="mx-ctrl-field">
-            <label for="mxFocusSelect">Benchmark Target (Focus Model)</label>
+          <div class="mx-ctrl-field mx-target-field">
+            <label for="mxFocusSelect">Benchmark Target <span class="pill green" style="padding:1px 6px; font-size:9px;">FOCUS</span></label>
             <select id="mxFocusSelect" onchange="onMxFocusChange(this.value)"></select>
           </div>
-          <div class="mx-ctrl-field" style="max-width:210px; min-width:170px;">
+          <div style="display:flex; flex-direction:column; gap:5px;">
+            <label style="margin:0;">Quick Views</label>
+            <div class="mx-seg">
+              <button type="button" class="primary" data-action="mx-preset" data-preset="top_vs_spark">Spark vs. Top Frontier</button>
+              <button type="button" data-action="mx-preset" data-preset="spark_efforts">All Spark Efforts</button>
+              <button type="button" data-action="mx-preset" data-preset="latest">All Models</button>
+              <button type="button" data-action="mx-preset" data-preset="1v1">1v1 Rival</button>
+              <button type="button" data-action="mx-preset" data-preset="clear">Clear</button>
+            </div>
+          </div>
+          <div class="mx-ctrl-field" style="max-width:195px; min-width:165px; flex:0 1 195px;">
             <label for="mxSortSelect">Sort Columns</label>
             <select id="mxSortSelect" onchange="onMxSortChange(this.value)">
               <option value="focus_first">Focus First</option>
@@ -501,23 +568,23 @@
               <option value="name">By Name (A → Z)</option>
             </select>
           </div>
-          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-            <button type="button" class="btn-xs primary" data-action="mx-preset" data-preset="latest">Latest per Model</button>
-            <button type="button" class="btn-xs" data-action="mx-preset" data-preset="1v1">1v1 vs Top Rival</button>
-            <button type="button" class="btn-xs" data-action="mx-preset" data-preset="clear">Clear Opponents</button>
-            <button type="button" id="mxBrowseBtn" class="btn-xs" data-action="mx-toggle-browse">Browse All</button>
+          <div style="display:flex; gap:6px; align-items:center; margin-left:auto;">
+            <button type="button" id="mxBrowseBtn" data-action="mx-toggle-browse">Browse All</button>
+            <button type="button" id="mxOptsBtn" onclick="toggleMxOptsRow()">⚙ Options</button>
           </div>
         </div>
-        <div class="mx-toggles">
+
+        <div id="mxTogglesRow" class="mx-toggles">
           <label class="check-item"><input type="checkbox" id="mxHighlightWins" checked onchange="onMxToggleOpt('mxHighlightWins', this.checked)"> Highlight Focus Wins</label>
           <label class="check-item"><input type="checkbox" id="mxShowDelta" onchange="onMxToggleOpt('mxShowDelta', this.checked)"> Show Δ vs Focus</label>
           <label class="check-item"><input type="checkbox" id="mxHideEmpty" checked onchange="onMxToggleOpt('mxHideEmpty', this.checked)"> Hide empty rows</label>
           <label class="check-item"><input type="checkbox" id="mxIncludePartial" checked onchange="onMxToggleOpt('mxIncludePartial', this.checked)"> Include live / partial runs</label>
           <label class="check-item"><input type="checkbox" id="mxHideMicro" checked onchange="onMxToggleOpt('mxHideMicro', this.checked)"> Hide micro runs (&lt;5p)</label>
         </div>
-        <div>
-          <label style="margin-bottom:5px;">Compare Against <span class="muted" style="text-transform:none; letter-spacing:0;">(Model / Version / Effort picker · click active pill or column header to set Focus)</span></label>
+
+        <div class="mx-compare-grid">
           <div class="mx-picker-bar">
+            <span class="mx-picker-lbl">Add Model</span>
             <select id="mxPickFamily" aria-label="Model Family" onchange="onMxPickFamily(this.value)"></select>
             <span class="mx-slash">/</span>
             <select id="mxPickVersion" aria-label="Model Version" onchange="onMxPickVersion(this.value)"></select>
@@ -527,11 +594,12 @@
             <button type="button" id="mxTargetPickedBtn" class="btn-xs" data-action="mx-target-picked">Set Target</button>
             <span id="mxPickHint" class="mx-pick-hint"></span>
           </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span style="font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:var(--muted); white-space:nowrap;">Columns <span id="mxActiveCount"></span></span>
+            <div id="mxActiveStrip" class="mx-active-strip" style="flex:1;"></div>
+          </div>
         </div>
-        <div>
-          <label style="margin-bottom:5px;">Active Columns <span id="mxActiveCount" class="muted" style="text-transform:none; letter-spacing:0;"></span></label>
-          <div id="mxActiveStrip" class="mx-active-strip"></div>
-        </div>
+
         <div id="mxBrowseDrawer" class="mx-popover hidden">
           <div class="mx-browse-head">
             <input type="text" id="mxBrowseSearch" placeholder="Search model, version, effort..." oninput="onMxBrowseSearch(this.value)">
@@ -1641,11 +1709,38 @@ function pickLatestPerModel(entries) {
   return ids;
 }
 
+function pickTopVsSpark(entries) {
+  const nonRef = entries.filter(e => !e.is_aa_ref);
+  const localBest = nonRef.find(e => !e.is_frontier_baseline);
+  const frontierBestByFamVer = new Map();
+  for (const e of nonRef.filter(x => x.is_frontier_baseline)) {
+    const key = `${e.tax.family}|${e.tax.version}`.toLowerCase();
+    const cur = frontierBestByFamVer.get(key);
+    if (!cur || _mxRunCmp(e, cur) < 0) frontierBestByFamVer.set(key, e);
+  }
+  const preferredOrder = [
+    'claude opus|5.6', 'claude opus|5.5', 'gpt|6.3-astra', 'gpt|6.2-astra',
+    'claude sonnet|5.6', 'subq savant|1.5', 'grok|4.7',
+  ];
+  const ordered = [];
+  for (const k of preferredOrder) {
+    if (frontierBestByFamVer.has(k)) ordered.push(frontierBestByFamVer.get(k));
+  }
+  for (const [k, v] of frontierBestByFamVer.entries()) {
+    if (!preferredOrder.includes(k)) ordered.push(v);
+  }
+  const ids = [];
+  if (localBest) ids.push(localBest.id);
+  for (const r of ordered.slice(0, 6)) ids.push(r.id);
+  if (entries.some(e => e.is_aa_ref)) ids.push('__aa_ref__');
+  return ids.length ? ids : pickLatestPerModel(entries);
+}
+
 function ensureMxDefaults(entries) {
   const validIds = new Set(entries.map(e => e.id));
   if (!entries.length) { STATE.mxFocusId = ''; STATE.mxSelectedIds = []; return; }
   if (!STATE.mxInitialized) {
-    const picked = pickLatestPerModel(entries);
+    const picked = IS_STATIC ? pickTopVsSpark(entries) : pickLatestPerModel(entries);
     STATE.mxSelectedIds = picked;
     const focusCandidates = entries.filter(e => picked.includes(e.id) && !e.is_aa_ref);
     const localPick = focusCandidates.find(e => !e.is_frontier_baseline);
@@ -2071,9 +2166,28 @@ function renderMxBrowseDrawer(catalog) {
     return `<div class="mx-browse-fam"><div class="mx-browse-fam-title">${esc(f)}</div>${verHtml}</div>`;
   }).join('');
 }
+function toggleMxOptsRow() {
+  const row = document.getElementById('mxTogglesRow');
+  const btn = document.getElementById('mxOptsBtn');
+  if (!row) return;
+  const open = row.classList.toggle('hidden');
+  if (btn) btn.classList.toggle('primary', !open);
+}
+
 function applyMxPreset(preset) {
   const entries = buildMatrixEntries();
-  if (preset === 'latest') {
+  document.querySelectorAll('[data-action="mx-preset"]').forEach(b => {
+    b.classList.toggle('primary', b.dataset.preset === preset);
+  });
+  if (preset === 'top_vs_spark') {
+    STATE.mxSelectedIds = pickTopVsSpark(entries);
+    const localBest = entries.find(e => !e.is_frontier_baseline && !e.is_aa_ref);
+    if (localBest) STATE.mxFocusId = localBest.id;
+  } else if (preset === 'spark_efforts') {
+    const locals = entries.filter(e => !e.is_frontier_baseline && !e.is_aa_ref);
+    STATE.mxSelectedIds = locals.map(e => e.id);
+    if (locals.length && !STATE.mxSelectedIds.includes(STATE.mxFocusId)) STATE.mxFocusId = locals[0].id;
+  } else if (preset === 'latest') {
     STATE.mxSelectedIds = pickLatestPerModel(entries);
     if (STATE.mxFocusId && !STATE.mxSelectedIds.includes(STATE.mxFocusId) && entries.some(e => e.id === STATE.mxFocusId)) {
       STATE.mxSelectedIds.unshift(STATE.mxFocusId);
@@ -2148,7 +2262,7 @@ function renderMatrix() {
   activeStrip.innerHTML = cols.map(c => {
     const isFocus = c.id === STATE.mxFocusId;
     const effShort = _mxDisplayEffort(c.tax.effort);
-    const cls = 'mx-active-pill' + (isFocus ? ' is-focus' : (c.is_aa_ref ? ' is-aa' : ''));
+    const cls = 'mx-active-pill' + (isFocus ? ' is-focus' : (c.is_aa_ref ? ' is-aa' : (!c.is_frontier_baseline ? ' is-local' : '')));
     const prefix = c.is_aa_ref ? '★ ' : (isFocus ? '◎ ' : (c.is_partial ? '◔ ' : ''));
     const lblTitle = isFocus ? 'Current Focus Model' : (c.is_aa_ref ? 'Read-only Artificial Analysis reference' : `${c.tax.pathLabel} — click to set as Focus Model`);
     const labelHtml = `<button type="button" class="mx-pill-lbl" data-action="${c.is_aa_ref ? '' : 'mx-set-focus'}" data-run-id="${esc(c.id)}" title="${esc(lblTitle)}">${prefix}${esc(c.tax.displayName)}${effShort ? ` <span class="mx-chip-eff">${esc(effShort)}</span>` : ''}</button>`;
@@ -3224,9 +3338,11 @@ function connectSSE() {
 if (IS_STATIC) {
   document.body.classList.add('static-public');
   const brandTitle = document.querySelector('header .brand h1');
-  const brandSub = document.querySelector('header .brand span');
+  const brandSub = document.querySelector('header .brand > div > span');
   if (brandTitle) brandTitle.textContent = 'OpenLLMs Benchmark Hub — 4× DGX Spark vs. Frontier';
   if (brandSub) brandSub.textContent = 'Reproducible 38-Stage Public Evaluation · DeepSeek-V4.1-Flash-1214 (Wave 6 Native) vs. Cloud Frontier Baselines';
+  const togglesRow = document.getElementById('mxTogglesRow');
+  if (togglesRow) togglesRow.classList.add('hidden');
   const sseDot = document.getElementById('sseDot');
   if (sseDot) sseDot.className = 'dot ok';
   const hdrRight = document.querySelector('header .header-right');
