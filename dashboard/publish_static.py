@@ -340,15 +340,18 @@ def build_static_site(
         '<meta property="og:description" content="Head-to-head 38-stage evaluation: 4× NVIDIA DGX Spark (DeepSeek-V4.1-Flash-1214 Native) vs. Frontier Cloud Models, with live Matrix comparator and interactive 3D/SVG visual gallery.">\n'
         '<meta property="og:url" content="https://openllms.bonellisystems.com/">\n'
     )
-    out_html = src_html.replace(
-        "<title>OpenLLMs Command Center — Multi-Rig Benchmark Dashboard</title>",
+    import re as _re
+    out_html, n_sub = _re.subn(
+        r"<title>.*?</title>",
         f"<title>4× DGX Spark vs. Frontier LLMs — OpenLLMs Benchmark Hub</title>\n{seo_inject}",
-        1,
+        src_html,
+        count=1,
+        flags=_re.DOTALL,
     )
     # Scrub local-only fleet setup placeholder node names from static HTML
     for idx in ("1", "2", "3", "4"):
         out_html = out_html.replace(f"spark-{idx}", f"node-{idx}")
-    if 'name="openllms-static-data"' not in out_html:
+    if n_sub != 1 or '<meta name="openllms-static-data"' not in out_html:
         raise RuntimeError("Failed to inject openllms-static-data meta tag into index.html")
     html_hits = _public_opsec_scan(out_html)
     if html_hits:
