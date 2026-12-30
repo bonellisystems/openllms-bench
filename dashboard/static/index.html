@@ -872,16 +872,101 @@ function statusBadge(s) {
 }
 
 function switchTab(id) {
+  if (IS_STATIC && (id === 'fleet' || id === 'export')) id = 'leaderboard';
   document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + id));
   if (id === 'leaderboard') loadLeaderboard();
   if (id === 'export') populateRunSelects();
-  if (id === 'visuals') { populateRunSelects(); loadVisualGallery(); }
+  if (id === 'visuals') {
+    populateRunSelects();
+    const sel = document.getElementById('visRunSelect');
+    if (IS_STATIC && sel && !sel.value && STATE.runs.length) {
+      const pref = STATE.runs.find(r => r.id === STATE.mxFocusId) || STATE.runs[0];
+      if (pref) sel.value = pref.id;
+    }
+    loadVisualGallery();
+  }
 }
 function openModal(id) { document.getElementById(id).classList.add('open'); }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 
+const STATIC_DATA_URL = document.querySelector('meta[name="openllms-static-data"]')?.getAttribute('content') || '';
+const IS_STATIC = Boolean(STATIC_DATA_URL);
+let STATIC_CACHE = null;
+let STATIC_PROMISE = null;
+
+async function loadStaticBundle() {
+  if (STATIC_CACHE) return STATIC_CACHE;
+  if (!STATIC_PROMISE) {
+    STATIC_PROMISE = fetch(STATIC_DATA_URL, { cache: 'no-cache' }).then(async r => {
+      if (!r.ok) throw new Error('Failed to load ' + STATIC_DATA_URL + ' (HTTP ' + r.status + ')');
+      STATIC_CACHE = await r.json();
+      return STATIC_CACHE;
+    });
+  }
+  return STATIC_PROMISE;
+}
+
+function staticCompareRuns(bundle, refId, candId) {
+  const byId = new Map((bundle.runs || []).map(r => [r.id, r]));
+  const rDoc = byId.get(refId);
+  const cDoc = byId.get(candId);
+  if (!rDoc || !cDoc) throw new Error('Run not found in published dataset');
+  const rP = rDoc.summary?.pillars || {};
+  const cP = cDoc.summary?.pillars || {};
+  const allKeys = Array.from(new Set([...Object.keys(rP), ...Object.keys(cP)])).sort();
+  const pillar_deltas = {};
+  for (const pid of allKeys) {
+    const rv = (typeof rP[pid]?.score_pct === 'number' && Number.isFinite(rP[pid].score_pct)) ? rP[pid].score_pct : null;
+    const cv = (typeof cP[pid]?.score_pct === 'number' && Number.isFinite(cP[pid].score_pct)) ? cP[pid].score_pct : null;
+    pillar_deltas[pid] = {
+      reference: rv,
+      candidate: cv,
+      delta_pp: (rv !== null && cv !== null) ? Number((cv - rv).toFixed(2)) : null,
+    };
+  }
+  const phMap = bundle.paired_holdouts || {};
+  const paired_holdout = phMap[`${refId}::${candId}`] || null;
+  return {
+    reference: {
+      id: rDoc.id, model: rDoc.model, pack: rDoc.pack, transport: rDoc.transport,
+      effort: rDoc.options?.effort, iq_tier: rDoc.options?.iq_tier, fast_mode: !!rDoc.options?.fast_mode,
+      telemetry: rDoc.summary?.scorecard_summary?.telemetry || {},
+    },
+    candidate: {
+      id: cDoc.id, model: cDoc.model, pack: cDoc.pack, transport: cDoc.transport,
+      effort: cDoc.options?.effort, iq_tier: cDoc.options?.iq_tier, fast_mode: !!cDoc.options?.fast_mode,
+      telemetry: cDoc.summary?.scorecard_summary?.telemetry || {},
+    },
+    pillar_deltas,
+    paired_holdout,
+  };
+}
+
 async function api(url, opts) {
+  if (IS_STATIC) {
+    const bundle = await loadStaticBundle();
+    const u = new URL(url, window.location.origin);
+    const p = u.pathname;
+    if (p === '/api/presets') return { presets: bundle.presets || {}, stages: bundle.stages || {} };
+    if (p === '/api/rigs') return { rigs: [], locks: { node_locks: {}, active_by_rig: {} } };
+    if (p === '/api/runs') return { runs: bundle.runs || [], locks: { node_locks: {}, active_by_rig: {} } };
+    if (p === '/api/leaderboard') {
+      const inc = ['1', 'true', 'yes'].includes((u.searchParams.get('include_aa_ref') || '').toLowerCase());
+      const out = { rows: bundle.leaderboard || [] };
+      if (inc && bundle.aa_reference) out.aa_reference = bundle.aa_reference;
+      return out;
+    }
+    const visM = p.match(/^\/api\/runs\/([^/]+)\/visuals$/);
+    if (visM) {
+      const rid = decodeURIComponent(visM[1]);
+      return { run_id: rid, items: (bundle.visuals && bundle.visuals[rid]) || [] };
+    }
+    if (p === '/api/compare') {
+      return staticCompareRuns(bundle, u.searchParams.get('ref') || '', u.searchParams.get('cand') || '');
+    }
+    return {};
+  }
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
@@ -3136,9 +3221,44 @@ function connectSSE() {
   };
 }
 
-Promise.all([loadPresets(), refreshRunsAndRigs(), checkDockerStatus(), loadEnvVars(false)])
-  .then(() => { probeHealth(); connectSSE(); })
-  .catch(e => { notifyError('Dashboard startup failed', e); connectSSE(); });
+if (IS_STATIC) {
+  document.body.classList.add('static-public');
+  const brandTitle = document.querySelector('header .brand h1');
+  const brandSub = document.querySelector('header .brand span');
+  if (brandTitle) brandTitle.textContent = 'OpenLLMs Benchmark Hub — 4× DGX Spark vs. Frontier';
+  if (brandSub) brandSub.textContent = 'Reproducible 38-Stage Public Evaluation · DeepSeek-V4.1-Flash-1214 (Wave 6 Native) vs. Cloud Frontier Baselines';
+  const sseDot = document.getElementById('sseDot');
+  if (sseDot) sseDot.className = 'dot ok';
+  const hdrRight = document.querySelector('header .header-right');
+  if (hdrRight) {
+    hdrRight.innerHTML = `
+      <span id="pubUpdatedPill" class="pill cyan">Published Snapshot</span>
+      <a class="pill green" href="https://github.com/bonellisystems/openllms-bench" target="_blank" rel="noopener" style="text-decoration:none;">GitHub Harness ↗</a>
+      <a class="pill" href="explorer/" style="text-decoration:none;">Legacy Explorer ↗</a>
+    `;
+  }
+  document.querySelectorAll('nav.tabs button[data-tab="fleet"], nav.tabs button[data-tab="export"]').forEach(b => b.style.display = 'none');
+  const tabFleet = document.getElementById('tab-fleet');
+  const tabExport = document.getElementById('tab-export');
+  if (tabFleet) tabFleet.style.display = 'none';
+  if (tabExport) tabExport.style.display = 'none';
+
+  loadStaticBundle()
+    .then(async bundle => {
+      const pill = document.getElementById('pubUpdatedPill');
+      if (pill && bundle.published_at) pill.textContent = `Updated ${bundle.published_at}`;
+      STATE.presets = bundle.presets || {};
+      STATE.stages = bundle.stages || {};
+      STATE.runs = bundle.runs || [];
+      populateRunSelects();
+      switchTab('leaderboard');
+    })
+    .catch(e => notifyError('Failed to load published benchmark data', e));
+} else {
+  Promise.all([loadPresets(), refreshRunsAndRigs(), checkDockerStatus(), loadEnvVars(false)])
+    .then(() => { probeHealth(); connectSSE(); })
+    .catch(e => { notifyError('Dashboard startup failed', e); connectSSE(); });
+}
 </script>
 </body>
 </html>
