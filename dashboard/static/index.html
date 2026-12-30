@@ -171,9 +171,11 @@
   .modal h3 { margin: 0 0 12px; font-size: 15px; }
   label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.4px; }
   input, select, textarea {
-    width: 100%; background: #080d19; border: 1px solid var(--border); color: var(--text);
+    width: 100%; background-color: #080d19; border: 1px solid var(--border); color: var(--text);
     border-radius: 7px; padding: 7px 9px; font-size: 12px; font-family: inherit;
   }
+  select option { background-color: #0b1324; color: #e6ecf8; }
+  select optgroup { background-color: #0f1a33; color: #7dd3fc; font-weight: 700; }
   .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
   .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; margin-bottom: 10px; }
   .check-item { display: flex; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font-size: 12px; }
@@ -206,14 +208,15 @@
   .mx-ctrl-field { min-width: 240px; flex: 1 1 280px; max-width: 400px; }
   .mx-ctrl-field label { display: flex; align-items: center; gap: 6px; font-weight: 700; color: #94a9d4; margin-bottom: 5px; }
   .mx-ctrl-field select {
-    padding: 8px 11px; border-radius: 9px; background: #091022;
+    padding: 8px 11px; border-radius: 9px; background-color: #091022;
     border: 1px solid rgba(56, 189, 248, 0.35); color: #f0f7ff; font-weight: 600; font-size: 12.5px;
     transition: border-color .15s, box-shadow .15s;
   }
   .mx-ctrl-field select:focus { outline: none; border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16); }
   .mx-ctrl-field.mx-target-field select {
-    border-color: rgba(16, 185, 129, 0.55);
-    background: linear-gradient(90deg, rgba(16, 185, 129, 0.10), #091022 45%);
+    border-color: rgba(16, 185, 129, 0.6);
+    background-color: #0b1c24;
+    background-image: linear-gradient(90deg, rgba(16, 185, 129, 0.14), rgba(9, 16, 34, 0) 48%);
   }
   .mx-seg {
     display: inline-flex; align-items: center; gap: 3px; flex-wrap: wrap;
