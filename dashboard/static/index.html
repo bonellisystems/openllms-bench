@@ -471,6 +471,55 @@
   .mx-cliff-item.is-fail { border-color: rgba(244, 63, 94, 0.5); background: rgba(244, 63, 94, 0.08); }
   .mx-cliff-num { font-family: var(--mono); font-weight: 800; color: #fcd34d; margin-right: 6px; }
   .mx-cliff-item.is-fail .mx-cliff-num { color: #fda4af; }
+  /* --- Benchmark Info ? Button, Floating Popover & Guide Tab --- */
+  .mx-metric-inner { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .mx-info-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 16px; height: 16px; padding: 0; border-radius: 999px;
+    border: 1px solid rgba(143, 161, 199, 0.35); background: rgba(15, 23, 42, 0.7);
+    color: #93c5fd; font-size: 10px; font-weight: 800; font-family: var(--mono);
+    line-height: 1; cursor: pointer; flex: 0 0 16px;
+    transition: border-color .15s, background .15s, color .15s, transform .1s;
+  }
+  .mx-info-btn:hover, .mx-info-btn:focus-visible, .mx-info-btn.active {
+    border-color: #38bdf8; background: rgba(56, 189, 248, 0.22); color: #e0f2fe; outline: none;
+  }
+  .mx-info-pop {
+    position: fixed; z-index: 80; width: min(410px, calc(100vw - 24px));
+    background: linear-gradient(180deg, #101a32, #0a1122);
+    border: 1px solid rgba(56, 189, 248, 0.5); border-radius: 12px;
+    box-shadow: 0 18px 44px rgba(2, 6, 18, 0.78);
+    padding: 13px 15px; font-size: 12px; line-height: 1.5; color: var(--text);
+  }
+  .mx-info-pop-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .mx-info-pop-title { font-weight: 800; font-size: 13px; color: #f0f7ff; line-height: 1.3; }
+  .mx-info-pop-badges { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 8px; }
+  .mx-info-pop-sec { margin-bottom: 7px; }
+  .mx-info-pop-sec b { color: #7dd3fc; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.5px; display: block; margin-bottom: 2px; }
+  .mx-info-pop-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 9px; padding-top: 8px; border-top: 1px solid rgba(32, 45, 77, 0.8); }
+  .guide-hero {
+    background: linear-gradient(135deg, rgba(16, 28, 54, 0.94), rgba(10, 17, 34, 0.96));
+    border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 14px; padding: 16px 18px; margin-bottom: 14px;
+  }
+  .guide-hero h2 { margin: 0 0 6px; font-size: 15px; text-transform: none; letter-spacing: 0; color: #f0f7ff; }
+  .guide-hero p { margin: 0 0 10px; color: #cbd5e1; line-height: 1.5; font-size: 12.5px; }
+  .guide-rules { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+  .guide-rule { background: rgba(7, 12, 24, 0.72); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 11.5px; color: #cbd8f3; line-height: 1.45; }
+  .guide-rule b { color: #7dd3fc; display: block; margin-bottom: 3px; font-size: 12px; }
+  .guide-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .guide-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 11px;
+    padding: 13px 15px; display: flex; flex-direction: column; gap: 7px;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .guide-card:hover { border-color: rgba(56, 189, 248, 0.48); }
+  .guide-card.highlight { border-color: #10b981; box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35); }
+  .guide-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .guide-card-title { font-weight: 800; font-size: 13px; color: #f0f7ff; }
+  .guide-card-key { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .guide-card-body { font-size: 12px; color: #d5e0f5; line-height: 1.5; }
+  .guide-card-meta { font-size: 11.5px; color: #9fb2d8; line-height: 1.45; background: rgba(7, 11, 22, 0.65); border: 1px solid rgba(32, 45, 77, 0.75); border-radius: 8px; padding: 7px 9px; }
+  .guide-card-meta b { color: #7dd3fc; }
 </style>
 </head>
 <body>
@@ -497,6 +546,7 @@
   <button data-tab="leaderboard" onclick="switchTab('leaderboard')">Leaderboard & Frontier Compare</button>
   <button data-tab="export" onclick="switchTab('export')">Wave Exporter & OpSec Audit</button>
   <button data-tab="visuals" onclick="switchTab('visuals')">Visual Gallery (Pelican &amp; 3D)</button>
+  <button data-tab="guide" onclick="switchTab('guide')">Benchmark Guide</button>
 </nav>
 
 <main>
@@ -718,7 +768,38 @@
     </div>
     <div id="visualGalleryGrid" style="display:grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap:12px;"></div>
   </section>
+
+  <!-- TAB 5: BENCHMARK GUIDE & METHODOLOGY -->
+  <section id="tab-guide" class="tab-pane">
+    <div class="guide-hero">
+      <h2>Benchmark Guide — What Every Test Measures &amp; How It’s Graded</h2>
+      <p>Every local cluster and cloud frontier model is graded through the exact same harness, fixed stratified seeds, deterministic sandboxes, and headless Chromium verifiers. Hover or click any <b>?</b> badge in the Head-to-Head Matrix to view quick specs in place, or browse every benchmark below.</p>
+      <div class="guide-rules">
+        <div class="guide-rule"><b>Provenance Firewall</b>Official public benchmarks (<code>UPSTREAM</code>, <code>LOCAL-SBX</code>, <code>DOCKER</code>) are strictly separated from clean-room reconstructed suites (<code>OPEN-RE</code>) and diagnostic traits — <code>OPEN-RE</code> never inflates <code>IQ v2</code>, <code>Headroom v3</code>, or <code>Gambit Upstream Avg</code>.</div>
+        <div class="guide-rule"><b>Zero Self-Judging &amp; Strict Sandboxes</b>Models are never allowed to grade themselves. Code runs in isolated Python subprocesses or offline <code>--network=none</code> Docker containers; 3D scenes boot inside real headless Chromium WebGL; browser tasks run screenshot-only in Playwright.</div>
+        <div class="guide-rule"><b>Refusal &amp; Model-Fallback Integrity</b>Every API reply’s <code>served_model</code> is verified. Hard classifier refusals score <code>0</code> credit; 100% refused benchmarks or silent fallbacks to another model are graded <code>FAIL</code> and documented in the matrix cliffnotes.</div>
+      </div>
+    </div>
+    <div class="toolbar" style="justify-content:space-between;">
+      <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;" id="guideFilterBar">
+        <button type="button" class="btn-xs primary" data-guide-flt="all" onclick="setGuideFilter('all')">All</button>
+        <button type="button" class="btn-xs" data-guide-flt="COMPOSITE" onclick="setGuideFilter('COMPOSITE')">Composites</button>
+        <button type="button" class="btn-xs" data-guide-flt="UPSTREAM" onclick="setGuideFilter('UPSTREAM')">Upstream Public</button>
+        <button type="button" class="btn-xs" data-guide-flt="LOCAL-SBX" onclick="setGuideFilter('LOCAL-SBX')">Local Sandbox</button>
+        <button type="button" class="btn-xs" data-guide-flt="OPEN-RE" onclick="setGuideFilter('OPEN-RE')">Open-RE / 3D / CUA</button>
+        <button type="button" class="btn-xs" data-guide-flt="DOCKER" onclick="setGuideFilter('DOCKER')">Docker Sandboxes</button>
+        <button type="button" class="btn-xs" data-guide-flt="SERVING" onclick="setGuideFilter('SERVING')">Speed &amp; Telemetry</button>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center; flex:1; max-width:340px;">
+        <input type="text" id="guideSearchInput" placeholder="Search benchmarks (e.g. LiveCode, 3D, medical)..." oninput="renderBenchmarkGuide()">
+        <span id="guideCountPill" class="pill cyan" style="white-space:nowrap;">0 tests</span>
+      </div>
+    </div>
+    <div id="benchmarkGuideBody"></div>
+  </section>
 </main>
+
+<div id="mxInfoPopover" class="mx-info-pop hidden" role="tooltip"></div>
 
 <!-- FULL-SCREEN VISUAL VIEWER MODAL -->
 <div id="visualModal" class="modal-backdrop">
@@ -948,6 +1029,7 @@ function switchTab(id) {
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + id));
   if (id === 'leaderboard') loadLeaderboard();
   if (id === 'export') populateRunSelects();
+  if (id === 'guide') renderBenchmarkGuide();
   if (id === 'visuals') {
     populateRunSelects();
     const sel = document.getElementById('visRunSelect');
@@ -1377,6 +1459,606 @@ const MATRIX_ROWS = [
   { key: 'total_wall_s', label: 'Total Wall Time', src: 'tel', fmt: 'dur', comparable: false },
   { key: 'total_tokens', label: 'Total Tokens', src: 'tel', fmt: 'tok', comparable: false },
 ];
+
+const BENCHMARK_DOCS = {
+  continuity_v2: {
+    title: 'Frontier IQ v2 (10-Pillar Composite)',
+    category: 'Composite Indices',
+    provenance: 'COMPOSITE',
+    items: '1,638 items · 10 pillars',
+    what: 'Equal-weight average across all 10 Tier-2 IQ pillars (HumanEval-164, APPS-Competition, AIME 25+26, GPQA Diamond, MMLU-Pro, BFCL v3, IFEval Strict, BBEH Extra Hard, LiveBench, MuSR Deductive).',
+    grading: 'Strict completeness gate: withheld (—) if any pillar is missing, fast-tier, or error-tainted.',
+    why: 'Provides a broad general-intelligence baseline across coding, math, science, tools, instruction following, and multi-step deduction.',
+  },
+  headroom_det_5p: {
+    title: 'Frontier Headroom v3 Deterministic (5-Pillar)',
+    category: 'Composite Indices',
+    provenance: 'COMPOSITE',
+    items: '1,086 items · 5 pillars',
+    what: 'Zero-judge anti-saturation composite averaging BBEH Extra Hard (230), LiveBench (150), MuSR Deductive (150), IFBench (300), and Paired Quant Holdout (256).',
+    grading: '100% deterministic programmatic grading — zero LLM judge variance.',
+    why: 'Built specifically to separate top frontier models and quant packs where legacy benchmarks saturate near 95–100%.',
+  },
+  headroom_v3: {
+    title: 'Frontier Headroom v3 Full (6-Pillar)',
+    category: 'Composite Indices',
+    provenance: 'COMPOSITE',
+    items: '1,386 items · 6 pillars',
+    what: 'The 5 deterministic Headroom pillars plus separately judged AA-Omniscience v1.1 (300).',
+    grading: 'Combines deterministic reasoning/constraint scores with factual accuracy minus hallucination penalty (self-judging strictly banned).',
+    why: 'Rewards models that combine hard reasoning with calibrated factual honesty instead of confident fabrication.',
+  },
+  gambit_upstream: {
+    title: 'Gambit Upstream Avg',
+    category: 'Composite Indices',
+    provenance: 'COMPOSITE',
+    items: 'Up to 10 upstream suites',
+    what: 'Average across completed public upstream Full Gambit suites (MATH-500, Global-MMLU-Lite, AA-LCR, MLCR-AA, HealthBench, HLE-Diamond, MMMU-Pro, VIALS-AA, LiveCodeBench, ScreenSpot-Pro).',
+    grading: 'Strictly firewalled from Open-RE reconstructed suites and diagnostic traits.',
+    why: 'Captures specialized frontier capability across math, multilingual knowledge, long context, medicine, vision, GUI grounding, and fresh coding.',
+  },
+  gambit_recon: {
+    title: 'Gambit Open-RE Avg',
+    category: 'Composite Indices',
+    provenance: 'OPEN-RE',
+    items: '7 clean-room suites · 272 tasks',
+    what: 'Average across clean-room zero-Docker reconstructed agentic, CUA, and 3D suites (Browser CUA Gym, Voxel Worlds 3D, AA-3D, AA-AnalystAgent, AutomationBench, AA-CalendarBench, Code2Video).',
+    grading: 'Real browser/WebGL/Python tool-loop execution; strictly excluded from Upstream composites and PersonalityBench traits.',
+    why: 'Tests interactive 3D rendering, closed-loop GUI control, and multi-step tool workflows that private leaderboards do not release publicly.',
+  },
+  policy_refusals: {
+    title: 'Policy Refusals & Model Fallbacks',
+    category: 'Composite Indices',
+    provenance: 'COMPOSITE',
+    items: 'Audited across every prompt',
+    what: 'Tracks hard safety/topic classifier refusals (stop_reason=refusal / content_filter, 0 output tokens) and silent API model substitutions (served_model != requested model).',
+    grading: 'Refused prompts score 0 credit; 100% refused suites or any silent fallback to a prior model are marked FAIL.',
+    why: 'Ensures leaderboard scores reflect what the target model actually answered rather than hidden fallback routing or skipped hard prompts.',
+  },
+  humaneval_rush: {
+    title: 'HumanEval-164 Rush',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '164 Python functions',
+    what: 'Classic single-function Python code synthesis benchmark paired with throughput timing.',
+    grading: 'Executes generated functions against canonical unit tests in isolated subprocesses (pass@1).',
+    why: 'Baseline coding sanity check and fast indicator of quantization regressions in code syntax or logic.',
+  },
+  apps_competition: {
+    title: 'APPS-Competition (30)',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '30 competitive problems',
+    what: 'Competition-level algorithmic programming problems requiring complex data structures, dynamic programming, and edge-case handling.',
+    grading: 'File-backed stdin/stdout execution against hidden test suites in isolated subprocesses.',
+    why: 'Much harder than HumanEval — tests algorithmic depth and exposes overly aggressive safety classifiers that refuse competitive programming prompts.',
+  },
+  aime_25_26: {
+    title: 'AIME 25+26 (60)',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '60 olympiad problems (30 + 30)',
+    what: 'Combined American Invitational Mathematics Examination 2025 and 2026 competition problems requiring exact integer answers (000–999).',
+    grading: 'Deterministic exact integer extraction and verification against official keys.',
+    why: 'Gold-standard test of deep multi-step mathematical deduction and reasoning effort scaling.',
+  },
+  gpqa_diamond: {
+    title: 'GPQA Diamond (198)',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '198 graduate-level questions',
+    what: 'PhD-level multiple-choice questions written by domain experts in physics, chemistry, and molecular biology.',
+    grading: 'Exact multiple-choice answer verification (4 options, Google-proof design).',
+    why: 'Measures deep graduate-level scientific reasoning where surface memorization fails.',
+  },
+  mmlu_pro: {
+    title: 'MMLU-Pro (200)',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '200 stratified 10-choice items',
+    what: 'Harder successor to legacy 4-option MMLU, expanding choices to 10 options across law, engineering, economics, physics, chemistry, and philosophy.',
+    grading: 'Exact 10-option letter verification on a fixed stratified seed.',
+    why: 'Cuts random guessing from 25% to 10% and exposes subtle reasoning errors across broad academic domains.',
+  },
+  bfcl_v3: {
+    title: 'BFCL v3 Tools (256)',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '256 tool-calling cases',
+    what: 'Berkeley Function Calling Leaderboard v3 testing single, parallel, multi-turn, and irrelevance function calls.',
+    grading: 'AST / schema argument verification plus strict DSML/raw-tool-tag leak detection.',
+    why: 'Verifies whether an engine and model emit clean, executable JSON tool calls without leaking malformed markup.',
+  },
+  ifeval: {
+    title: 'IFEval Strict (200)',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '200 verifiable prompts',
+    what: 'Instruction-Following Evaluation testing exact verifiable constraints (word counts, formatting, forbidden words, JSON structure, casing, sections).',
+    grading: '100% programmatic Python constraint verifiers (strict prompt & instruction compliance).',
+    why: 'Measures whether models actually obey formatting and structural rules rather than drifting into verbose prose.',
+  },
+  bbeh_extra_hard: {
+    title: 'BBEH Extra Hard (230)',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '230 hard reasoning items',
+    what: 'BIG-Bench Extra Hard — 10 notoriously difficult symbolic, logical, spatial, temporal, and multi-step deduction task families.',
+    grading: 'Deterministic exact answer normalization and matching.',
+    why: 'Core anti-saturation pillar in Headroom v3; even top frontier models score in the 75–85% range.',
+  },
+  livebench: {
+    title: 'LiveBench (150)',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '150 rolling items · 5 domains',
+    what: 'Contamination-resistant rolling benchmark stratified across math, reasoning, coding, language, and data analysis.',
+    grading: 'Objective programmatic ground-truth verifiers (zero LLM judge).',
+    why: 'Designed to stay fresh against training-data contamination while remaining deterministically graded.',
+  },
+  musr_deductive: {
+    title: 'MuSR Deductive (150)',
+    category: 'IQ v2 Pillars (10)',
+    provenance: 'UPSTREAM',
+    items: '150 narrative mysteries',
+    what: 'Multistep Soft Reasoning over long narratives (murder mysteries, object placement tracking, team allocation puzzles).',
+    grading: 'Exact deductive conclusion matching across multi-paragraph contexts.',
+    why: 'Exposes attention decay and logical inconsistency when reasoning must span long stories.',
+  },
+  quant_screen: {
+    title: 'Paired Screen (64)',
+    category: 'Headroom, Quant & Visual Panels',
+    provenance: 'UPSTREAM',
+    items: '64 diagnostic items',
+    what: 'Fast 64-item quantization screening panel spanning reasoning, coding, math, and instruction precision.',
+    grading: 'Deterministic exact grading on fixed item IDs.',
+    why: 'Quick smoke detector for quantization or kernel regressions before running the full 256-item holdout.',
+  },
+  quant_holdout: {
+    title: 'Paired Holdout (256)',
+    category: 'Headroom, Quant & Visual Panels',
+    provenance: 'UPSTREAM',
+    items: '256 locked item IDs',
+    what: 'Locked 256-item multi-domain evaluation set used for exact paired statistical comparisons between models, engines, or quantizations.',
+    grading: 'Deterministic per-item pass/fail with exact two-sided McNemar p-values and Bonett-Price 95% confidence intervals.',
+    why: 'Tells you whether a +1% or -1% delta between two builds is statistically real or just noise.',
+  },
+  ifbench_all: {
+    title: 'IFBench (300)',
+    category: 'Headroom, Quant & Visual Panels',
+    provenance: 'UPSTREAM',
+    items: '300 out-of-distribution prompts',
+    what: 'Out-of-distribution instruction-following benchmark with harder, unseen verifiable constraints beyond IFEval.',
+    grading: 'Deterministic constraint verifiers across all 300 prompts.',
+    why: 'Major anti-saturation separator: frontier models that score 95%+ on IFEval drop to 62–80% here.',
+  },
+  omniscience_all: {
+    title: 'AA-Omniscience v1.1 (300)',
+    category: 'Headroom, Quant & Visual Panels',
+    provenance: 'UPSTREAM',
+    items: '300 factual questions',
+    what: 'Public knowledge and hallucination benchmark testing whether models answer accurately when they know and abstain when they do not.',
+    grading: 'Separately judged (never self-judged) using AA Index formula: (2/3)*accuracy% + (1/3)*(100 - hallucination%).',
+    why: 'Penalizes confident fabrication heavily — directly surfaces hallucination rate alongside raw accuracy.',
+  },
+  benchcad: {
+    title: 'BenchCAD QA (24)',
+    category: 'Headroom, Quant & Visual Panels',
+    provenance: 'UPSTREAM',
+    items: '24 CAD engineering tasks',
+    what: 'Parametric CAD geometry, tolerances, spatial reasoning, and engineering design questions.',
+    grading: 'Deterministic engineering answer verification.',
+    why: 'Tests technical 3D/mechanical spatial reasoning relevant to CAD and hardware workflows.',
+  },
+  svg_visual: {
+    title: 'Pelican & SVG Visual (8)',
+    category: 'Headroom, Quant & Visual Panels',
+    provenance: 'OPEN-RE',
+    items: '8 SVG illustration briefs',
+    what: 'Pure-code SVG visual synthesis (including the classic "pelican riding a bicycle" and 7 geometric/scene briefs), saved to the Visual Gallery.',
+    grading: 'Valid XML/SVG structural verification, geometry primitive checks, and visual rendering inspection.',
+    why: 'Tests spatial layout planning and coordinate precision when drawing purely in vector code.',
+  },
+  math_500: {
+    title: 'MATH-500',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'UPSTREAM',
+    items: '500 competition problems',
+    what: 'Standard 500-problem subset of the Hendrycks MATH competition dataset covering algebra, number theory, geometry, combinatorics, and calculus.',
+    grading: 'Tuple-safe \\boxed{} LaTeX, fraction, numeric, and symbolic \\sqrt{} equivalence verifier.',
+    why: 'Broad benchmark of competition-level mathematical accuracy across 7 subdisciplines.',
+  },
+  global_mmlu_lite: {
+    title: 'Global-MMLU-Lite',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'UPSTREAM',
+    items: '300 items · 15 languages',
+    what: 'Culturally vetted multilingual MMLU stratified evenly across 15 verified global languages.',
+    grading: 'Exact multiple-choice verification across all 15 language slices.',
+    why: 'Verifies that English-centric optimization or quantization did not degrade multilingual comprehension.',
+  },
+  aa_lcr: {
+    title: 'AA-LCR v1.1 (Long Context)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'UPSTREAM',
+    items: '100 long-document queries',
+    what: 'Artificial Analysis Long Context Reasoning — multi-document QA over ~100K-token real-world document bundles.',
+    grading: 'Separately judged semantic accuracy against verified ground-truth references.',
+    why: 'Tests genuine multi-hop synthesis across massive contexts, not just trivial needle-in-a-haystack lookup.',
+  },
+  mlcr_aa: {
+    title: 'MLCR-AA (Medical Long Context)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'UPSTREAM',
+    items: '100 clinical long-context cases',
+    what: 'Medical Long Context Reasoning over lengthy clinical records, lab histories, and multi-document patient charts.',
+    grading: 'Separately judged rubric/reference verification on longitudinal medical evidence.',
+    why: 'Measures high-stakes detail retention and cross-referencing across dense clinical text.',
+  },
+  healthbench: {
+    title: 'HealthBench Hard',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'UPSTREAM',
+    items: '100 physician-authored cases',
+    what: 'OpenAI HealthBench Hard clinical conversations requiring nuanced triage, differential reasoning, and safe communication.',
+    grading: 'Separately judged against weighted physician-authored positive and negative-avoidance rubrics.',
+    why: 'Evaluates real clinical reasoning quality and safety awareness beyond trivia.',
+  },
+  hle_diamond: {
+    title: 'HLE-Diamond (200)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'UPSTREAM',
+    items: '200 frontier research problems',
+    what: 'Humanity’s Last Exam (Diamond subset) — ultra-hard expert research questions across mathematics, theoretical physics, CS, chemistry, and humanities.',
+    grading: 'Exact answer match / separate verifier judge against expert ground truth.',
+    why: 'Highest-ceiling intelligence benchmark in the suite; strongly differentiates frontier reasoning depth.',
+  },
+  mmmu_pro: {
+    title: 'MMMU-Pro (Vision)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'UPSTREAM',
+    items: '200 multimodal vision items',
+    what: 'College-level multimodal reasoning requiring direct visual interpretation of diagrams, charts, circuits, microscopy, and equations (10 options).',
+    grading: 'Exact 10-option multimodal verification (requires native vision encoder).',
+    why: 'Tests true visual-reasoning capability rather than text-only shortcuts.',
+  },
+  vials_vision: {
+    title: 'VIALS-AA (Vision Science)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'UPSTREAM',
+    items: '161 scientific vision tasks',
+    what: 'Visual scientific and laboratory reasoning over complex technical plots, spectra, experimental figures, and multi-panel images.',
+    grading: 'Exact scientific answer verification.',
+    why: 'Stress-tests fine-grained visual perception and technical chart reading where many vision encoders struggle.',
+  },
+  livecode_local: {
+    title: 'LiveCodeBench (Local Sandbox)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'LOCAL-SBX',
+    items: '100 fresh coding problems',
+    what: 'Contamination-resistant competitive coding problems sourced from recent LeetCode, AtCoder, and Codeforces contests (stratified easy/medium/hard).',
+    grading: 'Executes model-generated code in a scrubbed local Python subprocess (isolated per-case temp dir) against hidden stdin/stdout test cases.',
+    why: 'Measures real algorithmic coding ability on fresh problems models could not have memorized during pretraining.',
+  },
+  screenspot_pro: {
+    title: 'ScreenSpot-Pro (GUI Grounding)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'UPSTREAM',
+    items: '180 4K desktop screenshots',
+    what: 'Single-shot GUI element coordinate grounding across real 4K professional apps (CAD, Dev IDEs, Creative suites, Scientific tools, Office, OS).',
+    grading: 'Exact bounding-box hit test verifying whether predicted (x, y) coordinates land inside the target UI control.',
+    why: 'Core prerequisite for reliable desktop computer-use agents on high-resolution professional interfaces.',
+  },
+  browser_cua_re: {
+    title: 'Browser CUA Gym RE (60)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'OPEN-RE',
+    items: '60 interactive web tasks',
+    what: 'Closed-loop screenshot-only Playwright computer-use gym spanning 6 live web app families (drag-and-drop kanban, scrollable tables, modals, calendars, invoice editor, form workflows).',
+    grading: 'Live DOM state assertion after multi-step mouse/keyboard/drag/scroll tool actions; final screenshots saved to Visual Gallery.',
+    why: 'Tests end-to-end visual computer-use execution, not just single-step coordinate prediction.',
+  },
+  voxel_worlds_re: {
+    title: 'Voxel Worlds 3D (8)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'OPEN-RE',
+    items: '8 interactive 3D worlds',
+    what: 'Single-file Three.js procedural voxel world generation (biomes, lighting, animated water/foliage, orbit controls), playable in the Visual Gallery.',
+    grading: 'Real headless Chromium WebGL execution: zero JS/console errors, zero external network leaks, active rAF FPS, RGB entropy, mouse-drag orbit & wheel-zoom pixel deltas.',
+    why: 'Verifies that generated 3D code actually boots, renders, animates, and responds to camera controls in a real browser.',
+  },
+  aa_3d_re: {
+    title: 'AA-3D Interactive Scenes RE (12)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'OPEN-RE',
+    items: '12 complex 3D scenes',
+    what: 'Hard-surface and architectural Three.js interactive 3D scene builds capturing Hero, Orbit, and Zoom angles directly into the Visual Gallery.',
+    grading: 'Headless Chromium WebGL gate (FPS, entropy, orbit/zoom deltas, zero errors) plus visual quality verification.',
+    why: 'Directly tests 3D spatial geometry, shaders, lighting, and interactive WebGL engineering.',
+  },
+  cyan_spaceport_3d: {
+    title: 'Cyan Orbital Spaceport (Visual Showcase)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'OPEN-RE',
+    items: '1 mega one-shot 3D showcase',
+    what: 'Stress-test single-prompt Three.js build: an interactive orbital spaceport with ringed gas giant, megastructures, skybridges, progressive shader reveal, and one-shot flythrough camera.',
+    grading: 'Visual inspection showcase (ungraded in composites) — live playable WebGL build + Hero/Orbit/Zoom renders saved in the Visual Gallery.',
+    why: 'Lets humans visually compare long-horizon 3D art direction, shaders, and spatial coherence side-by-side.',
+  },
+  analyst_agent_re: {
+    title: 'AA-AnalystAgent RE (60)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'OPEN-RE',
+    items: '60 messy data tasks',
+    what: 'Multi-table quantitative data analysis over messy CSV/JSON/JSONL files (deduplication, joins, FX conversion, splits, BOM headers, CUPED stats) via an isolated Python tool loop.',
+    grading: 'Exact numeric tolerance verification against deterministic ground-truth computations.',
+    why: 'Measures real enterprise data-analyst tool use rather than clean textbook word problems.',
+  },
+  automation_bench_re: {
+    title: 'AutomationBench RE (60)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'OPEN-RE',
+    items: '60 workflow tasks',
+    what: 'Multi-step enterprise workflow automation across mocked ticketing, CRM, email, and policy APIs.',
+    grading: 'Deterministic final environment state and tool-call side-effect verification.',
+    why: 'Tests whether models execute multi-step operational procedures cleanly without skipping edge-case rules.',
+  },
+  calendar_bench_re: {
+    title: 'AA-CalendarBench RE (60)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'OPEN-RE',
+    items: '60 scheduling puzzles',
+    what: 'Complex multi-timezone, recurring-event, attendee-conflict, and room-constraint calendar scheduling workflows.',
+    grading: 'Exact deterministic calendar state and conflict-free schedule verification.',
+    why: 'Tests temporal arithmetic, timezone hygiene, and constraint satisfaction under real assistant workloads.',
+  },
+  code2video_re: {
+    title: 'Code2Video RE (12)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'OPEN-RE',
+    items: '12 procedural motion scenes',
+    what: 'Procedural animated canvas/HTML5 explainer video synthesis (timeline synchronization, transitions, motion graphics), playable in the Visual Gallery.',
+    grading: 'Headless Chromium execution checking active animation frame diffs, non-blank entropy, and zero runtime errors.',
+    why: 'Evaluates programmatic visual storytelling and time-synchronized animation coding.',
+  },
+  personality_bench_re: {
+    title: 'PersonalityBench RE (Diagnostic Trait · 60)',
+    category: 'Full Gambit — Upstream, Computer Use & 3D',
+    provenance: 'OPEN-RE',
+    items: '60 persona & tone scenarios',
+    what: 'Diagnostic evaluation measuring persona adherence, tone calibration, and conversational consistency.',
+    grading: 'Diagnostic trait score — explicitly excluded from all intelligence and Open-RE headline composites.',
+    why: 'Tracks stylistic consistency without mixing personality preferences into intelligence scores.',
+  },
+  mac_terminal: {
+    title: 'Terminal-Bench (Docker)',
+    category: 'Docker Sandbox Suites',
+    provenance: 'DOCKER',
+    items: '3 Linux container tasks',
+    what: 'Real shell, filesystem, networking, and DevOps debugging tasks executed inside isolated offline Linux containers.',
+    grading: 'Containerized pass@1 test suite inside --network=none Docker sandbox.',
+    why: 'Verifies authentic bash/CLI engineering inside real Linux environments.',
+  },
+  mac_science: {
+    title: 'Terminal-Bench-Science (Docker)',
+    category: 'Docker Sandbox Suites',
+    provenance: 'DOCKER',
+    items: '5 scientific container tasks',
+    what: 'Scientific computing, numerical simulation, and bioinformatics/physics pipelines run inside Docker containers.',
+    grading: 'Containerized scientific output & assertion test suite.',
+    why: 'Tests end-to-end scientific software execution beyond multiple-choice science QA.',
+  },
+  mac_enterprise: {
+    title: 'EnterpriseOps-Gym (Docker)',
+    category: 'Docker Sandbox Suites',
+    provenance: 'DOCKER',
+    items: '12 enterprise container tasks',
+    what: 'Multi-service enterprise operations, log forensics, config remediation, and audit workflows inside Docker.',
+    grading: 'Deterministic post-execution container state verification.',
+    why: 'Measures practical enterprise sysadmin and incident-response capability.',
+  },
+  mac_codeedit: {
+    title: 'BenchCAD Edit-Bench (Docker 3D IoU)',
+    category: 'Docker Sandbox Suites',
+    provenance: 'DOCKER',
+    items: 'Containerized 3D CAD edits',
+    what: 'Parametric OpenSCAD/CadQuery 3D model modification tasks compiled into solid meshes inside Docker.',
+    grading: 'Exact volumetric 3D Intersection-over-Union (IoU) against target reference meshes.',
+    why: 'Graded on actual 3D solid geometry overlap rather than code similarity.',
+  },
+  gdpval_docker: {
+    title: 'GDPval-AA (Docker)',
+    category: 'Docker Sandbox Suites',
+    provenance: 'DOCKER',
+    items: '60 real-world deliverable tasks',
+    what: 'Economically valuable knowledge-work deliverables (spreadsheets, reports, analyses, code artifacts) built inside offline containers.',
+    grading: 'Containerized artifact inspection & rubric/deterministic verification.',
+    why: 'Measures real professional deliverable quality across high-GDP occupations.',
+  },
+  aa_briefcase_lite: {
+    title: 'AA-Briefcase-Lite (Docker)',
+    category: 'Docker Sandbox Suites',
+    provenance: 'DOCKER',
+    items: '4 multi-file office packs',
+    what: 'Multi-document briefcase tasks combining PDFs, spreadsheets, and memos to produce verified structured outputs.',
+    grading: 'Offline container artifact & verifier checks.',
+    why: 'Tests realistic cross-document enterprise synthesis.',
+  },
+  atlas_finance_docker: {
+    title: 'ATLAS-Finance (Docker)',
+    category: 'Docker Sandbox Suites',
+    provenance: 'DOCKER',
+    items: '25 financial modeling tasks',
+    what: 'Corporate finance, valuation, accounting reconciliation, and portfolio modeling tasks executed with Python inside Docker.',
+    grading: 'Deterministic financial output & formula verification.',
+    why: 'Measures high-precision quantitative finance execution.',
+  },
+  swebench_verified_docker: {
+    title: 'SWE-bench Verified (Docker)',
+    category: 'Docker Sandbox Suites',
+    provenance: 'DOCKER',
+    items: '50 real GitHub issues',
+    what: 'Stratified 50-issue subset of real-world multi-file GitHub repository bug fixes across 12 major Python repositories.',
+    grading: 'Official offline swebench Docker images with tamper-proof test restoration and strict FAIL_TO_PASS + PASS_TO_PASS checks.',
+    why: 'Industry-standard measure of real multi-file software engineering.',
+  },
+  solo_off_median_tps: {
+    title: 'Solo c=1 Median tok/s',
+    category: 'Speed & Telemetry',
+    provenance: 'SERVING',
+    items: '5 workloads × 3 reps',
+    what: 'Single-stream real-world decode throughput measured across JSON, Code, Agentic, Chat, and Prose workloads (Thinking OFF).',
+    grading: 'Median tokens/second across 3 timed repetitions per workload (always run strictly solo).',
+    why: 'Captures true interactive responsiveness for a single developer using a local rig.',
+  },
+  total_wall_s: {
+    title: 'Total Wall Time',
+    category: 'Speed & Telemetry',
+    provenance: 'SERVING',
+    items: 'Run-level telemetry',
+    what: 'Total active benchmark wall time accumulated across completed stages for the run.',
+    grading: 'Informational telemetry (excluded from win/loss scoring).',
+    why: 'Shows practical end-to-end runtime cost of running the full evaluation suite.',
+  },
+  total_tokens: {
+    title: 'Total Tokens',
+    category: 'Speed & Telemetry',
+    provenance: 'SERVING',
+    items: 'Prompt + completion + reasoning',
+    what: 'Total tokens consumed across all completed stages (including hidden chain-of-thought reasoning tokens where reported).',
+    grading: 'Informational telemetry (excluded from win/loss scoring).',
+    why: 'Reveals token efficiency — how much thinking compute a model spends to achieve its score.',
+  },
+};
+
+let GUIDE_FILTER = 'all';
+let MX_INFO_OPEN_KEY = '';
+let MX_INFO_PINNED = false;
+
+function _provBadgeHtml(prov) {
+  const map = {
+    COMPOSITE: ['purple', 'COMPOSITE'],
+    UPSTREAM: ['cyan', 'UPSTREAM'],
+    'LOCAL-SBX': ['green', 'LOCAL SANDBOX'],
+    'OPEN-RE': ['amber', 'OPEN-RE'],
+    DOCKER: ['cyan', 'DOCKER'],
+    SERVING: ['green', 'SERVING'],
+  };
+  const [cls, lbl] = map[prov] || ['', prov || 'BENCHMARK'];
+  return `<span class="pill ${cls}" style="padding:1px 7px; font-size:10px;">${esc(lbl)}</span>`;
+}
+
+function showMxInfoPopover(key, anchorEl, pinned) {
+  const pop = document.getElementById('mxInfoPopover');
+  const doc = BENCHMARK_DOCS[key];
+  if (!pop || !doc || !anchorEl) return;
+  MX_INFO_OPEN_KEY = key;
+  if (pinned) MX_INFO_PINNED = true;
+  document.querySelectorAll('.mx-info-btn.active').forEach(b => b.classList.remove('active'));
+  anchorEl.classList.add('active');
+  pop.innerHTML = `
+    <div class="mx-info-pop-head">
+      <div class="mx-info-pop-title">${esc(doc.title)}</div>
+      <button type="button" class="mx-pill-x" onclick="hideMxInfoPopover(true)" aria-label="Close" title="Close">×</button>
+    </div>
+    <div class="mx-info-pop-badges">
+      ${_provBadgeHtml(doc.provenance)}
+      <span class="pill" style="padding:1px 7px; font-size:10px;">${esc(doc.items)}</span>
+    </div>
+    <div class="mx-info-pop-sec"><b>What It Tests</b>${esc(doc.what)}</div>
+    <div class="mx-info-pop-sec"><b>How It’s Graded</b>${esc(doc.grading)}</div>
+    <div class="mx-info-pop-sec" style="margin-bottom:0;"><b>Why It Matters</b>${esc(doc.why)}</div>
+    <div class="mx-info-pop-foot">
+      <span class="mono muted" style="font-size:10px;">id: ${esc(key)}</span>
+      <button type="button" class="btn-xs primary" onclick="jumpToGuideMetric('${esc(key)}')">Open in Benchmark Guide →</button>
+    </div>
+  `;
+  pop.classList.remove('hidden');
+  const r = anchorEl.getBoundingClientRect();
+  const pw = pop.offsetWidth || 390;
+  const ph = pop.offsetHeight || 240;
+  let left = r.right + 10;
+  if (left + pw > window.innerWidth - 12) left = Math.max(12, r.left - pw - 10);
+  let top = r.top - 12;
+  if (top + ph > window.innerHeight - 12) top = Math.max(12, window.innerHeight - ph - 12);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function hideMxInfoPopover(force) {
+  if (!force && MX_INFO_PINNED) return;
+  const pop = document.getElementById('mxInfoPopover');
+  if (pop) pop.classList.add('hidden');
+  document.querySelectorAll('.mx-info-btn.active').forEach(b => b.classList.remove('active'));
+  MX_INFO_OPEN_KEY = '';
+  MX_INFO_PINNED = false;
+}
+
+function jumpToGuideMetric(key) {
+  hideMxInfoPopover(true);
+  GUIDE_FILTER = 'all';
+  const inp = document.getElementById('guideSearchInput');
+  if (inp) inp.value = '';
+  document.querySelectorAll('#guideFilterBar button').forEach(b => b.classList.toggle('primary', b.dataset.guideFlt === 'all'));
+  switchTab('guide');
+  setTimeout(() => {
+    const card = document.querySelector(`[data-guide-key="${CSS.escape(key)}"]`);
+    if (card) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      card.classList.add('highlight');
+      setTimeout(() => card.classList.remove('highlight'), 2400);
+    }
+  }, 50);
+}
+
+function setGuideFilter(flt) {
+  GUIDE_FILTER = flt || 'all';
+  document.querySelectorAll('#guideFilterBar button').forEach(b => b.classList.toggle('primary', b.dataset.guideFlt === GUIDE_FILTER));
+  renderBenchmarkGuide();
+}
+
+function renderBenchmarkGuide() {
+  const wrap = document.getElementById('benchmarkGuideBody');
+  const pill = document.getElementById('guideCountPill');
+  if (!wrap) return;
+  const q = (document.getElementById('guideSearchInput')?.value || '').trim().toLowerCase();
+  const entries = Object.entries(BENCHMARK_DOCS).filter(([k, d]) => {
+    if (GUIDE_FILTER !== 'all' && d.provenance !== GUIDE_FILTER) return false;
+    if (!q) return true;
+    return [k, d.title, d.category, d.provenance, d.items, d.what, d.grading, d.why].join(' ').toLowerCase().includes(q);
+  });
+  if (pill) pill.textContent = `${entries.length} test${entries.length === 1 ? '' : 's'}`;
+  if (!entries.length) {
+    wrap.innerHTML = '<div class="empty">No benchmarks match that filter/search.</div>';
+    return;
+  }
+  const byCat = new Map();
+  for (const [k, d] of entries) {
+    if (!byCat.has(d.category)) byCat.set(d.category, []);
+    byCat.get(d.category).push([k, d]);
+  }
+  wrap.innerHTML = Array.from(byCat.entries()).map(([cat, list]) => `
+    <h2>${esc(cat)} <span class="muted" style="font-weight:400;">(${list.length})</span></h2>
+    <div class="guide-grid">
+      ${list.map(([k, d]) => `
+        <div class="guide-card" data-guide-key="${esc(k)}">
+          <div class="guide-card-head">
+            <div>
+              <div class="guide-card-title">${esc(d.title)}</div>
+              <div class="guide-card-key">${esc(k)} · ${esc(d.items)}</div>
+            </div>
+            ${_provBadgeHtml(d.provenance)}
+          </div>
+          <div class="guide-card-body">${esc(d.what)}</div>
+          <div class="guide-card-meta">
+            <div><b>Grading:</b> ${esc(d.grading)}</div>
+            <div style="margin-top:4px;"><b>Why:</b> ${esc(d.why)}</div>
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `).join('');
+}
 
 function _mxDisplayEffort(eff) {
   const s = String(eff || '').trim().toLowerCase();
@@ -2353,8 +3035,11 @@ function renderMatrix() {
       ? '<span class="mx-badge-win">WIN</span>'
       : ((STATE.mxHighlightWins && focusTied) ? '<span class="mx-badge-tie">TIE</span>' : '');
 
+    const infoBtn = BENCHMARK_DOCS[row.key]
+      ? `<button type="button" class="mx-info-btn" data-action="mx-info" data-metric="${esc(row.key)}" aria-label="About ${esc(row.label)}" title="${esc(BENCHMARK_DOCS[row.key].what)}">?</button>`
+      : '';
     bodyHtml += `<tr${trClasses.length ? ` class="${trClasses.join(' ')}"` : ''}>`;
-    bodyHtml += `<td class="mx-metric">${esc(row.label)}${winBadge}</td>`;
+    bodyHtml += `<td class="mx-metric"><span class="mx-metric-inner"><span>${esc(row.label)}</span>${infoBtn}${winBadge}</span></td>`;
     cols.forEach((c, idx) => {
       const isFocus = c.id === STATE.mxFocusId;
       const isWin = canCompare && winIds.has(c.id);
@@ -3244,7 +3929,41 @@ document.addEventListener('click', ev => {
       img.src = el.dataset.src;
       slot.querySelectorAll('[data-action="switch-angle"]').forEach(b => b.classList.toggle('primary', b === el));
     }
+    return;
   }
+  if (el.dataset.action === 'mx-info') {
+    ev.stopPropagation();
+    const key = el.dataset.metric;
+    if (MX_INFO_PINNED && MX_INFO_OPEN_KEY === key) {
+      hideMxInfoPopover(true);
+    } else {
+      showMxInfoPopover(key, el, true);
+    }
+  }
+});
+
+document.addEventListener('click', ev => {
+  if (!MX_INFO_OPEN_KEY) return;
+  if (ev.target.closest('#mxInfoPopover') || ev.target.closest('[data-action="mx-info"]')) return;
+  hideMxInfoPopover(true);
+});
+document.addEventListener('mouseover', ev => {
+  const btn = ev.target.closest('[data-action="mx-info"]');
+  if (btn && !MX_INFO_PINNED) {
+    showMxInfoPopover(btn.dataset.metric, btn, false);
+  }
+});
+document.addEventListener('mouseout', ev => {
+  const btn = ev.target.closest('[data-action="mx-info"]');
+  if (btn && !MX_INFO_PINNED) {
+    const to = ev.relatedTarget;
+    if (!to || (!to.closest?.('#mxInfoPopover') && !to.closest?.('[data-action="mx-info"]'))) {
+      hideMxInfoPopover(false);
+    }
+  }
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && MX_INFO_OPEN_KEY) hideMxInfoPopover(true);
 });
 
 document.addEventListener('change', ev => {
